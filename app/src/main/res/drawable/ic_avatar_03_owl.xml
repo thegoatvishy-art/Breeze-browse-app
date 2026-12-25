@@ -1,0 +1,21 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#CCFBF1" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Owl body -->
+    <path android:fillColor="#0D9488" android:pathData="M24,24L38,32C44,30 52,30 58,32L72,24L74,56C74,72 62,82 48,82C34,82 22,72 22,56Z" />
+    <!-- Belly -->
+    <path android:fillColor="#99F6E4" android:pathData="M34,58C34,50 62,50 62,58C62,72 56,78 48,78C40,78 34,72 34,58Z" />
+    <!-- Big eye disks -->
+    <path android:fillColor="#FFFFFF" android:pathData="M36,46m-10,0a10,10 0,1 0,20 0a10,10 0,1 0,-20 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M60,46m-10,0a10,10 0,1 0,20 0a10,10 0,1 0,-20 0" />
+    <!-- Pupils -->
+    <path android:fillColor="#134E4A" android:pathData="M37,46m-4.8,0a4.8,4.8 0,1 0,9.6 0a4.8,4.8 0,1 0,-9.6 0" />
+    <path android:fillColor="#134E4A" android:pathData="M59,46m-4.8,0a4.8,4.8 0,1 0,9.6 0a4.8,4.8 0,1 0,-9.6 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M35.5,44.2m-1.5,0a1.5,1.5 0,1 0,3 0a1.5,1.5 0,1 0,-3 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M57.5,44.2m-1.5,0a1.5,1.5 0,1 0,3 0a1.5,1.5 0,1 0,-3 0" />
+    <!-- Beak -->
+    <path android:fillColor="#F59E0B" android:pathData="M43,53L53,53L48,62Z" />
+</vector>

@@ -1,0 +1,22 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#DCFCE7" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Antenna -->
+    <path android:strokeColor="#059669" android:strokeWidth="4" android:strokeLineCap="round" android:pathData="M48,28L48,17" />
+    <path android:fillColor="#34D399" android:pathData="M48,16m-5,0a5,5 0,1 0,10 0a5,5 0,1 0,-10 0" />
+    <!-- Ears -->
+    <path android:fillColor="#059669" android:pathData="M18,44L25,44L25,58L18,58Z" />
+    <path android:fillColor="#059669" android:pathData="M71,44L78,44L78,58L71,58Z" />
+    <!-- Head -->
+    <path android:fillColor="#10B981" android:pathData="M30,29L66,29C71,29 73,33 73,38L73,65C73,70 69,74 64,74L32,74C27,74 23,70 23,65L23,38C23,33 25,29 30,29Z" />
+    <!-- Screen -->
+    <path android:fillColor="#064E3B" android:pathData="M32,39L64,39C66,39 67,41 67,43L67,60C67,62 66,64 64,64L32,64C30,64 29,62 29,60L29,43C29,41 30,39 32,39Z" />
+    <!-- Glowing eyes -->
+    <path android:fillColor="#6EE7B7" android:pathData="M39,49m-4.5,0a4.5,4.5 0,1 0,9 0a4.5,4.5 0,1 0,-9 0" />
+    <path android:fillColor="#6EE7B7" android:pathData="M57,49m-4.5,0a4.5,4.5 0,1 0,9 0a4.5,4.5 0,1 0,-9 0" />
+    <!-- Smile -->
+    <path android:strokeColor="#6EE7B7" android:strokeWidth="2.8" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M41,58Q48,62 55,58" />
+</vector>

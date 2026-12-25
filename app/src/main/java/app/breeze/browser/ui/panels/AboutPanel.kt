@@ -1,0 +1,609 @@
+package app.breeze.browser.ui.panels
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.widget.Toast
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import app.breeze.browser.R
+import app.breeze.browser.data.AppUpdateCheckResult
+import app.breeze.browser.data.AppUpdateInfo
+import app.breeze.browser.data.AppUpdater
+import app.breeze.browser.data.BREEZE_BUY_ME_COFFEE_URL
+import app.breeze.browser.data.BREEZE_GITHUB_PROFILE_URL
+import app.breeze.browser.data.BREEZE_REPO_HTML_URL
+import app.breeze.browser.data.BREEZE_TELEGRAM_URL
+import app.breeze.browser.data.BREEZE_UPI_ID
+import app.breeze.browser.data.UpdateAvailableDialog
+import app.breeze.browser.data.UpdateDownloadProgress
+import app.breeze.browser.ui.components.BreezeIcons
+import kotlinx.coroutines.launch
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun AboutPanel(
+    onOpenUrl: (String) -> Unit,
+    onBack: () -> Unit,
+    initialUpdateInfo: AppUpdateInfo? = null,
+    onUpdateInfoFound: (AppUpdateInfo) -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val packageName = context.packageName
+    val versionName = remember(context) { AppUpdater.currentVersionName(context) }
+
+    var showLicensesDialog by remember { mutableStateOf(false) }
+    var isChecking by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+    var availableUpdate by remember(initialUpdateInfo) { mutableStateOf(initialUpdateInfo) }
+    var showUpdateDialog by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+
+    fun checkForUpdates() {
+        if (isChecking) return
+        isChecking = true
+        statusMessage = null
+        scope.launch {
+            when (val res = AppUpdater.checkLatestRelease(context)) {
+                is AppUpdateCheckResult.Available -> {
+                    availableUpdate = res.info
+                    onUpdateInfoFound(res.info)
+                    showUpdateDialog = true
+                }
+                is AppUpdateCheckResult.UpToDate -> {
+                    availableUpdate = null
+                    statusMessage = "You're up to date (v${res.currentVersion})."
+                }
+                is AppUpdateCheckResult.Unavailable -> {
+                    statusMessage = res.message
+                }
+            }
+            isChecking = false
+        }
+    }
+
+    fun startUpdateDownload(info: AppUpdateInfo) {
+        val apkUrl = info.apkDownloadUrl
+        if (apkUrl.isNullOrBlank()) {
+            onOpenUrl(info.releaseUrl)
+            showUpdateDialog = false
+            return
+        }
+        isDownloadingUpdate = true
+        downloadError = null
+        downloadProgress = null
+        scope.launch {
+            val result = AppUpdater.downloadUpdateApkParallel(
+                context = context,
+                apkUrl = apkUrl,
+                parallelParts = 6,
+                onProgress = { progress -> downloadProgress = progress }
+            )
+            isDownloadingUpdate = false
+            result.onSuccess { file ->
+                val launched = runCatching { AppUpdater.launchApkInstaller(context, file) }.getOrDefault(false)
+                if (launched) {
+                    showUpdateDialog = false
+                } else {
+                    downloadError = "Allow 'Install unknown apps' for Breeze Browser, then tap Update again."
+                }
+            }.onFailure { err ->
+                downloadError = err.message ?: "Update download failed."
+            }
+        }
+    }
+
+    Scaffold(
+        modifier = modifier.fillMaxSize(),
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("About Breeze Browser") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Back"
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { padding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(20.dp)
+        ) {
+            // Hero identity card
+            item {
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(64.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    text = "B",
+                                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Breeze Browser",
+                            style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = "Version $versionName · $packageName",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Text(
+                            text = "Lightweight native Android browser built with Kotlin, Jetpack Compose, Material 3, and Android System WebView.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            // Updates section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Updates")
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = BreezeIcons.Update,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                    Column {
+                                        Text(
+                                            text = "In-app updates",
+                                            style = MaterialTheme.typography.bodyLarge
+                                        )
+                                        Text(
+                                            text = "Parallel download & quick install",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                if (isChecking) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(22.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    FilledTonalButton(
+                                        onClick = { checkForUpdates() },
+                                        shape = CircleShape
+                                    ) {
+                                        Text("Check")
+                                    }
+                                }
+                            }
+
+                            availableUpdate?.let { info ->
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = "New version available: v${info.latestVersion}",
+                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Text(
+                                            text = "Current: v${info.currentVersion}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.8f)
+                                        )
+                                        Text(
+                                            text = info.releaseNotes.take(180),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Button(
+                                                onClick = { showUpdateDialog = true },
+                                                shape = CircleShape
+                                            ) {
+                                                Text("Update")
+                                            }
+                                            OutlinedButton(
+                                                onClick = { onOpenUrl(info.releaseUrl) },
+                                                shape = CircleShape
+                                            ) {
+                                                Text("Release notes")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            statusMessage?.let { msg ->
+                                Text(
+                                    text = msg,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Donate section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Donate")
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            AboutRow(
+                                icon = Icons.Rounded.Favorite,
+                                title = "Buy Me a Coffee",
+                                subtitle = "buymeacoffee.com/thegoatvishy",
+                                onClick = { onOpenUrl(BREEZE_BUY_ME_COFFEE_URL) }
+                            )
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 14.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Favorite,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "UPI (India)",
+                                            style = MaterialTheme.typography.bodyLarge
+                                        )
+                                        Text(
+                                            text = BREEZE_UPI_ID,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("UPI ID", BREEZE_UPI_ID))
+                                            Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
+                                        },
+                                        shape = CircleShape,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_copy),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Copy")
+                                    }
+                                    Button(
+                                        onClick = {
+                                            val upiUri = Uri.parse(
+                                                "upi://pay?pa=$BREEZE_UPI_ID&pn=Breeze%20Browser&cu=INR"
+                                            )
+                                            val intent = Intent(Intent.ACTION_VIEW, upiUri).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            }
+                                            try {
+                                                context.startActivity(intent)
+                                            } catch (_: Exception) {
+                                                Toast.makeText(context, "No UPI app found on this device", Toast.LENGTH_SHORT).show()
+                                            }
+                                        },
+                                        shape = CircleShape,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Text("Pay via App")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Connect & Other Projects section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Connect & Projects")
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            AboutRow(
+                                icon = Icons.Rounded.Share,
+                                title = "Connect on Telegram",
+                                subtitle = "t.me/Breeze_browser",
+                                onClick = { onOpenUrl(BREEZE_TELEGRAM_URL) }
+                            )
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            )
+                            AboutRow(
+                                icon = Icons.Rounded.Info,
+                                title = "Check Out Other Projects",
+                                subtitle = "github.com/thegoatvishy-art",
+                                onClick = { onOpenUrl(BREEZE_GITHUB_PROFILE_URL) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            // App info & open-source licenses
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("Information")
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                    ) {
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            AboutRow(
+                                title = "Open-source licenses",
+                                subtitle = "AndroidX, Jetpack Compose, Material 3, Kotlin",
+                                onClick = { showLicensesDialog = true }
+                            )
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            )
+                            AboutRow(
+                                title = "Source repository",
+                                subtitle = "github.com/thegoatvishy-art/Breeze_browser",
+                                onClick = { onOpenUrl(BREEZE_REPO_HTML_URL) }
+                            )
+                            HorizontalDivider(
+                                thickness = 0.5.dp,
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                modifier = Modifier.padding(horizontal = 16.dp)
+                            )
+                            AboutRow(
+                                title = "Package ID",
+                                subtitle = "app.breeze.browser",
+                                onClick = {}
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showUpdateDialog) {
+        availableUpdate?.let { info ->
+            UpdateAvailableDialog(
+                info = info,
+                isDownloading = isDownloadingUpdate,
+                progress = downloadProgress,
+                errorMessage = downloadError,
+                onUpdateLater = { showUpdateDialog = false },
+                onUpdateNow = { startUpdateDownload(info) }
+            )
+        }
+    }
+
+    if (showLicensesDialog) {
+        AlertDialog(
+            onDismissRequest = { showLicensesDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Open-source licenses") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    item { LicenseEntry("AndroidX Core / Activity / Lifecycle", "Apache License 2.0") }
+                    item { LicenseEntry("Jetpack Compose Foundation / UI / Graphics", "Apache License 2.0") }
+                    item { LicenseEntry("Material 3 & Window Size Class", "Apache License 2.0") }
+                    item { LicenseEntry("Material Icons Core", "Apache License 2.0") }
+                    item { LicenseEntry("Kotlin Standard Library & Coroutines", "Apache License 2.0") }
+                    item { LicenseEntry("Filter domain list", "Inspired by EasyList / Breeze Browser reference repo") }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showLicensesDialog = false }) {
+                    Text("Close")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SectionLabel(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Medium),
+        color = MaterialTheme.colorScheme.primary,
+        modifier = Modifier.padding(start = 4.dp)
+    )
+}
+
+@Composable
+private fun AboutRow(
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+    icon: ImageVector = Icons.Rounded.Info
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, style = MaterialTheme.typography.bodyLarge)
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
+@Composable
+private fun LicenseEntry(name: String, license: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = name,
+            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold)
+        )
+        Text(
+            text = license,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}

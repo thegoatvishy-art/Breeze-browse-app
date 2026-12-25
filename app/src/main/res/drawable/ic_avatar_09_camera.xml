@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#E0F2FE" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Top viewfinder bump -->
+    <path android:fillColor="#334155" android:pathData="M36,24L56,24L60,34L32,34Z" />
+    <!-- Shutter button -->
+    <path android:fillColor="#F59E0B" android:pathData="M25,28L33,28L33,34L25,34Z" />
+    <!-- Body -->
+    <path android:fillColor="#1E293B" android:pathData="M22,32L74,32C78,32 80,34 80,38L80,68C80,72 78,74 74,74L22,74C18,74 16,72 16,68L16,38C16,34 18,32 22,32Z" />
+    <!-- Gold band -->
+    <path android:fillColor="#0284C7" android:pathData="M16,42L80,42L80,50L16,50Z" />
+    <!-- Flash -->
+    <path android:fillColor="#FDE047" android:pathData="M68,40m-3.5,0a3.5,3.5 0,1 0,7 0a3.5,3.5 0,1 0,-7 0" />
+    <!-- Lens outer -->
+    <path android:fillColor="#E2E8F0" android:pathData="M48,54m-15,0a15,15 0,1 0,30 0a15,15 0,1 0,-30 0" />
+    <!-- Lens glass -->
+    <path android:fillColor="#0EA5E9" android:pathData="M48,54m-10,0a10,10 0,1 0,20 0a10,10 0,1 0,-20 0" />
+    <path android:fillColor="#0C4A6E" android:pathData="M48,54m-5.5,0a5.5,5.5 0,1 0,11 0a5.5,5.5 0,1 0,-11 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M44.5,50.5m-2,0a2,2 0,1 0,4 0a2,2 0,1 0,-4 0" />
+</vector>

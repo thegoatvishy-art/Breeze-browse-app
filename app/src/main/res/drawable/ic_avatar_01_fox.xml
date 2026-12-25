@@ -1,0 +1,23 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <!-- Warm terracotta circular background -->
+    <path android:fillColor="#FFF1E6" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <path android:fillColor="#F97316" android:pathData="M23,22L38,38L23,46Z" />
+    <path android:fillColor="#EA580C" android:pathData="M73,22L58,38L73,46Z" />
+    <path android:fillColor="#FED7AA" android:pathData="M27,28L35,37L27,42Z" />
+    <path android:fillColor="#FED7AA" android:pathData="M69,28L61,37L69,42Z" />
+    <!-- Fox face -->
+    <path android:fillColor="#FB923C" android:pathData="M20,44C20,34 32,30 48,30C64,30 76,34 76,44C76,62 60,74 48,78C36,74 20,62 20,44Z" />
+    <!-- White cheeks -->
+    <path android:fillColor="#FFF7ED" android:pathData="M20,48C27,49 38,57 48,78C34,74 21,62 20,48Z" />
+    <path android:fillColor="#FFF7ED" android:pathData="M76,48C69,49 58,57 48,78C62,74 75,62 76,48Z" />
+    <!-- Eyes & nose -->
+    <path android:fillColor="#431407" android:pathData="M36,48m-3.8,0a3.8,3.8 0,1 0,7.6 0a3.8,3.8 0,1 0,-7.6 0" />
+    <path android:fillColor="#431407" android:pathData="M60,48m-3.8,0a3.8,3.8 0,1 0,7.6 0a3.8,3.8 0,1 0,-7.6 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M34.8,46.8m-1.2,0a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M58.8,46.8m-1.2,0a1.2,1.2 0,1 0,2.4 0a1.2,1.2 0,1 0,-2.4 0" />
+    <path android:fillColor="#292524" android:pathData="M43,66C43,63.5 53,63.5 53,66C53,69 49,73 48,73C47,73 43,69 43,66Z" />
+</vector>

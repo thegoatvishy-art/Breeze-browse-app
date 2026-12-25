@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#ECFCCB" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Main botanical leaf -->
+    <path android:fillColor="#16A34A" android:pathData="M24,70C20,40 42,20 74,20C74,52 54,74 24,70Z" />
+    <!-- Lighter half -->
+    <path android:fillColor="#4ADE80" android:pathData="M24,70C20,40 42,20 74,20L24,70Z" />
+    <!-- Vein & stem -->
+    <path android:strokeColor="#14532D" android:strokeWidth="3.5" android:strokeLineCap="round" android:pathData="M20,76L66,28" />
+    <path android:strokeColor="#14532D" android:strokeWidth="2.5" android:strokeLineCap="round" android:pathData="M38,58L38,44" />
+    <path android:strokeColor="#14532D" android:strokeWidth="2.5" android:strokeLineCap="round" android:pathData="M50,46L50,34" />
+    <path android:strokeColor="#14532D" android:strokeWidth="2.5" android:strokeLineCap="round" android:pathData="M42,54L56,54" />
+</vector>

@@ -1,0 +1,20 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#0F172A" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Stars -->
+    <path android:fillColor="#FDE68A" android:pathData="M20,24m-2,0a2,2 0,1 0,4 0a2,2 0,1 0,-4 0" />
+    <path android:fillColor="#BAE6FD" android:pathData="M75,28m-1.8,0a1.8,1.8 0,1 0,3.6 0a1.8,1.8 0,1 0,-3.6 0" />
+    <path android:fillColor="#FFFFFF" android:pathData="M26,70m-1.5,0a1.5,1.5 0,1 0,3 0a1.5,1.5 0,1 0,-3 0" />
+    <!-- Suit shoulders -->
+    <path android:fillColor="#E2E8F0" android:pathData="M24,86C26,72 34,68 48,68C62,68 70,72 72,86Z" />
+    <path android:fillColor="#3B82F6" android:pathData="M40,73L56,73L56,82L40,82Z" />
+    <!-- Helmet -->
+    <path android:fillColor="#F8FAFC" android:pathData="M48,22C63,22 72,33 72,48C72,62 62,72 48,72C34,72 24,62 24,48C24,33 33,22 48,22Z" />
+    <!-- Visor -->
+    <path android:fillColor="#1D4ED8" android:pathData="M48,32C58,32 64,39 64,48C64,56 58,62 48,62C38,62 32,56 32,48C32,39 38,32 48,32Z" />
+    <!-- Visor shine -->
+    <path android:fillColor="#93C5FD" android:fillAlpha="0.65" android:pathData="M37,40C40,36 46,35 51,37C47,39 42,41 39,46C37,44 36,42 37,40Z" />
+</vector>

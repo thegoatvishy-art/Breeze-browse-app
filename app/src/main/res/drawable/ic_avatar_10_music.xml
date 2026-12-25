@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#FCE7F3" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Headband -->
+    <path android:strokeColor="#DB2777" android:strokeWidth="7" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M24,52C24,30 72,30 72,52" />
+    <!-- Ear cups -->
+    <path android:fillColor="#9D174D" android:pathData="M18,48L28,48C30,48 31,49 31,51L31,69C31,71 30,72 28,72L18,72C16,72 15,71 15,69L15,51C15,49 16,48 18,48Z" />
+    <path android:fillColor="#9D174D" android:pathData="M68,48L78,48C80,48 81,49 81,51L81,69C81,71 80,72 78,72L68,72C66,72 65,71 65,69L65,51C65,49 66,48 68,48Z" />
+    <!-- Cushions -->
+    <path android:fillColor="#F472B6" android:pathData="M28,50L34,50L34,70L28,70Z" />
+    <path android:fillColor="#F472B6" android:pathData="M62,50L68,50L68,70L62,70Z" />
+    <!-- Center sound wave -->
+    <path android:strokeColor="#EC4899" android:strokeWidth="3.5" android:strokeLineCap="round" android:pathData="M41,58L41,66" />
+    <path android:strokeColor="#A855F7" android:strokeWidth="3.5" android:strokeLineCap="round" android:pathData="M48,51L48,73" />
+    <path android:strokeColor="#EC4899" android:strokeWidth="3.5" android:strokeLineCap="round" android:pathData="M55,58L55,66" />
+</vector>

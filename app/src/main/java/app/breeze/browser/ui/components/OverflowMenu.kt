@@ -1,0 +1,676 @@
+package app.breeze.browser.ui.components
+
+import android.content.res.Configuration
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import app.breeze.browser.R
+import app.breeze.browser.data.BrowserProfile
+import app.breeze.browser.data.SideWindowCustomizationState
+import app.breeze.browser.data.SideWindowOption
+import app.breeze.browser.data.SideWindowShortcutId
+import app.breeze.browser.data.SideWindowShortcutLayout
+
+/**
+ * Redesigned Side Window (Overflow Menu):
+ * - Customizable top shortcuts grid (up to 8 slots, 4 layouts: Colored, Material, Pill, Squircle)
+ * - Scrollable options list with all 19 individually toggleable SideWindowOption items
+ * - Pinned bottom floating icons row: Settings, Edit (Side Window customization), Profile
+ */
+@Composable
+fun ChromeStyleOverflowMenu(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    isHome: Boolean,
+    isLoading: Boolean,
+    canGoForward: Boolean,
+    isBookmarked: Boolean,
+    desktopMode: Boolean,
+    isFullScreen: Boolean,
+    builtInVideoPlayerEnabled: Boolean = true,
+    dataSaverEnabled: Boolean,
+    adBlockerEnabled: Boolean,
+    isDarkTheme: Boolean,
+    isSiteBlockedFromOpening: Boolean,
+    isDataSaverDisabledForSite: Boolean,
+    textZoomPercent: Int,
+    activeProfile: BrowserProfile,
+    blockedAdsCount: Long,
+    customization: SideWindowCustomizationState,
+    onForward: () -> Unit,
+    onReloadOrStop: () -> Unit,
+    onToggleBookmark: () -> Unit,
+    onDownloadPage: () -> Unit,
+    onPageInfo: () -> Unit,
+    onNewTab: () -> Unit,
+    onNewIncognitoTab: () -> Unit,
+    onOpenHistory: () -> Unit,
+    onOpenSavedPages: () -> Unit,
+    onOptionClick: (SideWindowOption) -> Unit,
+    onOpenSettings: () -> Unit,
+    onEditSideWindow: () -> Unit,
+    onOpenProfileSwitcher: () -> Unit,
+    anchorAtBottom: Boolean = false
+) {
+    if (!expanded) return
+
+    val shortcuts = customization.topShortcuts.take(8)
+    val visibleOptions = SideWindowOption.entries.filter { it !in customization.hiddenOptions }
+
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val scrimInteraction = remember { MutableInteractionSource() }
+    val cardInteraction = remember { MutableInteractionSource() }
+
+    BackHandler(onBack = onDismiss)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.30f))
+            .clickable(
+                interactionSource = scrimInteraction,
+                indication = null,
+                onClick = onDismiss
+            )
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+        ) {
+            val topPad = when {
+                isLandscape -> 4.dp
+                anchorAtBottom -> 12.dp
+                else -> 52.dp
+            }
+            val bottomPad = when {
+                isLandscape -> 4.dp
+                anchorAtBottom -> 52.dp
+                else -> 12.dp
+            }
+            val maxCardHeight = (maxHeight - topPad - bottomPad)
+                .coerceAtLeast(180.dp)
+                .coerceAtMost(580.dp)
+            val cardWidth = minOf(316.dp, (maxWidth - 16.dp).coerceAtLeast(240.dp))
+            val alignment = when {
+                isLandscape -> Alignment.TopEnd
+                anchorAtBottom -> Alignment.BottomEnd
+                else -> Alignment.TopEnd
+            }
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(start = 8.dp, end = 8.dp, top = topPad, bottom = bottomPad),
+                contentAlignment = alignment
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    shadowElevation = 10.dp,
+                    modifier = Modifier
+                        .width(cardWidth)
+                        .heightIn(max = maxCardHeight)
+                        .clickable(
+                            interactionSource = cardInteraction,
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Header with active profile badge + close
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 18.dp, end = 8.dp, top = 10.dp, bottom = 4.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Menu · ${activeProfile.label}",
+                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close menu",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Options extend underneath the floating Profile, Settings, and Edit buttons
+                    val menuSurfaceColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                    Box(
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(start = 8.dp, end = 8.dp, top = 2.dp, bottom = 72.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            if (shortcuts.isNotEmpty()) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 4.dp, vertical = 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    shortcuts.chunked(4).forEach { row ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            row.forEach { shortcut ->
+                                                SideWindowShortcutTile(
+                                                    shortcut = shortcut,
+                                                    layout = customization.shortcutLayout,
+                                                    isHome = isHome,
+                                                    isLoading = isLoading,
+                                                    canGoForward = canGoForward,
+                                                    isBookmarked = isBookmarked,
+                                                    onClick = {
+                                                        onDismiss()
+                                                        when (shortcut) {
+                                                            SideWindowShortcutId.FORWARD -> onForward()
+                                                            SideWindowShortcutId.RELOAD -> onReloadOrStop()
+                                                            SideWindowShortcutId.BOOKMARK -> onToggleBookmark()
+                                                            SideWindowShortcutId.DOWNLOAD -> onDownloadPage()
+                                                            SideWindowShortcutId.SITE_INFO -> onPageInfo()
+                                                            SideWindowShortcutId.NEW_TAB -> onNewTab()
+                                                            SideWindowShortcutId.INCOGNITO -> onNewIncognitoTab()
+                                                            SideWindowShortcutId.HISTORY -> onOpenHistory()
+                                                            SideWindowShortcutId.SAVED_PAGES -> onOpenSavedPages()
+                                                            SideWindowShortcutId.FIND -> onOptionClick(SideWindowOption.FIND_IN_PAGE)
+                                                            SideWindowShortcutId.SHARE -> onOptionClick(SideWindowOption.SHARE)
+                                                            SideWindowShortcutId.READER -> onOptionClick(SideWindowOption.READER_MODE)
+                                                        }
+                                                    },
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
+                                            repeat(4 - row.size) {
+                                                Spacer(modifier = Modifier.weight(1f))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
+
+                            visibleOptions.forEach { option ->
+                                val enabled = when (option) {
+                                    SideWindowOption.READER_MODE,
+                                    SideWindowOption.TRANSLATE_PAGE,
+                                    SideWindowOption.BLOCK_ELEMENTS,
+                                    SideWindowOption.CREATE_FAVORITE,
+                                    SideWindowOption.INSTALL_AS_APP,
+                                    SideWindowOption.FIND_IN_PAGE,
+                                    SideWindowOption.OPEN_IN_APP,
+                                    SideWindowOption.BLOCK_SITE_OPENING,
+                                    SideWindowOption.DISABLE_DATA_SAVER_SITE,
+                                    SideWindowOption.SHARE -> !isHome
+                                    else -> true
+                                }
+                                val isChecked = when (option) {
+                                    SideWindowOption.FULL_SCREEN -> isFullScreen
+                                    SideWindowOption.BUILT_IN_VIDEO_PLAYER -> builtInVideoPlayerEnabled
+                                    SideWindowOption.DATA_SAVER -> dataSaverEnabled
+                                    SideWindowOption.AD_BLOCKER -> adBlockerEnabled
+                                    SideWindowOption.DESKTOP_MODE -> desktopMode
+                                    SideWindowOption.DARK_LIGHT_MODE -> isDarkTheme
+                                    SideWindowOption.BLOCK_SITE_OPENING -> isSiteBlockedFromOpening
+                                    SideWindowOption.DISABLE_DATA_SAVER_SITE -> isDataSaverDisabledForSite
+                                    else -> false
+                                }
+                                val trailingBadge = when (option) {
+                                    SideWindowOption.TEXT_SIZE -> "$textZoomPercent%"
+                                    SideWindowOption.BUILT_IN_VIDEO_PLAYER -> if (builtInVideoPlayerEnabled) "On" else "Off"
+                                    SideWindowOption.AD_BLOCKER -> if (blockedAdsCount > 0L) "$blockedAdsCount" else null
+                                    SideWindowOption.DARK_LIGHT_MODE -> if (isDarkTheme) "Dark" else "Light"
+                                    else -> null
+                                }
+
+                                SideWindowOptionRow(
+                                    option = option,
+                                    enabled = enabled,
+                                    checked = isChecked,
+                                    trailingBadge = trailingBadge,
+                                    onClick = {
+                                        onDismiss()
+                                        onOptionClick(option)
+                                    }
+                                )
+                            }
+                        }
+
+                        // Soft bottom gradient fade so floating buttons stay crisp while options scroll underneath
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(68.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            menuSurfaceColor.copy(alpha = 0f),
+                                            menuSurfaceColor.copy(alpha = 0.72f),
+                                            menuSurfaceColor.copy(alpha = 0.94f)
+                                        )
+                                    )
+                                )
+                        )
+
+                        // Floating Profile DP button (bottom-left) and Settings + Edit pill (bottom-right)
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shadowElevation = 6.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        onDismiss()
+                                        onOpenProfileSwitcher()
+                                    }
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    ProfileAvatarBadge(
+                                        profile = activeProfile,
+                                        size = 44.dp,
+                                        showLockBadge = false
+                                    )
+                                }
+                            }
+
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                shadowElevation = 6.dp,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 4.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onOpenSettings()
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Settings,
+                                            contentDescription = "Settings",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    VerticalDivider(
+                                        modifier = Modifier.height(22.dp),
+                                        thickness = 0.75.dp,
+                                        color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.22f)
+                                    )
+                                    IconButton(
+                                        onClick = {
+                                            onDismiss()
+                                            onEditSideWindow()
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Edit,
+                                            contentDescription = "Edit Side Window",
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                }
+            }
+        }
+    }
+}
+
+private fun shortcutTileShape(layout: SideWindowShortcutLayout): Shape = when (layout) {
+    SideWindowShortcutLayout.PILL -> RoundedCornerShape(percent = 50)
+    SideWindowShortcutLayout.SQUIRCLE -> RoundedCornerShape(14.dp)
+    else -> CircleShape
+}
+
+private fun sideShortcutColor(id: SideWindowShortcutId): Color = when (id) {
+    SideWindowShortcutId.FORWARD -> Color(0xFF4285F4)
+    SideWindowShortcutId.RELOAD -> Color(0xFF26A69A)
+    SideWindowShortcutId.BOOKMARK -> Color(0xFFF4B400)
+    SideWindowShortcutId.DOWNLOAD -> Color(0xFF0F9D58)
+    SideWindowShortcutId.SITE_INFO -> Color(0xFF5C6BC0)
+    SideWindowShortcutId.NEW_TAB -> Color(0xFF29B6F6)
+    SideWindowShortcutId.INCOGNITO -> Color(0xFFAB47BC)
+    SideWindowShortcutId.HISTORY -> Color(0xFFEF6C00)
+    SideWindowShortcutId.SAVED_PAGES -> Color(0xFF00897B)
+    SideWindowShortcutId.FIND -> Color(0xFFEC407A)
+    SideWindowShortcutId.SHARE -> Color(0xFF66BB6A)
+    SideWindowShortcutId.READER -> Color(0xFF8D6E63)
+}
+
+@Composable
+private fun SideWindowShortcutTile(
+    shortcut: SideWindowShortcutId,
+    layout: SideWindowShortcutLayout,
+    isHome: Boolean,
+    isLoading: Boolean,
+    canGoForward: Boolean,
+    isBookmarked: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val enabled = when (shortcut) {
+        SideWindowShortcutId.FORWARD -> canGoForward
+        SideWindowShortcutId.RELOAD,
+        SideWindowShortcutId.BOOKMARK,
+        SideWindowShortcutId.FIND,
+        SideWindowShortcutId.SHARE,
+        SideWindowShortcutId.READER -> !isHome
+        else -> true
+    }
+    val accent = sideShortcutColor(shortcut)
+    val bgColor = when {
+        !enabled -> MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.45f)
+        layout == SideWindowShortcutLayout.COLORED -> accent.copy(alpha = 0.22f)
+        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val tint = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+        shortcut == SideWindowShortcutId.BOOKMARK && isBookmarked -> MaterialTheme.colorScheme.primary
+        layout == SideWindowShortcutLayout.COLORED -> accent
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+    val shape = shortcutTileShape(layout)
+
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .clip(shape)
+                .background(bgColor),
+            contentAlignment = Alignment.Center
+        ) {
+            when (shortcut) {
+                SideWindowShortcutId.FORWARD -> Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.RELOAD -> Icon(
+                    imageVector = if (isLoading) Icons.Rounded.Close else Icons.Rounded.Refresh,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.BOOKMARK -> Icon(
+                    painter = painterResource(if (isBookmarked) R.drawable.ic_bookmark else R.drawable.ic_bookmark_border),
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.DOWNLOAD -> Icon(
+                    painter = painterResource(R.drawable.ic_download),
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.SITE_INFO -> Icon(
+                    imageVector = Icons.Rounded.Info,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.NEW_TAB -> Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(20.dp)
+                )
+                SideWindowShortcutId.INCOGNITO -> Icon(
+                    painter = painterResource(R.drawable.ic_incognito),
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.HISTORY -> Icon(
+                    painter = painterResource(R.drawable.ic_history),
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.SAVED_PAGES -> Icon(
+                    imageVector = BreezeIcons.SaveOffline,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.FIND -> Icon(
+                    painter = painterResource(R.drawable.ic_find),
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.SHARE -> Icon(
+                    imageVector = Icons.Rounded.Share,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(18.dp)
+                )
+                SideWindowShortcutId.READER -> Icon(
+                    imageVector = BreezeIcons.ReaderMode,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = shortcut.label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = if (enabled) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            textAlign = TextAlign.Center
+        )
+    }
+}
+
+@Composable
+private fun SideWindowOptionRow(
+    option: SideWindowOption,
+    enabled: Boolean,
+    checked: Boolean,
+    trailingBadge: String?,
+    onClick: () -> Unit
+) {
+    val tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        SideWindowOptionIcon(option = option, tint = if (checked && enabled) MaterialTheme.colorScheme.primary else tint)
+        Text(
+            text = option.label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = tint,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (trailingBadge != null) {
+            Text(
+                text = trailingBadge,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        if (checked) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "Enabled",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SideWindowOptionIcon(option: SideWindowOption, tint: Color) {
+    when (option) {
+        SideWindowOption.READER_MODE -> Icon(BreezeIcons.ReaderMode, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.TRANSLATE_PAGE -> Icon(BreezeIcons.Translate, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.BLOCK_ELEMENTS -> Icon(BreezeIcons.Block, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.FULL_SCREEN -> Icon(BreezeIcons.Fullscreen, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.BUILT_IN_VIDEO_PLAYER -> Icon(BreezeIcons.Play, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DATA_SAVER -> Icon(BreezeIcons.SaveOffline, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.AD_BLOCKER -> Icon(BreezeIcons.Shield, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DESKTOP_MODE -> Icon(painterResource(R.drawable.ic_desktop), null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.CREATE_FAVORITE -> Icon(Icons.Rounded.Star, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.INSTALL_AS_APP -> Icon(Icons.Rounded.Add, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.FIND_IN_PAGE -> Icon(painterResource(R.drawable.ic_find), null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DARK_LIGHT_MODE -> Icon(BreezeIcons.DarkMode, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.EXIT -> Icon(BreezeIcons.ExitApp, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.OPEN_IN_APP -> Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.BLOCK_SITE_OPENING -> Icon(BreezeIcons.Block, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DISABLE_DATA_SAVER_SITE -> Icon(BreezeIcons.Shield, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.SHARE -> Icon(Icons.Rounded.Share, null, tint = tint, modifier = Modifier.size(19.dp))
+        SideWindowOption.BOOKMARKS -> Icon(painterResource(R.drawable.ic_bookmark_border), null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.TEXT_SIZE -> Icon(BreezeIcons.TextSize, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.ORIENTATION -> Icon(BreezeIcons.Rotate, null, tint = tint, modifier = Modifier.size(20.dp))
+    }
+}
+
+@Composable
+private fun BottomFloatingMenuButton(
+    label: String,
+    onClick: () -> Unit,
+    icon: @Composable () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primaryContainer,
+            shadowElevation = 2.dp,
+            modifier = Modifier.size(42.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                icon()
+            }
+        }
+        Spacer(modifier = Modifier.height(3.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}

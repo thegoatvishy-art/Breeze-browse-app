@@ -1,0 +1,19 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <path android:fillColor="#FEF3C7" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Steam -->
+    <path android:strokeColor="#B45309" android:strokeWidth="3" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M36,30Q33,24 37,19" />
+    <path android:strokeColor="#B45309" android:strokeWidth="3" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M48,28Q45,21 49,16" />
+    <path android:strokeColor="#B45309" android:strokeWidth="3" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M60,30Q57,24 61,19" />
+    <!-- Handle -->
+    <path android:strokeColor="#78350F" android:strokeWidth="6" android:strokeLineCap="round" android:fillColor="#00000000" android:pathData="M64,44C76,44 76,62 64,62" />
+    <!-- Cup body -->
+    <path android:fillColor="#92400E" android:pathData="M24,38L66,38L63,66C62,72 56,74 45,74C34,74 28,72 27,66Z" />
+    <!-- Saucer -->
+    <path android:fillColor="#D97706" android:pathData="M18,75L72,75C72,79 60,81 45,81C30,81 18,79 18,75Z" />
+    <!-- Foam rim -->
+    <path android:fillColor="#FDE68A" android:pathData="M26,38C26,35 64,35 64,38C64,41 26,41 26,38Z" />
+</vector>

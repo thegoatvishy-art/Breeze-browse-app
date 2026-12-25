@@ -1,0 +1,16 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="96dp"
+    android:height="96dp"
+    android:viewportWidth="96"
+    android:viewportHeight="96">
+    <!-- Sunset sky -->
+    <path android:fillColor="#FEE2E2" android:pathData="M48,0A48,48 0,1 1,48 96A48,48 0,1 1,48 0Z" />
+    <!-- Warm sun -->
+    <path android:fillColor="#FBBF24" android:pathData="M62,28m-10,0a10,10 0,1 0,20 0a10,10 0,1 0,-20 0" />
+    <!-- Back mountain -->
+    <path android:fillColor="#FB7185" android:pathData="M0,74L32,36L60,68L78,48L96,70L96,96L0,96Z" />
+    <!-- Front peaks -->
+    <path android:fillColor="#E11D48" android:pathData="M6,82L38,44L72,82L96,60L96,96L0,96Z" />
+    <!-- Snow cap -->
+    <path android:fillColor="#FFF1F2" android:pathData="M38,44L47,54L41,53L37,58L33,53L29,54Z" />
+</vector>

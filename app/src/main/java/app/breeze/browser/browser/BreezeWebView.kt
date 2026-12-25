@@ -1,0 +1,1255 @@
+package app.breeze.browser.browser
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.Message
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.DownloadListener
+import android.webkit.JavascriptInterface
+import android.webkit.URLUtil
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import app.breeze.browser.data.BlockedElementRule
+import app.breeze.browser.data.BrowserProfile
+import app.breeze.browser.data.ElementPickerState
+import app.breeze.browser.data.MediaItem
+import app.breeze.browser.data.ReaderArticle
+import app.breeze.browser.data.SiteConfig
+import app.breeze.browser.data.UserAgentMode
+import app.breeze.browser.data.WebContextHitTarget
+import org.json.JSONArray
+import org.json.JSONObject
+import org.json.JSONTokener
+import java.io.File
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets
+
+data class WebViewCallbacks(
+    val onPageStarted: (url: String) -> Unit,
+    val onPageFinished: (url: String, title: String, canGoBack: Boolean, canGoForward: Boolean) -> Unit,
+    val onProgressChanged: (progress: Float) -> Unit,
+    val onTitleChanged: (title: String) -> Unit,
+    val onDownloadRequested: (url: String, fileName: String, mimeType: String?, referer: String, userAgent: String) -> Unit,
+    val onNavigationStateChanged: (canGoBack: Boolean, canGoForward: Boolean) -> Unit,
+    val onFindResult: (activeOrdinal: Int, numberOfMatches: Int, isDoneCounting: Boolean) -> Unit = { _, _, _ -> },
+    val onPickerSelection: (ElementPickerState) -> Unit = {},
+    val onBlockedCountTick: () -> Unit = {},
+    val onScrollDirectionChanged: (scrollingDown: Boolean) -> Unit = {},
+    val onLongPressContext: (WebContextHitTarget) -> Unit = {},
+    val onBlockedSiteNavigation: (host: String) -> Unit = {},
+    val onPasswordFormSubmitted: (host: String, username: String, password: String) -> Unit = { _, _, _ -> },
+    val onPasswordFieldFocused: (host: String) -> Unit = {},
+    val onEnterWebsiteFullscreen: (
+        customView: android.view.View,
+        callback: WebChromeClient.CustomViewCallback,
+        videoUrl: String,
+        title: String,
+        currentPosMs: Long,
+        durationMs: Long,
+        referer: String,
+        userAgent: String
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    val onExitWebsiteFullscreen: () -> Unit = {}
+)
+
+/**
+ * Runtime privacy/blocker snapshot readable safely from WebView background threads.
+ */
+@Volatile
+var globalPrivacySnapshot = PrivacySnapshot()
+
+data class PrivacySnapshot(
+    val httpsOnlyMode: Boolean = true,
+    val globalJsEnabled: Boolean = true,
+    val forceDarkWeb: Boolean = false,
+    val siteConfigs: Map<String, SiteConfig> = emptyMap(),
+    val elementRules: List<BlockedElementRule> = emptyList(),
+    val blockedSites: Set<String> = emptySet(),
+    val dataSaverEnabled: Boolean = false,
+    val isMeteredNetwork: Boolean = false,
+    val reduceMedia: Boolean = false,
+    val blockVideo: Boolean = false,
+    val disableAutoplay: Boolean = false,
+    val dataSaverDisabledSites: Set<String> = emptySet()
+) {
+    fun isJsEnabledForHost(host: String): Boolean {
+        val key = host.lowercase().removePrefix("www.")
+        return siteConfigs[key]?.javascriptEnabled ?: globalJsEnabled
+    }
+
+    fun isSiteBlocked(host: String): Boolean {
+        val key = host.lowercase().removePrefix("www.")
+        return key.isNotEmpty() && blockedSites.any { it.lowercase().removePrefix("www.") == key }
+    }
+
+    /** Data Saver is only active on mobile data or metered Wi-Fi networks. */
+    fun isDataSaverActive(): Boolean = dataSaverEnabled && isMeteredNetwork
+
+    private fun isDataSaverAllowedOnHost(host: String): Boolean {
+        if (!isDataSaverActive()) return false
+        val key = host.lowercase().removePrefix("www.")
+        return dataSaverDisabledSites.none { it.lowercase().removePrefix("www.") == key }
+    }
+
+    fun shouldBlockImagesForHost(host: String): Boolean {
+        return reduceMedia && isDataSaverAllowedOnHost(host)
+    }
+
+    fun shouldBlockVideoForHost(host: String): Boolean {
+        return blockVideo && isDataSaverAllowedOnHost(host)
+    }
+
+    fun shouldDisableAutoplayForHost(host: String): Boolean {
+        return disableAutoplay && isDataSaverAllowedOnHost(host)
+    }
+}
+
+object BreezeWebViewFactory {
+
+    private const val DESKTOP_USER_AGENT =
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    private const val FORCE_DARK_CSS_SCRIPT = """
+        (function() {
+          var id = '__breeze_force_dark__';
+          var existing = document.getElementById(id);
+          if (existing) return;
+          var style = document.createElement('style');
+          style.id = id;
+          style.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #0d0d0f !important; } img, video, picture, canvas, svg, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) !important; }';
+          (document.head || document.documentElement).appendChild(style);
+        })();
+    """
+
+    private const val CLEAR_FORCE_DARK_CSS_SCRIPT = """
+        (function() {
+          var existing = document.getElementById('__breeze_force_dark__');
+          if (existing) existing.remove();
+        })();
+    """
+
+    private const val MEDIA_SCAN_SCRIPT = """
+        (function() {
+          var seen = {};
+          var items = [];
+          function add(url, label) {
+            if (!url || url.indexOf('data:') === 0 || url.indexOf('blob:') === 0) return;
+            if (seen[url]) return;
+            seen[url] = true;
+            items.push({ url: url, label: (label || '').slice(0, 64) });
+          }
+          document.querySelectorAll('video').forEach(function(v, i) {
+            if (v.currentSrc) add(v.currentSrc, 'Video ' + (i + 1));
+            if (v.src) add(v.src, 'Video ' + (i + 1));
+            v.querySelectorAll('source').forEach(function(s) {
+              if (s.src) add(s.src, 'Video source ' + (i + 1));
+            });
+          });
+          document.querySelectorAll('audio').forEach(function(a, i) {
+            if (a.currentSrc) add(a.currentSrc, 'Audio ' + (i + 1));
+            if (a.src) add(a.src, 'Audio ' + (i + 1));
+            a.querySelectorAll('source').forEach(function(s) {
+              if (s.src) add(s.src, 'Audio source ' + (i + 1));
+            });
+          });
+          var dlRe = /\.(mp4|mkv|webm|mov|m3u8|ts|mp3|m4a|flac|wav|ogg|aac|pdf|doc|docx|xls|xlsx|ppt|pptx|txt|zip|rar|7z|tar|gz|apk)(\?|#|$)/i;
+          document.querySelectorAll('a[href]').forEach(function(a) {
+            if (a.href && dlRe.test(a.href)) add(a.href, (a.innerText || a.download || '').trim());
+          });
+          document.querySelectorAll('img').forEach(function(img) {
+            var w = img.naturalWidth || img.width || 0;
+            var h = img.naturalHeight || img.height || 0;
+            if (w >= 200 || h >= 200) {
+              add(img.currentSrc || img.src, img.alt ? img.alt.slice(0, 48) : (w + 'x' + h + ' image'));
+            }
+          });
+          return JSON.stringify(items.slice(0, 50));
+        })();
+    """
+
+    private const val READER_EXTRACT_SCRIPT = """
+        (function() {
+          var title = document.title || '';
+          var h1 = document.querySelector('article h1, main h1, h1');
+          if (h1 && h1.innerText && h1.innerText.trim().length > 2) {
+            title = h1.innerText.trim();
+          }
+          var byline = '';
+          var metaAuthor = document.querySelector('meta[name="author"], [rel="author"], .author, .byline');
+          if (metaAuthor) {
+            byline = (metaAuthor.getAttribute && metaAuthor.getAttribute('content')) || metaAuthor.innerText || '';
+            byline = byline.trim().slice(0, 80);
+          }
+          var root = document.querySelector('article') || document.querySelector('main') || document.querySelector('[role="main"]') || document.body;
+          var paras = [];
+          var seen = {};
+          if (root) {
+            var nodes = root.querySelectorAll('h2, h3, p, blockquote, li');
+            for (var i = 0; i < nodes.length && paras.length < 180; i++) {
+              var n = nodes[i];
+              var text = (n.innerText || '').replace(/\s+/g, ' ').trim();
+              if (text.length < (n.tagName === 'H2' || n.tagName === 'H3' ? 4 : 32)) continue;
+              if (seen[text]) continue;
+              seen[text] = true;
+              paras.push(n.tagName === 'H2' || n.tagName === 'H3' ? '## ' + text : text);
+            }
+          }
+          return JSON.stringify({ title: title, byline: byline, paragraphs: paras });
+        })();
+    """
+
+    private const val ELEMENT_PICKER_INIT_SCRIPT = """
+        (function() {
+          if (window.__breezePicker) return;
+          function cssEscapeSimple(s) {
+            return String(s || '').replace(/[^a-zA-Z0-9_-]/g, '');
+          }
+          function buildSelector(el) {
+            if (!el || !el.tagName) return 'body';
+            var tag = el.tagName.toLowerCase();
+            if (tag === 'html' || tag === 'body') return tag;
+            if (el.id && /^[a-zA-Z][\w-]*$/.test(el.id)) return '#' + el.id;
+            var cls = Array.prototype.slice.call(el.classList || [])
+              .filter(function(c) { return /^[a-zA-Z_][\w-]*$/.test(c) && c.indexOf('breeze-') !== 0; })
+              .slice(0, 2);
+            if (cls.length > 0) return tag + '.' + cls.join('.');
+            var p = el.parentElement;
+            if (p) {
+              var same = Array.prototype.filter.call(p.children, function(c) { return c.tagName === el.tagName; });
+              if (same.length > 1) return tag + ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
+            }
+            return tag;
+          }
+          function emit(el) {
+            if (!el) return;
+            var r = el.getBoundingClientRect();
+            var vw = Math.max(1, window.innerWidth || 1);
+            var vh = Math.max(1, window.innerHeight || 1);
+            var payload = JSON.stringify({
+              selector: buildSelector(el),
+              tagName: (el.tagName || '').toLowerCase(),
+              depthIndex: state.depth,
+              maxDepth: Math.max(0, state.chain.length - 1),
+              left: r.left / vw,
+              top: r.top / vh,
+              width: r.width / vw,
+              height: r.height / vh,
+              isPreviewHidden: state.previewHidden
+            });
+            if (window.PickerJsBridge && window.PickerJsBridge.onSelectionChanged) {
+              window.PickerJsBridge.onSelectionChanged(payload);
+            }
+          }
+          function restorePreview() {
+            if (state.previewEl) {
+              state.previewEl.style.display = state.savedDisplay;
+              state.previewEl = null;
+            }
+            state.previewHidden = false;
+          }
+          var state = { chain: [], depth: 0, previewEl: null, savedDisplay: '', previewHidden: false };
+          window.__breezePicker = {
+            selectAt: function(normX, normY) {
+              restorePreview();
+              var x = Math.max(0, Math.min(window.innerWidth - 1, normX * window.innerWidth));
+              var y = Math.max(0, Math.min(window.innerHeight - 1, normY * window.innerHeight));
+              var el = document.elementFromPoint(x, y);
+              if (!el) return;
+              var chain = [];
+              var cur = el;
+              while (cur && cur.tagName && chain.length < 25) {
+                chain.push(cur);
+                if (cur === document.body) break;
+                cur = cur.parentElement;
+              }
+              state.chain = chain;
+              state.depth = 0;
+              emit(chain[0]);
+            },
+            setDepth: function(d) {
+              if (!state.chain.length) return;
+              restorePreview();
+              state.depth = Math.max(0, Math.min(state.chain.length - 1, d));
+              emit(state.chain[state.depth]);
+            },
+            setPreview: function(hidden) {
+              if (!state.chain.length) return;
+              var target = state.chain[state.depth];
+              if (!target) return;
+              if (hidden && !state.previewHidden) {
+                state.previewEl = target;
+                state.savedDisplay = target.style.display || '';
+                target.style.display = 'none';
+                state.previewHidden = true;
+              } else if (!hidden) {
+                restorePreview();
+              }
+              emit(target);
+            },
+            cleanup: function() {
+              restorePreview();
+              state.chain = [];
+              state.depth = 0;
+            }
+          };
+        })();
+    """
+
+    /**
+     * Kept safe under R8 via `-keepclassmembers` and explicit `PickerJsBridge` keep rule in proguard-rules.pro.
+     * Marshals calls back onto the Android main Looper before touching Compose state.
+     */
+    class PickerJsBridge(
+        private val onUpdate: (ElementPickerState) -> Unit
+    ) {
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @JavascriptInterface
+        fun onSelectionChanged(json: String) {
+            try {
+                val obj = JSONObject(json)
+                val state = ElementPickerState(
+                    selector = obj.optString("selector"),
+                    tagName = obj.optString("tagName"),
+                    depthIndex = obj.optInt("depthIndex", 0),
+                    maxDepth = obj.optInt("maxDepth", 0),
+                    left = obj.optDouble("left", 0.0).toFloat(),
+                    top = obj.optDouble("top", 0.0).toFloat(),
+                    width = obj.optDouble("width", 0.0).toFloat(),
+                    height = obj.optDouble("height", 0.0).toFloat(),
+                    isPreviewHidden = obj.optBoolean("isPreviewHidden", false)
+                )
+                mainHandler.post { onUpdate(state) }
+            } catch (_: Exception) {
+                // Ignore malformed payloads from untrusted page scripts.
+            }
+        }
+    }
+
+    fun savedPagesDir(context: Context): File {
+        return File(context.filesDir, "saved_pages").apply {
+            if (!exists()) mkdirs()
+        }
+    }
+
+    fun buildTranslateUrl(url: String, targetLang: String = "en"): String {
+        val encoded = URLEncoder.encode(url, StandardCharsets.UTF_8.name())
+        return "https://translate.google.com/translate?sl=auto&tl=$targetLang&u=$encoded"
+    }
+
+    fun buildTranslateTextUrl(text: String, targetLang: String = "en"): String {
+        val encoded = URLEncoder.encode(text, StandardCharsets.UTF_8.name())
+        return "https://translate.google.com/?sl=auto&tl=$targetLang&text=$encoded&op=translate"
+    }
+
+    fun getSelectedText(webView: WebView, onResult: (String) -> Unit) {
+        if (!webView.settings.javaScriptEnabled) {
+            onResult("")
+            return
+        }
+        webView.evaluateJavascript("(window.getSelection ? window.getSelection().toString() : '').trim()") { raw ->
+            val text = try {
+                if (raw.isNullOrBlank() || raw == "null") "" else (JSONTokener(raw).nextValue() as? String).orEmpty().trim()
+            } catch (_: Exception) {
+                ""
+            }
+            onResult(text)
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun create(
+        context: Context,
+        profileId: String = BrowserProfile.PERSONAL.id,
+        isIncognito: Boolean,
+        desktopMode: Boolean,
+        textZoomPercent: Int,
+        userAgentMode: UserAgentMode = if (desktopMode) UserAgentMode.DESKTOP else UserAgentMode.MOBILE,
+        customUserAgent: String = "",
+        callbacksProvider: () -> WebViewCallbacks
+    ): WebView {
+        val appContext = context.applicationContext
+        val mainHandler = Handler(Looper.getMainLooper())
+        val webView = WebView(context).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+        }
+        // Attach the isolated Chromium WebView profile before any URL load or CookieManager access.
+        ProfileWebViewManager.attachProfile(webView, profileId)
+
+        val mobileUserAgent = webView.settings.userAgentString
+        val lastMainFrameHost = java.util.concurrent.atomic.AtomicReference("")
+        webView.tag = mobileUserAgent
+
+        val resolvedUa = when {
+            userAgentMode == UserAgentMode.CUSTOM && customUserAgent.isNotBlank() -> customUserAgent.trim()
+            desktopMode || userAgentMode == UserAgentMode.DESKTOP -> DESKTOP_USER_AGENT
+            else -> mobileUserAgent
+        }
+
+        with(webView.settings) {
+            javaScriptEnabled = globalPrivacySnapshot.globalJsEnabled
+            domStorageEnabled = !isIncognito
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportZoom(true)
+            setSupportMultipleWindows(false)
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+            mediaPlaybackRequiresUserGesture = true
+            allowFileAccess = false
+            allowContentAccess = true
+            textZoom = textZoomPercent.coerceIn(50, 200)
+            userAgentString = resolvedUa
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                isAlgorithmicDarkeningAllowed = globalPrivacySnapshot.forceDarkWeb
+            }
+        }
+
+        webView.addJavascriptInterface(
+            PickerJsBridge { state -> callbacksProvider().onPickerSelection(state) },
+            "PickerJsBridge"
+        )
+        webView.addJavascriptInterface(
+            PasswordJsBridge(
+                onSubmit = { host, user, pass ->
+                    callbacksProvider().onPasswordFormSubmitted(host, user, pass)
+                },
+                onFocus = { host ->
+                    callbacksProvider().onPasswordFieldFocused(host)
+                }
+            ),
+            "BreezePasswordBridge"
+        )
+
+        ProfileWebViewManager.cookieManagerFor(profileId).apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(webView, true)
+        }
+
+        webView.setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
+            callbacksProvider().onFindResult(activeMatchOrdinal, numberOfMatches, isDoneCounting)
+        }
+
+        // Scroll direction detection for hide-toolbar-on-scroll & auto-hiding exit-fullscreen icon.
+        webView.setOnScrollChangeListener { _, _, scrollY, _, oldScrollY ->
+            val delta = scrollY - oldScrollY
+            if (delta > 18) {
+                callbacksProvider().onScrollDirectionChanged(true)
+            } else if (delta < -18 || scrollY <= 4) {
+                callbacksProvider().onScrollDirectionChanged(false)
+            }
+        }
+
+        // Long-press webpage context menu honoring the 12 ContextMenuOption toggles.
+        webView.setOnLongClickListener { view ->
+            val wv = view as? WebView ?: return@setOnLongClickListener false
+            val hit = wv.hitTestResult
+            val type = hit.type
+            val extra = hit.extra.orEmpty()
+            when (type) {
+                WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE -> {
+                    val msgHandler = Handler(Looper.getMainLooper()) { msg ->
+                        val linkUrl = msg.data?.getString("url").orEmpty()
+                        val title = msg.data?.getString("title").orEmpty()
+                        callbacksProvider().onLongPressContext(
+                            WebContextHitTarget(
+                                linkUrl = linkUrl,
+                                imageUrl = extra,
+                                linkText = title,
+                                isImage = extra.isNotBlank(),
+                                isLink = linkUrl.isNotBlank()
+                            )
+                        )
+                        true
+                    }
+                    wv.requestFocusNodeHref(Message.obtain(msgHandler))
+                    true
+                }
+                WebView.HitTestResult.SRC_ANCHOR_TYPE,
+                WebView.HitTestResult.ANCHOR_TYPE -> {
+                    val msgHandler = Handler(Looper.getMainLooper()) { msg ->
+                        val linkUrl = msg.data?.getString("url").orEmpty().ifBlank { extra }
+                        val title = msg.data?.getString("title").orEmpty()
+                        callbacksProvider().onLongPressContext(
+                            WebContextHitTarget(
+                                linkUrl = linkUrl,
+                                linkText = title,
+                                isLink = linkUrl.isNotBlank()
+                            )
+                        )
+                        true
+                    }
+                    wv.requestFocusNodeHref(Message.obtain(msgHandler))
+                    true
+                }
+                WebView.HitTestResult.IMAGE_TYPE -> {
+                    callbacksProvider().onLongPressContext(
+                        WebContextHitTarget(
+                            imageUrl = extra,
+                            isImage = extra.isNotBlank()
+                        )
+                    )
+                    true
+                }
+                else -> false
+            }
+        }
+
+        webView.setDownloadListener(
+            DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
+                if (url.isNullOrBlank()) return@DownloadListener
+                val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+                    .ifBlank { "download" }
+                val referer = webView.url.orEmpty()
+                val ua = userAgent.orEmpty().ifBlank { webView.settings.userAgentString.orEmpty() }
+                callbacksProvider().onDownloadRequested(url, guessedName, mimeType, referer, ua)
+            }
+        )
+
+        // Track host upgraded once per navigation to avoid infinite HTTPS-redirect loops.
+        val upgradedOnceUrls = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest
+            ): WebResourceResponse? {
+                if (request.isForMainFrame) return null
+                val uri = request.url ?: return null
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme != "http" && scheme != "https") return null
+                val pageHost = lastMainFrameHost.get()
+                if (globalPrivacySnapshot.shouldBlockVideoForHost(pageHost)) {
+                    val accept = request.requestHeaders["Accept"]?.lowercase().orEmpty()
+                    val path = uri.path?.lowercase().orEmpty()
+                    val isVideoExt = path.endsWith(".mp4") || path.endsWith(".mkv") ||
+                        path.endsWith(".webm") || path.endsWith(".mov") || path.endsWith(".avi") ||
+                        path.endsWith(".m4v") || path.endsWith(".m3u8") || path.endsWith(".mpd") ||
+                        path.endsWith(".flv")
+                    if (isVideoExt || accept.startsWith("video/")) {
+                        return AdBlocker.emptyResponse()
+                    }
+                }
+                if (AdBlocker.shouldBlock(uri, pageHost)) {
+                    mainHandler.post { callbacksProvider().onBlockedCountTick() }
+                    return AdBlocker.emptyResponse()
+                }
+                return null
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView,
+                request: WebResourceRequest
+            ): Boolean {
+                val uri = request.url ?: return false
+                val scheme = uri.scheme?.lowercase().orEmpty()
+                if (scheme == "http" || scheme == "https" || scheme == "about") {
+                    view.settings.allowFileAccess = false
+                    val rawUrl = uri.toString()
+                    val host = UrlUtils.canonicalHost(rawUrl)
+                    if (host.isNotEmpty() && globalPrivacySnapshot.isSiteBlocked(host)) {
+                        callbacksProvider().onBlockedSiteNavigation(host)
+                        return true
+                    }
+                    val upgraded = UrlUtils.upgradeToHttpsIfNeeded(rawUrl, globalPrivacySnapshot.httpsOnlyMode)
+                    if (upgraded != rawUrl && upgraded !in upgradedOnceUrls) {
+                        upgradedOnceUrls.add(upgraded)
+                        view.loadUrl(upgraded)
+                        return true
+                    }
+                    if (host.isNotEmpty()) {
+                        lastMainFrameHost.set(host)
+                        applyJsForHost(view, host)
+                        applyDataSaverForHost(view, host)
+                    }
+                    return false
+                }
+                if (scheme == "file") {
+                    val allowedRoot = savedPagesDir(appContext).canonicalPath
+                    val targetPath = try {
+                        File(uri.path.orEmpty()).canonicalPath
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    return !targetPath.startsWith(allowedRoot)
+                }
+                return try {
+                    val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    view.context.startActivity(intent)
+                    true
+                } catch (_: Exception) {
+                    true
+                }
+            }
+
+            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+                val safeUrl = url.orEmpty()
+                val host = UrlUtils.canonicalHost(safeUrl)
+                if (host.isNotEmpty()) {
+                    lastMainFrameHost.set(host)
+                    applyJsForHost(view, host)
+                    applyDataSaverForHost(view, host)
+                }
+                val cb = callbacksProvider()
+                cb.onPageStarted(safeUrl)
+                cb.onNavigationStateChanged(view.canGoBack(), view.canGoForward())
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                val safeUrl = url.orEmpty()
+                val host = UrlUtils.canonicalHost(safeUrl)
+                if (host.isNotEmpty()) {
+                    lastMainFrameHost.set(host)
+                }
+                upgradedOnceUrls.clear()
+                applyDataSaverForHost(view, host)
+                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb)
+                applyBlockedElementsCss(view, host, globalPrivacySnapshot.elementRules)
+                if (view.settings.javaScriptEnabled && host.isNotEmpty()) {
+                    view.evaluateJavascript(PASSWORD_HOOK_SCRIPT, null)
+                }
+
+                val safeTitle = view.title.orEmpty().ifBlank { UrlUtils.displayHost(safeUrl) }
+                callbacksProvider().onPageFinished(
+                    safeUrl,
+                    safeTitle,
+                    view.canGoBack(),
+                    view.canGoForward()
+                )
+            }
+        }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView, newProgress: Int) {
+                callbacksProvider().onProgressChanged(newProgress / 100f)
+            }
+
+            override fun onReceivedTitle(view: WebView, title: String?) {
+                if (!title.isNullOrBlank()) {
+                    callbacksProvider().onTitleChanged(title)
+                }
+            }
+
+            override fun onShowCustomView(view: android.view.View?, callback: CustomViewCallback?) {
+                if (view == null || callback == null) {
+                    super.onShowCustomView(view, callback)
+                    return
+                }
+                val pageUrl = webView.url.orEmpty()
+                val pageTitle = webView.title.orEmpty().ifBlank { UrlUtils.displayHost(pageUrl) }
+                val ua = webView.settings.userAgentString.orEmpty()
+                if (!webView.settings.javaScriptEnabled) {
+                    callbacksProvider().onEnterWebsiteFullscreen(
+                        view, callback, "", pageTitle, 0L, -1L, pageUrl, ua
+                    )
+                    return
+                }
+                webView.evaluateJavascript(ACTIVE_VIDEO_INFO_SCRIPT) { raw ->
+                    var src = ""
+                    var posMs = 0L
+                    var durMs = -1L
+                    var title = pageTitle
+                    try {
+                        val unwrapped = JSONTokener(raw ?: "null").nextValue() as? String
+                        if (!unwrapped.isNullOrBlank()) {
+                            val obj = JSONObject(unwrapped)
+                            src = obj.optString("src").trim()
+                            val t = obj.optDouble("currentTime", 0.0)
+                            if (t.isFinite() && t > 0.0) posMs = (t * 1000.0).toLong()
+                            val d = obj.optDouble("duration", -1.0)
+                            if (d.isFinite() && d > 0.0) durMs = (d * 1000.0).toLong()
+                            val vt = obj.optString("title").trim()
+                            if (vt.isNotBlank()) title = vt
+                        }
+                    } catch (_: Exception) {
+                        // Fall back cleanly to custom view
+                    }
+                    callbacksProvider().onEnterWebsiteFullscreen(
+                        view, callback, src, title, posMs, durMs, pageUrl, ua
+                    )
+                }
+            }
+
+            override fun onHideCustomView() {
+                callbacksProvider().onExitWebsiteFullscreen()
+            }
+        }
+
+        return webView
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    fun applyJsForHost(webView: WebView, host: String) {
+        val enabled = globalPrivacySnapshot.isJsEnabledForHost(host)
+        if (webView.settings.javaScriptEnabled != enabled) {
+            webView.settings.javaScriptEnabled = enabled
+        }
+    }
+
+    fun applyDataSaverForHost(webView: WebView, host: String) {
+        val blockImages = globalPrivacySnapshot.shouldBlockImagesForHost(host)
+        val blockVideo = globalPrivacySnapshot.shouldBlockVideoForHost(host)
+        val disableAutoplay = globalPrivacySnapshot.shouldDisableAutoplayForHost(host)
+
+        if (webView.settings.loadsImagesAutomatically == blockImages) {
+            webView.settings.loadsImagesAutomatically = !blockImages
+        }
+        if (webView.settings.blockNetworkImage != blockImages) {
+            webView.settings.blockNetworkImage = blockImages
+        }
+        if (webView.settings.mediaPlaybackRequiresUserGesture != disableAutoplay) {
+            webView.settings.mediaPlaybackRequiresUserGesture = disableAutoplay
+        }
+        if (webView.settings.javaScriptEnabled) {
+            val js = """
+                (function() {
+                  var vidStyleId = '__breeze_block_video__';
+                  var oldVidStyle = document.getElementById(vidStyleId);
+                  if ($blockVideo) {
+                    if (!oldVidStyle) {
+                      oldVidStyle = document.createElement('style');
+                      oldVidStyle.id = vidStyleId;
+                      oldVidStyle.textContent = 'video, source[type^="video"] { display: none !important; visibility: hidden !important; }';
+                      (document.head || document.documentElement).appendChild(oldVidStyle);
+                    }
+                    document.querySelectorAll('video').forEach(function(v) {
+                      try { v.pause(); v.removeAttribute('src'); v.load(); } catch(e) {}
+                    });
+                  } else if (oldVidStyle) {
+                    oldVidStyle.remove();
+                  }
+
+                  if ($disableAutoplay) {
+                    document.querySelectorAll('video, audio').forEach(function(m) {
+                      try {
+                        m.autoplay = false;
+                        m.removeAttribute('autoplay');
+                        if (!m.paused) m.pause();
+                      } catch(e) {}
+                    });
+                    if (!window.__breezeAutoplayGuard) {
+                      window.__breezeAutoplayGuard = true;
+                      document.addEventListener('play', function(ev) {
+                        if (window.__breezeDisableAutoplay && ev.target && !ev.isTrusted) {
+                          try { ev.target.pause(); } catch(e) {}
+                        }
+                      }, true);
+                    }
+                  }
+                  window.__breezeDisableAutoplay = $disableAutoplay;
+                })();
+            """.trimIndent()
+            webView.evaluateJavascript(js, null)
+        }
+    }
+
+    fun exportCookiesJson(
+        hosts: Set<String>,
+        profileId: String = BrowserProfile.PERSONAL.id
+    ): JSONObject {
+        val obj = JSONObject()
+        val cm = try { ProfileWebViewManager.cookieManagerFor(profileId) } catch (_: Exception) { return obj }
+        hosts.filter { it.isNotBlank() }.take(80).forEach { host ->
+            val url = if (host.startsWith("http")) host else "https://$host"
+            val cookie = try { cm.getCookie(url) } catch (_: Exception) { null }
+            if (!cookie.isNullOrBlank()) obj.put(url, cookie)
+        }
+        return obj
+    }
+
+    fun importCookiesJson(
+        cookiesObj: JSONObject,
+        profileId: String = BrowserProfile.PERSONAL.id
+    ) {
+        val cm = try { ProfileWebViewManager.cookieManagerFor(profileId) } catch (_: Exception) { return }
+        val keys = cookiesObj.keys()
+        while (keys.hasNext()) {
+            val url = keys.next()
+            val rawCookies = cookiesObj.optString(url)
+            if (rawCookies.isBlank()) continue
+            rawCookies.split(';').forEach { part ->
+                val trimmed = part.trim()
+                if (trimmed.isNotEmpty()) {
+                    try { cm.setCookie(url, trimmed) } catch (_: Exception) {}
+                }
+            }
+        }
+        try { cm.flush() } catch (_: Exception) {}
+    }
+
+    fun exportLocalStorageForWebViews(
+        webViews: List<WebView>,
+        onComplete: (JSONObject) -> Unit
+    ) {
+        val active = webViews.filter { !it.url.isNullOrBlank() && it.settings.javaScriptEnabled }
+        if (active.isEmpty()) {
+            onComplete(JSONObject())
+            return
+        }
+        val result = JSONObject()
+        var remaining = active.size
+        active.forEach { wv ->
+            val url = wv.url.orEmpty()
+            val host = UrlUtils.canonicalHost(url)
+            if (host.isBlank()) {
+                remaining--
+                if (remaining == 0) onComplete(result)
+                return@forEach
+            }
+            wv.evaluateJavascript(
+                "(function(){try{var o={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);o[k]=localStorage.getItem(k);}return JSON.stringify(o);}catch(e){return '{}';}})();"
+            ) { raw ->
+                try {
+                    val unwrapped = JSONTokener(raw ?: "{}").nextValue() as? String ?: "{}"
+                    val parsed = JSONObject(unwrapped)
+                    if (parsed.length() > 0) result.put(host, parsed)
+                } catch (_: Exception) {}
+                remaining--
+                if (remaining == 0) onComplete(result)
+            }
+        }
+    }
+
+    fun applyLocalStorageToWebViews(storageObj: JSONObject, webViews: List<WebView>) {
+        webViews.forEach { wv ->
+            val host = UrlUtils.canonicalHost(wv.url.orEmpty())
+            val siteData = storageObj.optJSONObject(host) ?: return@forEach
+            if (!wv.settings.javaScriptEnabled) return@forEach
+            val quoted = JSONObject.quote(siteData.toString())
+            wv.evaluateJavascript(
+                "(function(){try{var d=JSON.parse($quoted);Object.keys(d).forEach(function(k){localStorage.setItem(k,d[k]);});}catch(e){}})();",
+                null
+            )
+        }
+    }
+
+    fun applyForceDark(webView: WebView, enabled: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            webView.settings.isAlgorithmicDarkeningAllowed = enabled
+        }
+        if (webView.settings.javaScriptEnabled) {
+            webView.evaluateJavascript(
+                if (enabled) FORCE_DARK_CSS_SCRIPT else CLEAR_FORCE_DARK_CSS_SCRIPT,
+                null
+            )
+        }
+    }
+
+    fun applyBlockedElementsCss(
+        webView: WebView,
+        host: String,
+        rules: List<BlockedElementRule>
+    ) {
+        if (!webView.settings.javaScriptEnabled || host.isBlank()) return
+        val hostKey = host.lowercase().removePrefix("www.")
+        val selectors = rules
+            .filter { it.host.lowercase().removePrefix("www.") == hostKey }
+            .map { it.cssSelector }
+            .filter { it.isNotBlank() }
+
+        val cssText = if (selectors.isEmpty()) "" else "${selectors.joinToString(", ")} { display: none !important; }"
+        val quoted = JSONObject.quote(cssText)
+        val js = """
+            (function() {
+              var id = '__breeze_elem_rules__';
+              var old = document.getElementById(id);
+              if (!$quoted) { if (old) old.remove(); return; }
+              if (!old) {
+                old = document.createElement('style');
+                old.id = id;
+                (document.head || document.documentElement).appendChild(old);
+              }
+              old.textContent = $quoted;
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    fun startElementPicker(webView: WebView) {
+        webView.evaluateJavascript(ELEMENT_PICKER_INIT_SCRIPT, null)
+    }
+
+    fun selectElementAtNormalized(webView: WebView, normX: Float, normY: Float) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.selectAt($normX, $normY);",
+            null
+        )
+    }
+
+    fun setPickerDepth(webView: WebView, depth: Int) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.setDepth($depth);",
+            null
+        )
+    }
+
+    fun setPickerPreview(webView: WebView, hidden: Boolean) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.setPreview($hidden);",
+            null
+        )
+    }
+
+    fun stopElementPicker(webView: WebView) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.cleanup();",
+            null
+        )
+    }
+
+    fun scrollPage(webView: WebView, direction: Int) {
+        val dir = if (direction < 0) -1 else 1
+        if (webView.settings.javaScriptEnabled) {
+            webView.evaluateJavascript(
+                "window.scrollBy({ top: Math.round((window.innerHeight || 600) * 0.65 * $dir), behavior: 'smooth' });",
+                null
+            )
+        } else {
+            val delta = ((webView.height.coerceAtLeast(400)) * 0.65f * dir).toInt()
+            webView.scrollBy(0, delta)
+        }
+    }
+
+    fun applyDesktopMode(webView: WebView, desktopMode: Boolean, reload: Boolean = true) {
+        val defaultUa = webView.tag as? String ?: return
+        val targetUa = if (desktopMode) DESKTOP_USER_AGENT else defaultUa
+        if (webView.settings.userAgentString != targetUa) {
+            webView.settings.userAgentString = targetUa
+            if (reload) webView.reload()
+        }
+    }
+
+    fun applyUserAgent(
+        webView: WebView,
+        mode: UserAgentMode,
+        customUserAgent: String,
+        reload: Boolean = true
+    ) {
+        val defaultUa = webView.tag as? String ?: return
+        val targetUa = when (mode) {
+            UserAgentMode.MOBILE -> defaultUa
+            UserAgentMode.DESKTOP -> DESKTOP_USER_AGENT
+            UserAgentMode.CUSTOM -> customUserAgent.trim().ifBlank { defaultUa }
+        }
+        if (webView.settings.userAgentString != targetUa) {
+            webView.settings.userAgentString = targetUa
+            if (reload) webView.reload()
+        }
+    }
+
+    fun applyTextZoom(webView: WebView, percent: Int) {
+        val clamped = percent.coerceIn(50, 200)
+        if (webView.settings.textZoom != clamped) {
+            webView.settings.textZoom = clamped
+        }
+    }
+
+    fun loadSavedArchive(webView: WebView, context: Context, filePath: String): Boolean {
+        return try {
+            val allowedRoot = savedPagesDir(context).canonicalPath
+            val file = File(filePath)
+            if (!file.exists() || !file.canonicalPath.startsWith(allowedRoot)) {
+                false
+            } else {
+                webView.settings.allowFileAccess = true
+                webView.loadUrl("file://${file.canonicalPath}")
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun savePageOffline(
+        webView: WebView,
+        context: Context,
+        title: String,
+        onSaved: (filePath: String?, sizeBytes: Long) -> Unit
+    ) {
+        val sanitized = title
+            .replace(Regex("[^a-zA-Z0-9_-]"), "_")
+            .take(40)
+            .ifBlank { "page" }
+        val target = File(savedPagesDir(context), "${sanitized}_${System.currentTimeMillis()}.mht")
+        webView.saveWebArchive(target.absolutePath, false) { savedPath ->
+            if (!savedPath.isNullOrBlank()) {
+                val f = File(savedPath)
+                onSaved(savedPath, if (f.exists()) f.length() else 0L)
+            } else {
+                onSaved(null, 0L)
+            }
+        }
+    }
+
+    fun extractReaderArticle(
+        webView: WebView,
+        url: String,
+        onResult: (ReaderArticle?) -> Unit
+    ) {
+        webView.evaluateJavascript(READER_EXTRACT_SCRIPT) { raw ->
+            if (raw.isNullOrBlank() || raw == "null") {
+                onResult(null)
+                return@evaluateJavascript
+            }
+            val article = try {
+                val unwrapped = JSONTokener(raw).nextValue() as? String ?: return@evaluateJavascript onResult(null)
+                val obj = JSONObject(unwrapped)
+                val parasJson = obj.optJSONArray("paragraphs") ?: JSONArray()
+                val paras = buildList(parasJson.length()) {
+                    for (i in 0 until parasJson.length()) {
+                        val line = parasJson.optString(i).trim()
+                        if (line.isNotEmpty()) add(line)
+                    }
+                }
+                if (paras.isEmpty()) null else ReaderArticle(
+                    title = obj.optString("title").ifBlank { UrlUtils.displayHost(url) },
+                    byline = obj.optString("byline"),
+                    host = UrlUtils.displayHost(url),
+                    paragraphs = paras
+                )
+            } catch (_: Exception) {
+                null
+            }
+            onResult(article)
+        }
+    }
+
+    fun scanMedia(webView: WebView, onResult: (List<MediaItem>) -> Unit) {
+        if (!webView.settings.javaScriptEnabled) {
+            onResult(emptyList())
+            return
+        }
+        webView.evaluateJavascript(MEDIA_SCAN_SCRIPT) { raw ->
+            if (raw.isNullOrBlank() || raw == "null") {
+                onResult(emptyList())
+                return@evaluateJavascript
+            }
+            val parsed = try {
+                val unwrapped = JSONTokener(raw).nextValue() as? String ?: "[]"
+                val array = JSONArray(unwrapped)
+                buildList(array.length()) {
+                    for (i in 0 until array.length()) {
+                        val obj = array.getJSONObject(i)
+                        val url = obj.optString("url")
+                        val rawLabel = obj.optString("label")
+                        val built = MultiPartDownloader.buildMediaItem(
+                            url = url,
+                            label = rawLabel.ifBlank { MultiPartDownloader.guessFileName(url, null, "") },
+                            sizeBytes = 0L
+                        )
+                        if (built != null) add(built)
+                    }
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            onResult(parsed)
+        }
+    }
+
+    fun destroySafely(webView: WebView) {
+        try {
+            webView.stopLoading()
+            webView.onPause()
+            webView.removeJavascriptInterface("PickerJsBridge")
+            webView.removeJavascriptInterface("BreezePasswordBridge")
+            webView.setDownloadListener(null)
+            webView.setOnLongClickListener(null)
+            webView.setOnScrollChangeListener(null)
+            webView.setFindListener(null)
+            webView.webChromeClient = null
+            webView.webViewClient = WebViewClient()
+            (webView.parent as? ViewGroup)?.removeView(webView)
+            webView.loadUrl("about:blank")
+            webView.clearHistory()
+            webView.removeAllViews()
+            webView.destroy()
+        } catch (_: Exception) {
+            // Best-effort teardown when WebView was already destroyed.
+        }
+    }
+
+    fun clearBrowsingData(
+        context: Context,
+        webView: WebView?,
+        clearCache: Boolean,
+        clearHistory: Boolean,
+        clearCookies: Boolean,
+        clearStorage: Boolean,
+        profileId: String = BrowserProfile.PERSONAL.id
+    ) {
+        if (clearCache) {
+            webView?.clearCache(true)
+            context.cacheDir.deleteRecursively()
+        }
+        if (clearHistory) {
+            webView?.clearHistory()
+        }
+        if (clearCookies) {
+            val cm = ProfileWebViewManager.cookieManagerFor(profileId)
+            cm.removeAllCookies(null)
+            cm.flush()
+        }
+        if (clearStorage) {
+            webView?.clearFormData()
+            ProfileWebViewManager.webStorageFor(profileId).deleteAllData()
+        }
+    }
+
+    class PasswordJsBridge(
+        private val onSubmit: (host: String, username: String, password: String) -> Unit,
+        private val onFocus: (host: String) -> Unit
+    ) {
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        @JavascriptInterface
+        fun onCredentialsSubmitted(host: String?, username: String?, password: String?) {
+            val h = UrlUtils.canonicalHost(host.orEmpty())
+            val u = username.orEmpty().trim()
+            val p = password.orEmpty()
+            if (h.isNotEmpty() && u.isNotEmpty() && p.isNotEmpty()) {
+                mainHandler.post { onSubmit(h, u, p) }
+            }
+        }
+
+        @JavascriptInterface
+        fun onPasswordFocused(host: String?) {
+            val h = UrlUtils.canonicalHost(host.orEmpty())
+            if (h.isNotEmpty()) {
+                mainHandler.post { onFocus(h) }
+            }
+        }
+    }
+
+    fun fillCredentials(webView: WebView, username: String, password: String) {
+        if (!webView.settings.javaScriptEnabled) return
+        val qUser = JSONObject.quote(username)
+        val qPass = JSONObject.quote(password)
+        val js = """
+            (function() {
+              function setVal(el, val) {
+                if (!el) return;
+                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                if (setter) setter.call(el, val); else el.value = val;
+                el.dispatchEvent(new Event('input', { bubbles: true }));
+                el.dispatchEvent(new Event('change', { bubbles: true }));
+              }
+              var pw = document.querySelector('input[type="password"]');
+              if (pw) {
+                setVal(pw, $qPass);
+                var form = pw.form || document;
+                var userInputs = form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[autocomplete="username"]');
+                for (var i = 0; i < userInputs.length; i++) {
+                  var inp = userInputs[i];
+                  if (inp.offsetParent !== null) {
+                    setVal(inp, $qUser);
+                    break;
+                  }
+                }
+              }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    fun pauseActiveVideos(webView: WebView) {
+        if (!webView.settings.javaScriptEnabled) return
+        webView.evaluateJavascript(
+            "(function(){document.querySelectorAll('video').forEach(function(v){try{v.pause();}catch(e){}});})();",
+            null
+        )
+    }
+
+    private const val ACTIVE_VIDEO_INFO_SCRIPT = """
+        (function() {
+          try {
+            var vids = Array.prototype.slice.call(document.querySelectorAll('video'));
+            var best = null;
+            for (var i = 0; i < vids.length; i++) {
+              var v = vids[i];
+              if (!v.paused || (v.currentTime && v.currentTime > 0)) { best = v; break; }
+            }
+            if (!best && vids.length > 0) best = vids[0];
+            if (!best) return JSON.stringify({ src: '', currentTime: 0, duration: -1, title: document.title || '' });
+            var src = best.currentSrc || best.src || '';
+            if (!src) {
+              var s = best.querySelector('source[src]');
+              if (s) src = s.src || '';
+            }
+            if (src && src.indexOf('blob:') === 0) src = '';
+            return JSON.stringify({
+              src: src,
+              currentTime: isFinite(best.currentTime) ? best.currentTime : 0,
+              duration: isFinite(best.duration) ? best.duration : -1,
+              title: document.title || ''
+            });
+          } catch(e) {
+            return JSON.stringify({ src: '', currentTime: 0, duration: -1, title: '' });
+          }
+        })();
+    """
+
+    private const val PASSWORD_HOOK_SCRIPT = """
+        (function() {
+          if (window.__breezePwHooked) return;
+          window.__breezePwHooked = true;
+          function findUser(root) {
+            var sel = 'input[type="email"], input[autocomplete="username"], input[name*="email" i], input[name*="user" i], input[type="text"]';
+            var list = root.querySelectorAll(sel);
+            for (var i = 0; i < list.length; i++) {
+              if (list[i].value && list[i].value.trim().length > 0) return list[i].value.trim();
+            }
+            return '';
+          }
+          function capture(root) {
+            try {
+              var pw = root.querySelector('input[type="password"]');
+              if (!pw || !pw.value) return;
+              var user = findUser(root) || findUser(document);
+              if (user && window.BreezePasswordBridge && window.BreezePasswordBridge.onCredentialsSubmitted) {
+                window.BreezePasswordBridge.onCredentialsSubmitted(location.href, user, pw.value);
+              }
+            } catch(e) {}
+          }
+          document.addEventListener('submit', function(ev) {
+            if (ev.target) capture(ev.target);
+          }, true);
+          document.addEventListener('focusin', function(ev) {
+            var el = ev.target;
+            if (!el || el.tagName !== 'INPUT') return;
+            var t = (el.type || '').toLowerCase();
+            var ac = (el.autocomplete || '').toLowerCase();
+            if (t === 'password' || t === 'email' || ac.indexOf('username') >= 0 || ac.indexOf('password') >= 0) {
+              if (window.BreezePasswordBridge && window.BreezePasswordBridge.onPasswordFocused) {
+                window.BreezePasswordBridge.onPasswordFocused(location.href);
+              }
+            }
+          }, true);
+          document.addEventListener('click', function(ev) {
+            var btn = ev.target && ev.target.closest ? ev.target.closest('button[type="submit"],input[type="submit"],button') : null;
+            if (!btn) return;
+            var form = btn.form || document;
+            capture(form);
+          }, true);
+        })();
+    """
+}
