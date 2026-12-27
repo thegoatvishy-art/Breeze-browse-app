@@ -12,6 +12,11 @@ on:
           - "patch"
           - "minor"
           - "major"
+      validation_only:
+        description: "Validate signing secrets, keystore, and signed APK without tagging or publishing a release."
+        required: false
+        type: boolean
+        default: false
   push:
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
@@ -26,7 +31,7 @@ permissions:
 
 jobs:
   release:
-    name: Build Signed APK & Publish Release
+    name: Build Signed APK & Validate / Publish Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -42,6 +47,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TYPE: ${{ github.event.inputs.release_type }}
+          VALIDATION_ONLY: ${{ github.event.inputs.validation_only }}
           REF_NAME: ${{ github.ref_name }}
           EXPECTED_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
@@ -60,6 +66,7 @@ jobs:
 
           event_name = os.environ["EVENT_NAME"]
           release_type = os.environ.get("RELEASE_TYPE", "").strip().lower()
+          validation_only = os.environ.get("VALIDATION_ONLY", "false").strip().lower() == "true"
           ref_name = os.environ.get("REF_NAME", "").strip()
           source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           gh_token = os.environ.get("GH_TOKEN", "")
@@ -104,7 +111,18 @@ jobs:
           stable_versions.sort(key=lambda item: (item[0], item[1], item[2]))
           prev_tag = stable_versions[-1][3] if stable_versions else ""
 
-          if event_name == "workflow_dispatch":
+          if event_name == "workflow_dispatch" and validation_only:
+              is_validation_only = "true"
+              should_create_tag = "false"
+              should_publish_release = "false"
+              if stable_versions:
+                  major, minor, patch, _ = stable_versions[-1]
+              else:
+                  major, minor, patch = 1, 0, 0
+              tag = f"v{major}.{minor}.{patch}"
+          elif event_name == "workflow_dispatch":
+              is_validation_only = "false"
+              should_publish_release = "true"
               if release_type not in ("patch", "minor", "major"):
                   sys.exit(f"ERROR: Invalid release_type '{release_type}'. Expected patch, minor, or major.")
               if not stable_versions:
@@ -127,6 +145,8 @@ jobs:
               if local_exists or remote_tag_exists(tag):
                   sys.exit(f"ERROR: Release tag '{tag}' already exists. Refusing to overwrite.")
           elif event_name == "push":
+              is_validation_only = "false"
+              should_publish_release = "true"
               m = SEMVER_RE.match(ref_name)
               if not m:
                   sys.exit(f"ERROR: Tag '{ref_name}' is not a valid stable SemVer tag (expected vMAJOR.MINOR.PATCH).")
@@ -139,16 +159,18 @@ jobs:
           else:
               sys.exit(f"ERROR: Unsupported event_name '{event_name}'.")
 
-          if release_exists_on_github(tag):
+          if should_publish_release == "true" and release_exists_on_github(tag):
               sys.exit(f"ERROR: GitHub Release for '{tag}' already exists. Aborting to prevent duplicate release.")
 
           version_name = f"{major}.{minor}.{patch}"
           version_code = check_bounds(major, minor, patch)
-          apk_name = f"Breeze-Browser-{tag}.apk"
+          apk_name = f"Breeze-Browser-{tag}-validation.apk" if is_validation_only == "true" else f"Breeze-Browser-{tag}.apk"
 
+          print(f"Validation-only mode: {is_validation_only}")
           print(f"Previous stable tag: {prev_tag or 'none (initial release)'}")
-          print(f"Resolved release: tag={tag}, versionName={version_name}, versionCode={version_code}, sourceSha={source_sha}")
+          print(f"Resolved build metadata: tag={tag}, versionName={version_name}, versionCode={version_code}, sourceSha={source_sha}")
           print(f"Create tag after build: {should_create_tag}")
+          print(f"Publish GitHub Release: {should_publish_release}")
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"tag={tag}\n")
@@ -157,7 +179,9 @@ jobs:
               out.write(f"apk_name={apk_name}\n")
               out.write(f"prev_tag={prev_tag}\n")
               out.write(f"source_sha={source_sha}\n")
+              out.write(f"is_validation_only={is_validation_only}\n")
               out.write(f"should_create_tag={should_create_tag}\n")
+              out.write(f"should_publish_release={should_publish_release}\n")
           PY
 
       - name: Validate required signing secrets
@@ -354,6 +378,7 @@ jobs:
           echo "Verified release artifact: release-dist/${APK_NAME} (${APK_SIZE})" | tee -a release-logs/apk-verification.log
 
       - name: Generate structured release notes
+        if: steps.version.outputs.should_publish_release == 'true' && steps.version.outputs.is_validation_only != 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
           PREV_TAG: ${{ steps.version.outputs.prev_tag }}
@@ -421,7 +446,7 @@ jobs:
           PY
 
       - name: Create and push release tag on exact built commit
-        if: steps.version.outputs.should_create_tag == 'true'
+        if: steps.version.outputs.should_create_tag == 'true' && steps.version.outputs.is_validation_only != 'true'
         env:
           TAG: ${{ steps.version.outputs.tag }}
           SOURCE_SHA: ${{ steps.version.outputs.source_sha }}
@@ -439,6 +464,7 @@ jobs:
           echo "Created and pushed tag ${TAG} at commit ${SOURCE_SHA}."
 
       - name: Publish GitHub Release
+        if: steps.version.outputs.should_publish_release == 'true' && steps.version.outputs.is_validation_only != 'true'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
@@ -450,6 +476,23 @@ jobs:
           files: |
             release-dist/${{ steps.version.outputs.apk_name }}
             release-dist/${{ steps.version.outputs.apk_name }}.sha256
+
+      - name: Print validation-only summary
+        if: steps.version.outputs.is_validation_only == 'true'
+        env:
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          APK_SIZE: ${{ steps.pkg.outputs.size }}
+          APK_SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          echo "=== VALIDATION-ONLY RUN PASSED ==="
+          echo "All 4 GitHub signing secrets validated."
+          echo "JKS keystore, alias 'breeze-release', private key password, and SHA-256 fingerprint verified."
+          echo "Signed release APK built (versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, size=${APK_SIZE})."
+          echo "apksigner confirmed valid signature matching DB:2C:88:56:20:8D:29:6F:B8:2A:0B:E3:A4:DC:34:34:AA:0E:2C:29:C9:8A:05:B0:88:CB:0D:3D:26:ED:C8:36."
+          echo "APK SHA-256: ${APK_SHA256}"
+          echo "No Git tag created, no GitHub Release created, and no assets uploaded or published."
 
       - name: Clean up decoded keystore
         if: always()
