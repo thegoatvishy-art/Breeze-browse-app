@@ -43,6 +43,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import app.breeze.browser.browser.privacy.ClearDataSelection
+import app.breeze.browser.browser.privacy.DownloadSecurityAssessment
+import app.breeze.browser.browser.privacy.ExternalIntentAssessment
+import app.breeze.browser.browser.privacy.SitePermissionType
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -382,20 +386,28 @@ fun UserAgentDialog(
 @Composable
 fun ClearBrowsingDataDialog(
     historyCount: Int,
+    permissionCount: Int = 0,
     onDismiss: () -> Unit,
-    onClear: (history: Boolean, cache: Boolean, cookies: Boolean, storage: Boolean) -> Unit
+    onClear: (ClearDataSelection) -> Unit
 ) {
     var clearHistory by remember { mutableStateOf(true) }
     var clearCache by remember { mutableStateOf(true) }
     var clearCookies by remember { mutableStateOf(false) }
     var clearStorage by remember { mutableStateOf(false) }
-    val anySelected = clearHistory || clearCache || clearCookies || clearStorage
+    var clearPermissions by remember { mutableStateOf(false) }
+    val selection = ClearDataSelection(
+        history = clearHistory,
+        cache = clearCache,
+        cookies = clearCookies,
+        storage = clearStorage,
+        permissions = clearPermissions
+    )
 
     AlertDialog(
         onDismissRequest = onDismiss,
         shape = RoundedCornerShape(24.dp),
         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-        title = { Text("Clear browsing data") },
+        title = { Text("Delete browsing data") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 ClearOptionRow(
@@ -412,7 +424,7 @@ fun ClearBrowsingDataDialog(
                 )
                 ClearOptionRow(
                     title = "Cookies",
-                    subtitle = "Signs you out of most sites",
+                    subtitle = "Wipes WebView cookies globally (signs you out)",
                     checked = clearCookies,
                     onToggle = { clearCookies = !clearCookies }
                 )
@@ -422,22 +434,34 @@ fun ClearBrowsingDataDialog(
                     checked = clearStorage,
                     onToggle = { clearStorage = !clearStorage }
                 )
+                ClearOptionRow(
+                    title = "Site permissions",
+                    subtitle = "$permissionCount saved rule${if (permissionCount == 1) "" else "s"} (system permissions unchanged)",
+                    checked = clearPermissions,
+                    onToggle = { clearPermissions = !clearPermissions }
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Bookmarks, saved passwords, and settings are preserved.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         },
         confirmButton = {
             Button(
                 onClick = {
-                    onClear(clearHistory, clearCache, clearCookies, clearStorage)
+                    onClear(selection)
                     onDismiss()
                 },
-                enabled = anySelected,
+                enabled = selection.anySelected,
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
                     contentColor = MaterialTheme.colorScheme.onError
                 )
             ) {
-                Text("Clear data")
+                Text("Delete data")
             }
         },
         dismissButton = {
@@ -473,4 +497,163 @@ private fun ClearOptionRow(
             )
         }
     }
+}
+
+@Composable
+fun SitePermissionPromptDialog(
+    host: String,
+    permissions: List<SitePermissionType>,
+    onAllow: (rememberChoice: Boolean) -> Unit,
+    onBlock: (rememberChoice: Boolean) -> Unit
+) {
+    var rememberChoice by remember { mutableStateOf(true) }
+    val permNames = permissions.joinToString(" & ") { it.title }
+    AlertDialog(
+        onDismissRequest = { onBlock(false) },
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Allow $permNames?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "$host wants to use your $permNames.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                if (permissions.any { it.requiresAndroidRuntime }) {
+                    Text(
+                        text = "Android will also verify system permission before granting access.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { rememberChoice = !rememberChoice }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = rememberChoice,
+                        onCheckedChange = { rememberChoice = it }
+                    )
+                    Text(
+                        text = "Remember my choice for this site",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onAllow(rememberChoice) },
+                shape = CircleShape
+            ) {
+                Text("Allow")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = { onBlock(rememberChoice) }) {
+                Text("Block")
+            }
+        }
+    )
+}
+
+@Composable
+fun ExternalAppPromptDialog(
+    assessment: ExternalIntentAssessment,
+    onCancel: () -> Unit,
+    onOpen: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = { Text("Leave Breeze Browser?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = assessment.reason,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                Text(
+                    text = "Target: ${assessment.displayTarget} (${assessment.scheme}:)",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            Button(onClick = onOpen, shape = CircleShape) {
+                Text("Open app")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel) {
+                Text("Stay here")
+            }
+        }
+    )
+}
+
+@Composable
+fun SuspiciousDownloadWarningDialog(
+    fileName: String,
+    assessment: DownloadSecurityAssessment,
+    onCancel: () -> Unit,
+    onProceed: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onCancel,
+        shape = RoundedCornerShape(24.dp),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+        title = {
+            Text(
+                text = if (assessment.isBlockedScheme) "Download blocked" else "Suspicious download",
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = fileName.ifBlank { "Requested file" },
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = assessment.reason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error
+                )
+            }
+        },
+        confirmButton = {
+            if (!assessment.isBlockedScheme) {
+                Button(
+                    onClick = onProceed,
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Review anyway")
+                }
+            } else {
+                Button(onClick = onCancel, shape = CircleShape) {
+                    Text("OK")
+                }
+            }
+        },
+        dismissButton = if (!assessment.isBlockedScheme) {
+            {
+                TextButton(onClick = onCancel) {
+                    Text("Cancel")
+                }
+            }
+        } else null
+    )
 }

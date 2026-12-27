@@ -1,5 +1,8 @@
 package app.breeze.browser.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
@@ -8,13 +11,17 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -24,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -32,12 +40,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.ArrowForward
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -53,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,9 +76,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextRange
@@ -79,8 +96,11 @@ import app.breeze.browser.R
 import app.breeze.browser.browser.UrlUtils
 import app.breeze.browser.data.BrowserTab
 import app.breeze.browser.data.SearchBarDisplayMode
+import app.breeze.browser.data.SearchBarSwipeAction
 import app.breeze.browser.data.SearchEngine
 import app.breeze.browser.data.ToolbarCustomizationState
+import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 /**
  * Full single-row browser bar used in BOTH:
@@ -100,7 +120,9 @@ fun BreezeCombinedToolbar(
     customSearchName: String = "",
     searchBarDisplayMode: SearchBarDisplayMode = SearchBarDisplayMode.WEBSITE_LINK,
     enableTabSwipe: Boolean = true,
+    swipeAction: SearchBarSwipeAction = SearchBarSwipeAction.SWITCH_TAB,
     focusRequestToken: Int,
+    onFocusRequestHandled: () -> Unit = {},
     isAtBottom: Boolean,
     detectedMediaCount: Int = 0,
     onSelectEngine: (SearchEngine) -> Unit,
@@ -114,6 +136,8 @@ fun BreezeCombinedToolbar(
     onMenuDismiss: () -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onSwipeBack: () -> Unit = {},
+    onSwipeForward: () -> Unit = {},
     onToolbarLongPress: () -> Unit = {},
     toolbarCustomization: ToolbarCustomizationState = ToolbarCustomizationState(),
     canGoBack: Boolean = false,
@@ -123,6 +147,11 @@ fun BreezeCombinedToolbar(
     onDownloadsClick: () -> Unit = {},
     onSavePageClick: () -> Unit = {},
     onHistoryClick: () -> Unit = {},
+    onNewTabClick: () -> Unit = {},
+    onReloadClick: () -> Unit = {},
+    onToggleFavoriteClick: () -> Unit = {},
+    isCurrentFavorite: Boolean = false,
+    onOpenSearchOverlay: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -142,186 +171,309 @@ fun BreezeCombinedToolbar(
             } else if (isAtBottom) {
                 HorizontalDivider(
                     thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                // 1. Search engine selector icon
-                SearchEngineSelectorButton(
-                    selectedEngine = selectedEngine,
-                    customSearchName = customSearchName,
-                    onSelectEngine = onSelectEngine
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isWide = maxWidth >= 560.dp
+                val hasLeftIcons = toolbarCustomization.showBackForwardIcons ||
+                    (isWide && toolbarCustomization.showReloadIcon)
+                val hasRightOptionalIcons = toolbarCustomization.showDownloadIcon ||
+                    toolbarCustomization.showSaveIcon ||
+                    toolbarCustomization.showHistoryIcon ||
+                    toolbarCustomization.showNewTabIcon ||
+                    toolbarCustomization.showFavoriteIcon ||
+                    (!isWide && toolbarCustomization.showReloadIcon)
+                val maxOptionalStripWidth = if (isWide) 220.dp else 96.dp
 
-                // Optional Back & Forward desktop-style icons
-                if (toolbarCustomization.showBackForwardIcons) {
-                    IconButton(
-                        onClick = onBackClick,
-                        enabled = !isHome && canGoBack,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onForwardClick,
-                        enabled = !isHome && canGoForward,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                            contentDescription = "Forward",
-                            tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                // 2. Search bar (pill)
-                AddressSearchPill(
-                    currentUrl = currentUrl,
-                    currentTitle = currentTitle,
-                    isHome = isHome,
-                    isIncognito = isIncognito,
-                    searchBarDisplayMode = searchBarDisplayMode,
-                    enableTabSwipe = enableTabSwipe,
-                    focusRequestToken = focusRequestToken,
-                    onSubmitQuery = onSubmitQuery,
-                    onSwipePrevTab = onSwipePrevTab,
-                    onSwipeNextTab = onSwipeNextTab,
-                    onLongPress = onToolbarLongPress,
-                    modifier = Modifier.weight(1f)
-                )
-
-                // Optional custom search bar icons
-                if (toolbarCustomization.showDownloadIcon) {
-                    IconButton(
-                        onClick = onDownloadsClick,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_download),
-                            contentDescription = "Downloads",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                if (toolbarCustomization.showSaveIcon) {
-                    IconButton(
-                        onClick = onSavePageClick,
-                        enabled = !isHome,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            imageVector = BreezeIcons.SaveOffline,
-                            contentDescription = "Save page",
-                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-                if (toolbarCustomization.showHistoryIcon) {
-                    IconButton(
-                        onClick = onHistoryClick,
-                        modifier = Modifier.size(32.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_history),
-                            contentDescription = "History",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                // 3. Media grabber icon with optional live badge count
-                Box(contentAlignment = Alignment.Center) {
-                    IconButton(
-                        onClick = onMediaGrabberClick,
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_media_grabber),
-                            contentDescription = "Media grabber",
-                            tint = if (detectedMediaCount > 0) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    if (detectedMediaCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 2.dp, end = 2.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                            contentAlignment = Alignment.Center
+                // Separated search bar pill + always-visible side icons row
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .height(46.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    // Left-side navigation controls (outside search pill; Reload sits here in landscape)
+                    if (hasLeftIcons) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(0.dp)
                         ) {
-                            Text(
-                                text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
-                                lineHeight = 9.sp
+                            if (toolbarCustomization.showBackForwardIcons) {
+                                ToolbarPillIconButton(
+                                    onClick = onBackClick,
+                                    enabled = !isHome && canGoBack,
+                                    width = if (isWide) 32.dp else 26.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                ToolbarPillIconButton(
+                                    onClick = onForwardClick,
+                                    enabled = !isHome && canGoForward,
+                                    width = if (isWide) 32.dp else 26.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "Forward",
+                                        tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            if (isWide && toolbarCustomization.showReloadIcon) {
+                                ToolbarPillIconButton(
+                                    onClick = onReloadClick,
+                                    enabled = !isHome,
+                                    width = 32.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Reload page",
+                                        tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Standalone search bar pill (separated from side icons)
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 2.dp,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .widthIn(min = 112.dp)
+                            .fillMaxHeight()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 4.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SearchEngineSelectorButton(
+                                selectedEngine = selectedEngine,
+                                customSearchName = customSearchName,
+                                onSelectEngine = onSelectEngine,
+                                compactInPill = true
+                            )
+                            AddressSearchPill(
+                                currentUrl = currentUrl,
+                                currentTitle = currentTitle,
+                                isHome = isHome,
+                                isIncognito = isIncognito,
+                                searchBarDisplayMode = searchBarDisplayMode,
+                                enableTabSwipe = enableTabSwipe,
+                                swipeAction = swipeAction,
+                                focusRequestToken = focusRequestToken,
+                                onFocusRequestHandled = onFocusRequestHandled,
+                                embeddedInPill = true,
+                                onFocusChanged = {},
+                                onSubmitQuery = onSubmitQuery,
+                                onSwipePrevTab = onSwipePrevTab,
+                                onSwipeNextTab = onSwipeNextTab,
+                                onSwipeBack = onSwipeBack,
+                                onSwipeForward = onSwipeForward,
+                                onLongPress = onToolbarLongPress,
+                                onOpenSearchOverlay = onOpenSearchOverlay,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
                             )
                         }
                     }
-                }
 
-                // 4. Home icon
-                IconButton(
-                    onClick = onHomeClick,
-                    modifier = Modifier.size(36.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Home,
-                        contentDescription = "Home",
-                        tint = if (isHome) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(21.dp)
-                    )
-                }
-
-                // 5. Tab count icon
-                TabCountButton(
-                    count = tabCount,
-                    isIncognito = isIncognito,
-                    onClick = onTabCountClick
-                )
-
-                // 6. 3-dot menu icon
-                Box {
-                    IconButton(
-                        onClick = onMenuClick,
-                        modifier = Modifier.size(36.dp)
+                    // Right-side icons (outside search pill; always visible even while typing)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(0.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "More options",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(21.dp)
+                        if (hasRightOptionalIcons) {
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = maxOptionalStripWidth)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(0.dp)
+                            ) {
+                                if (!isWide && toolbarCustomization.showReloadIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onReloadClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Reload page",
+                                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showNewTabIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onNewTabClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "New tab",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showFavoriteIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onToggleFavoriteClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isCurrentFavorite) Icons.Rounded.Star else StarOutlineIcon,
+                                            contentDescription = if (isCurrentFavorite) "Remove from favorites" else "Add to favorites",
+                                            tint = when {
+                                                isHome -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                                isCurrentFavorite -> MaterialTheme.colorScheme.primary
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showDownloadIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onDownloadsClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_download),
+                                            contentDescription = "Downloads",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showSaveIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onSavePageClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = BreezeIcons.SaveOffline,
+                                            contentDescription = "Save page",
+                                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showHistoryIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onHistoryClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_history),
+                                            contentDescription = "History",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Media grabber icon with optional live badge count
+                        Box(contentAlignment = Alignment.Center) {
+                            ToolbarPillIconButton(
+                                onClick = onMediaGrabberClick,
+                                width = 32.dp
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_media_grabber),
+                                    contentDescription = "Media grabber",
+                                    tint = if (detectedMediaCount > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            if (detectedMediaCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 1.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 8.sp
+                                    )
+                                }
+                            }
+                        }
+
+                        // Home icon
+                        ToolbarPillIconButton(
+                            onClick = onHomeClick,
+                            width = 31.dp
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Home,
+                                contentDescription = "Home",
+                                tint = if (isHome) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(21.dp)
+                            )
+                        }
+
+                        // Tab count icon
+                        TabCountButton(
+                            count = tabCount,
+                            isIncognito = isIncognito,
+                            onClick = onTabCountClick,
+                            compactInPill = true
                         )
+
+                        // 3-dot menu icon
+                        Box {
+                            ToolbarPillIconButton(
+                                onClick = onMenuClick,
+                                width = 30.dp
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreVert,
+                                    contentDescription = "More options",
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            }
+                            overflowMenuContent(menuExpanded, onMenuDismiss)
+                        }
                     }
-                    overflowMenuContent(menuExpanded, onMenuDismiss)
                 }
             }
 
@@ -337,7 +489,7 @@ fun BreezeCombinedToolbar(
             } else if (!isAtBottom) {
                 HorizontalDivider(
                     thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
             }
         }
@@ -360,13 +512,17 @@ fun BreezeSplitTopToolbar(
     customSearchName: String = "",
     searchBarDisplayMode: SearchBarDisplayMode = SearchBarDisplayMode.WEBSITE_LINK,
     enableTabSwipe: Boolean = true,
+    swipeAction: SearchBarSwipeAction = SearchBarSwipeAction.SWITCH_TAB,
     focusRequestToken: Int,
+    onFocusRequestHandled: () -> Unit = {},
     detectedMediaCount: Int = 0,
     onSelectEngine: (SearchEngine) -> Unit,
     onSubmitQuery: (String) -> Unit,
     onMediaGrabberClick: () -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onSwipeBack: () -> Unit = {},
+    onSwipeForward: () -> Unit = {},
     onToolbarLongPress: () -> Unit = {},
     toolbarCustomization: ToolbarCustomizationState = ToolbarCustomizationState(),
     canGoBack: Boolean = false,
@@ -376,6 +532,11 @@ fun BreezeSplitTopToolbar(
     onDownloadsClick: () -> Unit = {},
     onSavePageClick: () -> Unit = {},
     onHistoryClick: () -> Unit = {},
+    onNewTabClick: () -> Unit = {},
+    onReloadClick: () -> Unit = {},
+    onToggleFavoriteClick: () -> Unit = {},
+    isCurrentFavorite: Boolean = false,
+    onOpenSearchOverlay: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -383,140 +544,260 @@ fun BreezeSplitTopToolbar(
         color = MaterialTheme.colorScheme.surface
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                // 1. Search engine selector icon
-                SearchEngineSelectorButton(
-                    selectedEngine = selectedEngine,
-                    customSearchName = customSearchName,
-                    onSelectEngine = onSelectEngine
-                )
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isWide = maxWidth >= 560.dp
+                val hasLeftIcons = toolbarCustomization.showBackForwardIcons ||
+                    (isWide && toolbarCustomization.showReloadIcon)
+                val hasRightOptionalIcons = toolbarCustomization.showDownloadIcon ||
+                    toolbarCustomization.showSaveIcon ||
+                    toolbarCustomization.showHistoryIcon ||
+                    toolbarCustomization.showNewTabIcon ||
+                    toolbarCustomization.showFavoriteIcon ||
+                    (!isWide && toolbarCustomization.showReloadIcon)
+                val maxOptionalStripWidth = if (isWide) 240.dp else 112.dp
 
-                // Optional Back & Forward icons
-                if (toolbarCustomization.showBackForwardIcons) {
-                    IconButton(
-                        onClick = onBackClick,
-                        enabled = !isHome && canGoBack,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back",
-                            tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    IconButton(
-                        onClick = onForwardClick,
-                        enabled = !isHome && canGoForward,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                            contentDescription = "Forward",
-                            tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-
-                // 2. Search bar
-                AddressSearchPill(
-                    currentUrl = currentUrl,
-                    currentTitle = currentTitle,
-                    isHome = isHome,
-                    isIncognito = isIncognito,
-                    searchBarDisplayMode = searchBarDisplayMode,
-                    enableTabSwipe = enableTabSwipe,
-                    focusRequestToken = focusRequestToken,
-                    onSubmitQuery = onSubmitQuery,
-                    onSwipePrevTab = onSwipePrevTab,
-                    onSwipeNextTab = onSwipeNextTab,
-                    onLongPress = onToolbarLongPress,
-                    modifier = Modifier.weight(1f)
-                )
-
-                // Optional custom search bar icons
-                if (toolbarCustomization.showDownloadIcon) {
-                    IconButton(
-                        onClick = onDownloadsClick,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_download),
-                            contentDescription = "Downloads",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-                if (toolbarCustomization.showSaveIcon) {
-                    IconButton(
-                        onClick = onSavePageClick,
-                        enabled = !isHome,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            imageVector = BreezeIcons.SaveOffline,
-                            contentDescription = "Save page",
-                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-                if (toolbarCustomization.showHistoryIcon) {
-                    IconButton(
-                        onClick = onHistoryClick,
-                        modifier = Modifier.size(34.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_history),
-                            contentDescription = "History",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                }
-
-                // 3. Media grabber icon with optional live badge count
-                Box(contentAlignment = Alignment.Center) {
-                    IconButton(
-                        onClick = onMediaGrabberClick,
-                        modifier = Modifier.size(40.dp)
-                    ) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_media_grabber),
-                            contentDescription = "Media grabber",
-                            tint = if (detectedMediaCount > 0) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    if (detectedMediaCount > 0) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 3.dp, end = 3.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary)
-                                .padding(horizontal = 4.dp, vertical = 1.dp),
-                            contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
+                        .height(46.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (hasLeftIcons) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(0.dp)
                         ) {
-                            Text(
-                                text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
-                                color = MaterialTheme.colorScheme.onPrimary,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
-                                lineHeight = 9.sp
+                            if (toolbarCustomization.showBackForwardIcons) {
+                                ToolbarPillIconButton(
+                                    onClick = onBackClick,
+                                    enabled = !isHome && canGoBack,
+                                    width = if (isWide) 32.dp else 28.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = "Back",
+                                        tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                ToolbarPillIconButton(
+                                    onClick = onForwardClick,
+                                    enabled = !isHome && canGoForward,
+                                    width = if (isWide) 32.dp else 28.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                                        contentDescription = "Forward",
+                                        tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            if (isWide && toolbarCustomization.showReloadIcon) {
+                                ToolbarPillIconButton(
+                                    onClick = onReloadClick,
+                                    enabled = !isHome,
+                                    width = 32.dp
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = "Reload page",
+                                        tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Standalone search bar pill
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shadowElevation = 2.dp,
+                        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .widthIn(min = 112.dp)
+                            .fillMaxHeight()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 4.dp, end = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SearchEngineSelectorButton(
+                                selectedEngine = selectedEngine,
+                                customSearchName = customSearchName,
+                                onSelectEngine = onSelectEngine,
+                                compactInPill = true
                             )
+                            AddressSearchPill(
+                                currentUrl = currentUrl,
+                                currentTitle = currentTitle,
+                                isHome = isHome,
+                                isIncognito = isIncognito,
+                                searchBarDisplayMode = searchBarDisplayMode,
+                                enableTabSwipe = enableTabSwipe,
+                                swipeAction = swipeAction,
+                                focusRequestToken = focusRequestToken,
+                                onFocusRequestHandled = onFocusRequestHandled,
+                                embeddedInPill = true,
+                                onFocusChanged = {},
+                                onSubmitQuery = onSubmitQuery,
+                                onSwipePrevTab = onSwipePrevTab,
+                                onSwipeNextTab = onSwipeNextTab,
+                                onSwipeBack = onSwipeBack,
+                                onSwipeForward = onSwipeForward,
+                                onLongPress = onToolbarLongPress,
+                                onOpenSearchOverlay = onOpenSearchOverlay,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                            )
+                        }
+                    }
+
+                    // Separated right side icons (always visible even while typing)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                    ) {
+                        if (hasRightOptionalIcons) {
+                            Row(
+                                modifier = Modifier
+                                    .widthIn(max = maxOptionalStripWidth)
+                                    .horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(0.dp)
+                            ) {
+                                if (!isWide && toolbarCustomization.showReloadIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onReloadClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Reload page",
+                                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showNewTabIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onNewTabClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = "New tab",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(19.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showFavoriteIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onToggleFavoriteClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isCurrentFavorite) Icons.Rounded.Star else StarOutlineIcon,
+                                            contentDescription = if (isCurrentFavorite) "Remove from favorites" else "Add to favorites",
+                                            tint = when {
+                                                isHome -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                                                isCurrentFavorite -> MaterialTheme.colorScheme.primary
+                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showDownloadIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onDownloadsClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_download),
+                                            contentDescription = "Downloads",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showSaveIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onSavePageClick,
+                                        enabled = !isHome,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            imageVector = BreezeIcons.SaveOffline,
+                                            contentDescription = "Save page",
+                                            tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                                if (toolbarCustomization.showHistoryIcon) {
+                                    ToolbarPillIconButton(
+                                        onClick = onHistoryClick,
+                                        width = 28.dp
+                                    ) {
+                                        Icon(
+                                            painter = painterResource(R.drawable.ic_history),
+                                            contentDescription = "History",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Media grabber icon with optional live badge count
+                        Box(contentAlignment = Alignment.Center) {
+                            ToolbarPillIconButton(
+                                onClick = onMediaGrabberClick,
+                                width = 34.dp
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_media_grabber),
+                                    contentDescription = "Media grabber",
+                                    tint = if (detectedMediaCount > 0) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            if (detectedMediaCount > 0) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(top = 4.dp, end = 2.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        fontSize = 7.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 8.sp
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -534,11 +815,50 @@ fun BreezeSplitTopToolbar(
             } else {
                 HorizontalDivider(
                     thickness = 0.5.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
                 )
             }
         }
     }
+}
+
+private val StarOutlineIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "StarOutline",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f
+    ).apply {
+        path(
+            fill = SolidColor(androidx.compose.ui.graphics.Color.Black)
+        ) {
+            moveTo(22f, 9.24f)
+            lineToRelative(-7.19f, -0.62f)
+            lineTo(12f, 2f)
+            lineTo(9.19f, 8.63f)
+            lineTo(2f, 9.24f)
+            lineToRelative(5.46f, 4.73f)
+            lineTo(5.82f, 21f)
+            lineTo(12f, 17.27f)
+            lineTo(18.18f, 21f)
+            lineToRelative(-1.63f, -7.03f)
+            lineTo(22f, 9.24f)
+            close()
+            moveTo(12f, 15.4f)
+            lineToRelative(-3.76f, 2.27f)
+            lineToRelative(1f, -4.28f)
+            lineToRelative(-3.32f, -2.88f)
+            lineToRelative(4.38f, -0.38f)
+            lineTo(12f, 6.1f)
+            lineToRelative(1.71f, 4.04f)
+            lineToRelative(4.38f, 0.38f)
+            lineToRelative(-3.32f, 2.88f)
+            lineToRelative(1f, 4.28f)
+            lineTo(12f, 15.4f)
+            close()
+        }
+    }.build()
 }
 
 /**
@@ -569,80 +889,115 @@ fun BreezeSplitBottomToolbar(
         Column(modifier = Modifier.fillMaxWidth()) {
             HorizontalDivider(
                 thickness = 0.5.dp,
-                color = MaterialTheme.colorScheme.outlineVariant
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
             )
-            Row(
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shadowElevation = 2.dp,
+                border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .padding(horizontal = 8.dp, vertical = 6.dp)
+                    .height(46.dp)
             ) {
-                // 1. Previous page ←
-                IconButton(
-                    onClick = onBackClick,
-                    enabled = canGoBack
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                        contentDescription = "Previous page",
-                        tint = if (canGoBack) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-                        }
-                    )
-                }
-
-                // 2. Next page →
-                IconButton(
-                    onClick = onForwardClick,
-                    enabled = canGoForward
-                ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                        contentDescription = "Next page",
-                        tint = if (canGoForward) {
-                            MaterialTheme.colorScheme.onSurface
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
-                        }
-                    )
-                }
-
-                // 3. Home
-                IconButton(onClick = onHomeClick) {
-                    Icon(
-                        imageVector = Icons.Rounded.Home,
-                        contentDescription = "Home",
-                        tint = if (isHome) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurface
-                        }
-                    )
-                }
-
-                // 4. Tab count
-                TabCountButton(
-                    count = tabCount,
-                    isIncognito = isIncognito,
-                    onClick = onTabCountClick
-                )
-
-                // 5. 3-dot menu
-                Box {
-                    IconButton(onClick = onMenuClick) {
+                    // 1. Previous page ←
+                    IconButton(
+                        onClick = onBackClick,
+                        enabled = canGoBack
+                    ) {
                         Icon(
-                            imageVector = Icons.Rounded.MoreVert,
-                            contentDescription = "More options",
-                            tint = MaterialTheme.colorScheme.onSurface
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Previous page",
+                            tint = if (canGoBack) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    overflowMenuContent(menuExpanded, onMenuDismiss)
+
+                    // 2. Next page →
+                    IconButton(
+                        onClick = onForwardClick,
+                        enabled = canGoForward
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = "Next page",
+                            tint = if (canGoForward) {
+                                MaterialTheme.colorScheme.onSurface
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
+                            },
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    // 3. Home
+                    IconButton(onClick = onHomeClick) {
+                        Icon(
+                            imageVector = Icons.Rounded.Home,
+                            contentDescription = "Home",
+                            tint = if (isHome) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+
+                    // 4. Tab count
+                    TabCountButton(
+                        count = tabCount,
+                        isIncognito = isIncognito,
+                        onClick = onTabCountClick,
+                        compactInPill = true
+                    )
+
+                    // 5. 3-dot menu
+                    Box {
+                        IconButton(onClick = onMenuClick) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreVert,
+                                contentDescription = "More options",
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        overflowMenuContent(menuExpanded, onMenuDismiss)
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ToolbarPillIconButton(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    width: Dp = 28.dp,
+    content: @Composable () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .width(width)
+            .fillMaxHeight()
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        content()
     }
 }
 
@@ -692,20 +1047,29 @@ fun SearchEngineSelectorButton(
     selectedEngine: SearchEngine,
     customSearchName: String = "",
     onSelectEngine: (SearchEngine) -> Unit,
+    compactInPill: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val buttonSize = if (compactInPill) 30.dp else 34.dp
+    val iconSize = if (compactInPill) 20.dp else 22.dp
 
     Box(modifier = modifier) {
         Box(
             modifier = Modifier
-                .size(34.dp)
+                .size(buttonSize)
                 .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                .background(
+                    if (compactInPill) {
+                        MaterialTheme.colorScheme.surfaceContainerHighest.copy(alpha = 0.7f)
+                    } else {
+                        MaterialTheme.colorScheme.surfaceContainerHigh
+                    }
+                )
                 .clickable { expanded = true },
             contentAlignment = Alignment.Center
         ) {
-            SearchEngineIcon(engine = selectedEngine, size = 22.dp)
+            SearchEngineIcon(engine = selectedEngine, size = iconSize)
         }
 
         DropdownMenu(
@@ -781,13 +1145,22 @@ private fun AddressSearchPill(
     isIncognito: Boolean,
     searchBarDisplayMode: SearchBarDisplayMode = SearchBarDisplayMode.WEBSITE_LINK,
     enableTabSwipe: Boolean = true,
+    swipeAction: SearchBarSwipeAction = SearchBarSwipeAction.SWITCH_TAB,
     focusRequestToken: Int,
+    onFocusRequestHandled: () -> Unit = {},
+    embeddedInPill: Boolean = false,
+    onFocusChanged: (Boolean) -> Unit = {},
     onSubmitQuery: (String) -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onSwipeBack: () -> Unit = {},
+    onSwipeForward: () -> Unit = {},
     onLongPress: () -> Unit = {},
+    onOpenSearchOverlay: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
     val focusRequester = remember { FocusRequester() }
     val keyboardController = LocalSoftwareKeyboardController.current
     var isFocused by remember { mutableStateOf(false) }
@@ -795,16 +1168,24 @@ private fun AddressSearchPill(
         mutableStateOf(TextFieldValue(if (isHome) "" else currentUrl))
     }
     var dragAccumulated by remember { mutableFloatStateOf(0f) }
+    val visualSwipeOffsetPx = remember { Animatable(0f) }
+    val swipeThresholdPx = with(density) { 56.dp.toPx() }
+    val maxVisualShiftPx = with(density) { 16.dp.toPx() }
 
     LaunchedEffect(focusRequestToken) {
         if (focusRequestToken > 0) {
-            val full = if (isHome) "" else currentUrl
-            fieldValue = TextFieldValue(
-                text = full,
-                selection = TextRange(0, full.length)
-            )
-            focusRequester.requestFocus()
-            keyboardController?.show()
+            if (onOpenSearchOverlay != null) {
+                onOpenSearchOverlay()
+            } else {
+                val full = if (isHome) "" else currentUrl
+                fieldValue = TextFieldValue(
+                    text = full,
+                    selection = TextRange(0, full.length)
+                )
+                runCatching { focusRequester.requestFocus() }
+                keyboardController?.show()
+            }
+            onFocusRequestHandled()
         }
     }
 
@@ -816,25 +1197,47 @@ private fun AddressSearchPill(
         currentUrl.ifBlank { UrlUtils.displayHost(currentUrl) }
     }
 
+    val dragFraction = (abs(visualSwipeOffsetPx.value) / maxVisualShiftPx).coerceIn(0f, 1f)
+
     Surface(
         modifier = modifier
-            .height(40.dp)
+            .then(if (embeddedInPill) Modifier else Modifier.height(40.dp))
             .clip(CircleShape)
-            .pointerInput(isFocused, enableTabSwipe) {
+            .pointerInput(isFocused, enableTabSwipe, swipeAction) {
                 if (!isFocused && enableTabSwipe) {
                     detectHorizontalDragGestures(
                         onDragStart = { dragAccumulated = 0f },
                         onDragEnd = {
-                            if (dragAccumulated > 72f) {
-                                onSwipePrevTab()
-                            } else if (dragAccumulated < -72f) {
-                                onSwipeNextTab()
-                            }
+                            val totalDrag = dragAccumulated
                             dragAccumulated = 0f
+                            scope.launch {
+                                visualSwipeOffsetPx.animateTo(
+                                    0f,
+                                    spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
+                                )
+                            }
+                            if (totalDrag > swipeThresholdPx) {
+                                when (swipeAction) {
+                                    SearchBarSwipeAction.SWITCH_TAB -> onSwipePrevTab()
+                                    SearchBarSwipeAction.BACK_FORWARD -> onSwipeBack()
+                                }
+                            } else if (totalDrag < -swipeThresholdPx) {
+                                when (swipeAction) {
+                                    SearchBarSwipeAction.SWITCH_TAB -> onSwipeNextTab()
+                                    SearchBarSwipeAction.BACK_FORWARD -> onSwipeForward()
+                                }
+                            }
                         },
-                        onDragCancel = { dragAccumulated = 0f },
+                        onDragCancel = {
+                            dragAccumulated = 0f
+                            scope.launch {
+                                visualSwipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.75f))
+                            }
+                        },
                         onHorizontalDrag = { _, dragAmount ->
                             dragAccumulated += dragAmount
+                            val damped = (dragAccumulated * 0.28f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
+                            scope.launch { visualSwipeOffsetPx.snapTo(damped) }
                         }
                     )
                 }
@@ -843,22 +1246,37 @@ private fun AddressSearchPill(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
                 onClick = {
-                    focusRequester.requestFocus()
-                    keyboardController?.show()
+                    if (onOpenSearchOverlay != null) {
+                        onOpenSearchOverlay()
+                    } else {
+                        runCatching { focusRequester.requestFocus() }
+                        keyboardController?.show()
+                    }
                 },
                 onLongClick = onLongPress
             ),
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = if (embeddedInPill) androidx.compose.ui.graphics.Color.Transparent else MaterialTheme.colorScheme.surfaceContainerHigh,
         border = null
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = if (embeddedInPill) 8.dp else 12.dp)
+                .graphicsLayer {
+                    translationX = visualSwipeOffsetPx.value
+                },
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (!isFocused && isHome) {
+            if (!isFocused && visualSwipeOffsetPx.value > 3f && dragFraction > 0.15f) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = dragFraction),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(modifier = Modifier.width(4.dp))
+            } else if (!embeddedInPill && !isFocused && isHome) {
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = null,
@@ -908,6 +1326,7 @@ private fun AddressSearchPill(
                                 )
                             }
                             isFocused = nowFocused
+                            onFocusChanged(nowFocused)
                         },
                     decorationBox = { inner ->
                         if (!isFocused) {
@@ -918,7 +1337,9 @@ private fun AddressSearchPill(
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 },
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = if (embeddedInPill) 13.5.sp else 14.sp
+                                ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -926,7 +1347,9 @@ private fun AddressSearchPill(
                             Text(
                                 text = if (isIncognito) "Search privately" else "Search or type URL",
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp),
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontSize = if (embeddedInPill) 13.5.sp else 14.sp
+                                ),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -945,6 +1368,14 @@ private fun AddressSearchPill(
                         .size(18.dp)
                         .clip(CircleShape)
                         .clickable { fieldValue = TextFieldValue("") }
+                )
+            } else if (!isFocused && visualSwipeOffsetPx.value < -3f && dragFraction > 0.15f) {
+                Spacer(modifier = Modifier.width(4.dp))
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary.copy(alpha = dragFraction),
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }
@@ -1060,6 +1491,7 @@ fun TabCountButton(
     count: Int,
     isIncognito: Boolean,
     onClick: () -> Unit,
+    compactInPill: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val label = if (count > 99) ":D" else count.toString()
@@ -1068,18 +1500,25 @@ fun TabCountButton(
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
+    val boxSize = if (compactInPill) 20.dp else 22.dp
 
-    IconButton(
-        onClick = onClick,
-        modifier = modifier.size(36.dp)
+    Box(
+        modifier = modifier
+            .then(
+                if (compactInPill) Modifier.width(30.dp).fillMaxHeight()
+                else Modifier.size(36.dp)
+            )
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
     ) {
         Box(
             modifier = Modifier
-                .size(22.dp)
+                .size(boxSize)
                 .border(
-                    width = 1.8.dp,
+                    width = if (compactInPill) 1.5.dp else 1.8.dp,
                     color = strokeColor,
-                    shape = RoundedCornerShape(6.dp)
+                    shape = RoundedCornerShape(if (compactInPill) 5.dp else 6.dp)
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -1087,11 +1526,79 @@ fun TabCountButton(
                 text = label,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.Bold,
-                    fontSize = if (count >= 10) 10.sp else 11.sp
+                    fontSize = when {
+                        compactInPill && count >= 10 -> 8.5.sp
+                        compactInPill -> 9.5.sp
+                        count >= 10 -> 10.sp
+                        else -> 11.sp
+                    }
                 ),
                 color = strokeColor,
                 maxLines = 1
             )
+        }
+    }
+}
+
+/**
+ * Floating bottom-center Search Engine switcher pill displayed only on
+ * Search Engine Results Pages (SERP). Tapping any icon re-runs the current
+ * query in that engine immediately.
+ */
+@Composable
+fun SearchEnginePillBar(
+    engines: List<SearchEngine>,
+    activeEngine: SearchEngine,
+    customSearchName: String = "",
+    onSelectEngine: (SearchEngine) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    if (engines.isEmpty()) return
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+        shadowElevation = 8.dp,
+        modifier = modifier.height(44.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            engines.forEach { engine ->
+                val isSelected = UrlUtils.isSameSearchProvider(engine, activeEngine)
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(
+                            if (isSelected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                androidx.compose.ui.graphics.Color.Transparent
+                            }
+                        )
+                        .then(
+                            if (isSelected) {
+                                Modifier.border(
+                                    width = 1.25.dp,
+                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
+                                    shape = CircleShape
+                                )
+                            } else Modifier
+                        )
+                        .clickable { onSelectEngine(engine) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    SearchEngineIcon(
+                        engine = engine,
+                        size = 20.dp
+                    )
+                }
+            }
         }
     }
 }

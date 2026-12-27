@@ -39,7 +39,7 @@ data class BrowserProfile(
             description = "Everyday browsing, bookmarks & history",
             accentHex = 0xFF60A5FA,
             avatarId = "avatar_fox",
-            wallpaperPreset = "ocean",
+            wallpaperPreset = "none",
             isDefault = true
         )
         val WORK = BrowserProfile(
@@ -63,7 +63,7 @@ data class BrowserProfile(
             isDefault = true
         )
 
-        val defaultProfiles: List<BrowserProfile> = listOf(PERSONAL, WORK, STUDY)
+        val defaultProfiles: List<BrowserProfile> = listOf(PERSONAL)
     }
 }
 
@@ -95,6 +95,7 @@ data class ProfileWallpaperPreset(
 
 val PROFILE_WALLPAPER_PRESETS: List<ProfileWallpaperPreset> = listOf(
     ProfileWallpaperPreset("none", "Default", emptyList()),
+    ProfileWallpaperPreset("monochrome", "Monochrome B&W", listOf(0xFF121212, 0xFF2B2B2B, 0xFF0A0A0A)),
     ProfileWallpaperPreset("ocean", "Ocean", listOf(0xFF0F2942, 0xFF1D4E89, 0xFF0B192C)),
     ProfileWallpaperPreset("forest", "Forest", listOf(0xFF0B2E26, 0xFF166953, 0xFF0A1F1B)),
     ProfileWallpaperPreset("lavender", "Lavender", listOf(0xFF281B45, 0xFF563B8C, 0xFF1A1230)),
@@ -307,6 +308,7 @@ enum class SettingsSection(val title: String, val subtitle: String) {
     PASSWORDS("Password manager", "Saved logins & autofill entries"),
     DOWNLOADS("Downloads", "Parallel parts, speed limit, schedule & grabber"),
     PRIVACY("Privacy / Security", "HTTPS, DNS, app lock & autofill"),
+    SITE_SETTINGS("Site settings", "All sites, permissions & cleanup"),
     BACKUP("Backup / Restore", "Export or import portable JSON"),
     DATA_SAVER("Data saver", "Reduce media, fonts & background data"),
     GESTURES("Gestures", "Swipes, toolbar holds & shortcuts"),
@@ -428,12 +430,41 @@ data class ExtraSettingsState(
     val volumeKeysScroll: Boolean = false,
     val edgeSwipeBackForward: Boolean = false,
     val swipeToSwitchTabs: Boolean = true,
+    val searchBarSwipeAction: SearchBarSwipeAction = SearchBarSwipeAction.SWITCH_TAB,
     val swipeDownToSearchHome: Boolean = true,
+    val searchEnginePillEnabled: Boolean = true,
+    val searchEnginePillOrder: List<SearchEngine> = defaultSearchPillEngines(),
     val longPressToolbarAction: String = "Tab manager",
     val keyboardShortcuts: Map<String, String> = defaultKeyboardShortcuts(),
     val webDebuggingEnabled: Boolean = false,
-    val warnSslErrors: Boolean = true
+    val warnSslErrors: Boolean = true,
+    val soundSettings: SoundSettingsState = SoundSettingsState()
 )
+
+@Immutable
+data class SoundSettingsState(
+    val homeSwipeSearchSound: Boolean = true,
+    val downloadCompleteSound: Boolean = true,
+    val downloadStartSound: Boolean = true,
+    val pageSwipeRefreshSound: Boolean = true,
+    val tabCloseSound: Boolean = true,
+    val tabSwipeSound: Boolean = true,
+    val tapSound: Boolean = false
+)
+
+fun defaultSearchPillEngines(): List<SearchEngine> = listOf(
+    SearchEngine.BRAVE,
+    SearchEngine.GOOGLE,
+    SearchEngine.DUCKDUCKGO,
+    SearchEngine.BING,
+    SearchEngine.STARTPAGE,
+    SearchEngine.ECOSIA
+)
+
+enum class SearchBarSwipeAction(val label: String, val description: String) {
+    SWITCH_TAB("Switch Tab", "Swipe left or right on the search bar to switch tabs"),
+    BACK_FORWARD("Go to Back and Next Page", "Swipe right for Back and swipe left for Next page")
+}
 
 fun defaultKeyboardShortcuts(): Map<String, String> =
     BrowserShortcutAction.entries.associate { it.id to it.defaultCombo }
@@ -527,7 +558,8 @@ data class BrowserTab(
     val canGoForward: Boolean = false,
     val desktopMode: Boolean = false,
     val pinned: Boolean = false,
-    val groupId: String? = null
+    val groupId: String? = null,
+    val parentTabId: Long? = null
 ) {
     val isHome: Boolean get() = url.isBlank()
 }
@@ -575,7 +607,8 @@ data class DownloadItem(
     val customParts: Int = 8,
     val retryLimit: Int = 3,
     val speedLimitKBps: Int = 0,
-    val fileExt: String = ""
+    val fileExt: String = "",
+    val referer: String = ""
 ) {
     val isScheduled: Boolean
         get() = status.startsWith(STATUS_SCHEDULED) || (status == STATUS_QUEUED && scheduledAtMs > 0L)
@@ -647,7 +680,14 @@ data class ReaderArticle(
 data class SiteConfig(
     val host: String,
     val javascriptEnabled: Boolean? = null,
-    val adBlockEnabled: Boolean? = null
+    val adBlockEnabled: Boolean? = null,
+    val popupsAllowed: Boolean? = null,
+    val soundAllowed: Boolean? = null,
+    val autoDownloadsAllowed: Boolean? = null,
+    val desktopSite: Boolean? = null,
+    val thirdPartyCookiesAllowed: Boolean? = null,
+    val externalAppsAllowed: Boolean? = null,
+    val lastVisitedMs: Long = 0L
 )
 
 @Immutable
@@ -672,16 +712,17 @@ data class ElementPickerState(
 )
 
 enum class TabSwitcherStyle(val label: String, val description: String) {
-    CLASSIC("Classic", "Current grid & list tab manager with groups and archive"),
+    CLASSIC("Classic", "Legacy tab grid"),
     RECENT_STYLE("Recent Style UI", "Full-card preview carousel with swipe up to close")
 }
 
 enum class CustomizationSubSection(val title: String, val subtitle: String) {
     HOME_PAGE("Home Page Setting", "App icon/name, Mic & Lens, shortcuts, favorites & activity"),
-    TABS("Tabs", "Choose between Classic and Recent Style UI"),
+    TABS("Tabs", "Recent Style card gestures, group filters & tips"),
     CONTEXT_MENU("Context Menu Setting", "Toggle long-press options on links, images & elements"),
     SIDE_WINDOW("Side Window Setting", "Show/hide menu options & customize 8 shortcut slots"),
-    TOOLBAR("Toolbar Setting", "Top/Bottom/Split layout, auto-hide on scroll & tab bar")
+    TOOLBAR("Toolbar Setting", "Top/Bottom/Split layout, auto-hide on scroll & tab bar"),
+    SOUND("Sound", "Swipe, refresh, tab, download & tap sound effects")
 }
 
 enum class TileLayoutStyle(val label: String) {
@@ -732,7 +773,8 @@ data class HomeCustomizationState(
     val favoritesLayout: TileLayoutStyle = TileLayoutStyle.ROUND,
     val favoritesColored: Boolean = false,
     val favoriteIconStyle: FavoriteIconStyle = FavoriteIconStyle.GENERIC_TEXT,
-    val showRecentActivity: Boolean = true
+    val showRecentActivity: Boolean = true,
+    val showThemeAndEditPill: Boolean = true
 )
 
 enum class ContextMenuOption(val label: String) {
@@ -808,7 +850,9 @@ data class SideWindowCustomizationState(
         SideWindowShortcutId.INCOGNITO,
         SideWindowShortcutId.HISTORY
     ),
-    val shortcutLayout: SideWindowShortcutLayout = SideWindowShortcutLayout.MATERIAL
+    val shortcutLayout: SideWindowShortcutLayout = SideWindowShortcutLayout.MATERIAL,
+    val windowHeightPercent: Float = 0.65f,
+    val bottomOffsetPercent: Float = 0.0f
 )
 
 @Immutable
@@ -818,7 +862,10 @@ data class ToolbarCustomizationState(
     val showDownloadIcon: Boolean = false,
     val showBackForwardIcons: Boolean = false,
     val showSaveIcon: Boolean = false,
-    val showHistoryIcon: Boolean = false
+    val showHistoryIcon: Boolean = false,
+    val showNewTabIcon: Boolean = false,
+    val showReloadIcon: Boolean = false,
+    val showFavoriteIcon: Boolean = false
 )
 
 enum class BackupCategory(val label: String, val description: String) {

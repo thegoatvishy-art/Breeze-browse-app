@@ -1,5 +1,14 @@
 package app.breeze.browser.ui.panels
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -7,16 +16,19 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -51,11 +63,16 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -111,10 +128,16 @@ fun DownloadsPanel(
     onStartScheduledNow: (DownloadItem) -> Unit,
     onOpenItem: (DownloadItem) -> Unit,
     onDeleteItems: (List<Long>) -> Unit,
+    onUpdateDownloadUrl: (Long, String) -> Unit = { _, _ -> },
+    onRefreshLinkFromBrowser: (DownloadItem) -> Unit = {},
+    onChangeDownloadParts: (Long, Int) -> Unit = { _, _ -> },
+    onPauseAll: () -> Unit = {},
+    onResumeAll: () -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
 
     var selectedCategory by remember { mutableStateOf(DownloadCategory.ALL) }
@@ -122,6 +145,8 @@ fun DownloadsPanel(
     var selectedIds by remember { mutableStateOf(setOf<Long>()) }
     var schedulingItem by remember { mutableStateOf<DownloadItem?>(null) }
     var propertiesItem by remember { mutableStateOf<DownloadItem?>(null) }
+    var updateLinkItem by remember { mutableStateOf<DownloadItem?>(null) }
+    var changePartsItem by remember { mutableStateOf<DownloadItem?>(null) }
 
     val activeItems = downloads.filter { it.isActiveTabEntry }
     val scheduledItems = downloads.filter { it.isScheduled }
@@ -132,7 +157,7 @@ fun DownloadsPanel(
     val liveSpeedBps = activeItems.sumOf { if (it.status == DownloadItem.STATUS_DOWNLOADING) it.speedBytesPerSec else 0L }
     val remainingBytes = activeItems.sumOf { maxOf(0L, it.totalBytes - it.downloadedBytes) }
 
-    fun currentPageItems(): List<DownloadItem> = when (pagerState.currentPage) {
+    fun currentPageItems(): List<DownloadItem> = when (selectedTabIndex) {
         0 -> activeItems
         1 -> scheduledItems
         else -> if (selectedCategory == DownloadCategory.ALL) {
@@ -156,9 +181,425 @@ fun DownloadsPanel(
         selectedIds = selectedIds + id
     }
 
-    Scaffold(
-        modifier = modifier.fillMaxSize(),
-        containerColor = MaterialTheme.colorScheme.background,
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isLandscapeSplit = maxWidth >= 600.dp && maxWidth > maxHeight
+
+        if (isLandscapeSplit) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                // Left navigation rail / sidebar matching Breeze landscape split style
+                Column(
+                    modifier = Modifier
+                        .weight(0.32f)
+                        .widthIn(min = 240.dp, max = 310.dp)
+                        .fillMaxHeight()
+                        .padding(start = 14.dp, end = 12.dp, top = 12.dp, bottom = 14.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        IconButton(
+                            onClick = { if (selectMode) exitSelectMode() else onBack() }
+                        ) {
+                            Icon(
+                                imageVector = if (selectMode) Icons.Rounded.Close else Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = if (selectMode) "Cancel selection" else "Back"
+                            )
+                        }
+                        if (!selectMode) {
+                            Box(
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_download),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                        Text(
+                            text = if (selectMode) "${selectedIds.size} selected" else "Downloads",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    val navTabs = listOf(
+                        Triple("Downloads", activeItems.size, 0),
+                        Triple("Scheduled", scheduledItems.size, 1),
+                        Triple("Library", libraryItems.size, 2)
+                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        navTabs.forEach { (title, count, idx) ->
+                            val active = selectedTabIndex == idx
+                            Surface(
+                                shape = CircleShape,
+                                color = if (active) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        selectedTabIndex = idx
+                                        if (selectMode) exitSelectMode()
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        val iconTint = if (active) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        when (idx) {
+                                            0 -> Icon(
+                                                painter = painterResource(R.drawable.ic_download),
+                                                contentDescription = null,
+                                                tint = iconTint,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            1 -> Icon(
+                                                imageVector = BreezeIcons.Schedule,
+                                                contentDescription = null,
+                                                tint = iconTint,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            else -> Icon(
+                                                imageVector = BreezeIcons.SaveOffline,
+                                                contentDescription = null,
+                                                tint = iconTint,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = title,
+                                            style = MaterialTheme.typography.titleSmall.copy(
+                                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium
+                                            ),
+                                            color = if (active) {
+                                                MaterialTheme.colorScheme.onPrimaryContainer
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = if (active) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.surfaceContainerHigh
+                                        }
+                                    ) {
+                                        Text(
+                                            text = "$count",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                            color = if (active) {
+                                                MaterialTheme.colorScheme.onPrimary
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            },
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.weight(1f))
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = 4.dp,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onOpenNewDownloadDialog)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "New download",
+                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            shadowElevation = 2.dp
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+                                        .clickable {
+                                            onToggleViewMode(
+                                                if (viewMode == DownloadsViewMode.LIST) DownloadsViewMode.GRID
+                                                else DownloadsViewMode.LIST
+                                            )
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (viewMode == DownloadsViewMode.LIST) {
+                                            BreezeIcons.GridView
+                                        } else {
+                                            BreezeIcons.ListView
+                                        },
+                                        contentDescription = "Toggle list or grid",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .minimumInteractiveComponentSize()
+                                        .size(40.dp)
+                                        .clip(CircleShape)
+                                        .clickable(onClick = onOpenDownloadSettings),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Settings,
+                                        contentDescription = "Download settings",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(19.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                VerticalDivider(
+                    thickness = 0.5.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant
+                )
+
+                // Right content pane
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                ) {
+                    AnimatedContent(
+                        targetState = selectedTabIndex,
+                        transitionSpec = {
+                            fadeIn(tween(190, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(130, easing = FastOutSlowInEasing))
+                        },
+                        label = "DownloadsLandscapeTab"
+                    ) { page ->
+                        when (page) {
+                            0 -> ActiveDownloadsTab(
+                                items = activeItems,
+                                downloadSettings = downloadSettings,
+                                runningCount = runningCount,
+                                queuedCount = queuedCount,
+                                liveSpeedBps = liveSpeedBps,
+                                remainingBytes = remainingBytes,
+                                viewMode = viewMode,
+                                selectMode = selectMode,
+                                selectedIds = selectedIds,
+                                onToggleSelect = ::toggleSelected,
+                                onLongPressSelect = ::enterSelectWith,
+                                onPause = onPauseDownload,
+                                onResume = onResumeDownload,
+                                onCancel = onCancelDownload,
+                                onCopyLink = onCopyLink,
+                                onShare = onShareDownload,
+                                onProperties = { propertiesItem = it },
+                                onSchedule = { schedulingItem = it },
+                                onDelete = { onDeleteItems(listOf(it.id)) },
+                                onUpdateLink = { updateLinkItem = it },
+                                onRefreshLink = onRefreshLinkFromBrowser,
+                                onChangeParts = { changePartsItem = it }
+                            )
+                            1 -> ScheduledDownloadsTab(
+                                items = scheduledItems,
+                                selectMode = selectMode,
+                                selectedIds = selectedIds,
+                                onToggleSelect = ::toggleSelected,
+                                onLongPressSelect = ::enterSelectWith,
+                                onChangeTime = { schedulingItem = it },
+                                onStartNow = onStartScheduledNow,
+                                onPause = onPauseDownload,
+                                onCopyLink = onCopyLink,
+                                onShare = onShareDownload,
+                                onProperties = { propertiesItem = it },
+                                onCancel = onCancelDownload,
+                                onDelete = { onDeleteItems(listOf(it.id)) }
+                            )
+                            else -> LibraryDownloadsTab(
+                                allCompleted = libraryItems,
+                                selectedCategory = selectedCategory,
+                                onSelectCategory = { selectedCategory = it },
+                                viewMode = viewMode,
+                                selectMode = selectMode,
+                                selectedIds = selectedIds,
+                                onToggleSelect = ::toggleSelected,
+                                onLongPressSelect = ::enterSelectWith,
+                                onOpenItem = onOpenItem,
+                                onCopyLink = onCopyLink,
+                                onShare = onShareDownload,
+                                onProperties = { propertiesItem = it },
+                                onCancel = onCancelDownload,
+                                onDelete = { onDeleteItems(listOf(it.id)) }
+                            )
+                        }
+                    }
+
+                    // Dynamic Pause All / Resume All floating pill (landscape)
+                    if (!selectMode && selectedTabIndex == 0 && activeItems.isNotEmpty()) {
+                        val hasRunning = activeItems.any { it.isRunning }
+                        PauseResumeAllPill(
+                            hasRunning = hasRunning,
+                            onClick = { if (hasRunning) onPauseAll() else onResumeAll() },
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 20.dp, bottom = 18.dp)
+                        )
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = selectMode,
+                        enter = slideInVertically(tween(200)) { it } + fadeIn(tween(180)),
+                        exit = slideOutVertically(tween(160)) { it } + fadeOut(tween(140)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 24.dp, vertical = 14.dp)
+                    ) {
+                        val visible = currentPageItems()
+                        val visibleIds = visible.map { it.id }
+                        val allSelected = visibleIds.isNotEmpty() && selectedIds.containsAll(visibleIds)
+
+                        Surface(
+                            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            shadowElevation = 6.dp
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                DownloadsPillAction(
+                                    icon = BreezeIcons.Checklist,
+                                    label = if (allSelected) "None" else "All",
+                                    enabled = visible.isNotEmpty(),
+                                    onClick = {
+                                        selectedIds = if (allSelected) emptySet() else visibleIds.toSet()
+                                    }
+                                )
+                                if (selectedTabIndex == 0) {
+                                    DownloadsPillAction(
+                                        icon = BreezeIcons.Pause,
+                                        label = "Pause",
+                                        enabled = selectedIds.isNotEmpty(),
+                                        onClick = {
+                                            activeItems.filter { it.id in selectedIds }.forEach(onPauseDownload)
+                                            exitSelectMode()
+                                        }
+                                    )
+                                    DownloadsPillAction(
+                                        icon = BreezeIcons.Play,
+                                        label = "Resume",
+                                        enabled = selectedIds.isNotEmpty(),
+                                        onClick = {
+                                            activeItems.filter { it.id in selectedIds }.forEach(onResumeDownload)
+                                            exitSelectMode()
+                                        }
+                                    )
+                                }
+                                if (selectedTabIndex == 1) {
+                                    DownloadsPillAction(
+                                        icon = BreezeIcons.Play,
+                                        label = "Start now",
+                                        enabled = selectedIds.isNotEmpty(),
+                                        onClick = {
+                                            scheduledItems.filter { it.id in selectedIds }.forEach(onStartScheduledNow)
+                                            exitSelectMode()
+                                        }
+                                    )
+                                }
+                                DownloadsPillAction(
+                                    icon = Icons.Rounded.Delete,
+                                    label = "Delete",
+                                    enabled = selectedIds.isNotEmpty(),
+                                    isDestructive = true,
+                                    onClick = {
+                                        if (selectedIds.isNotEmpty()) {
+                                            onDeleteItems(selectedIds.toList())
+                                            exitSelectMode()
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            LaunchedEffect(Unit) {
+                if (pagerState.currentPage != selectedTabIndex) {
+                    pagerState.scrollToPage(selectedTabIndex)
+                }
+            }
+            LaunchedEffect(pagerState.currentPage) {
+                selectedTabIndex = pagerState.currentPage
+            }
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             Column(modifier = Modifier.fillMaxWidth()) {
                 TopAppBar(
@@ -325,7 +766,10 @@ fun DownloadsPanel(
                         onShare = onShareDownload,
                         onProperties = { propertiesItem = it },
                         onSchedule = { schedulingItem = it },
-                        onDelete = { onDeleteItems(listOf(it.id)) }
+                        onDelete = { onDeleteItems(listOf(it.id)) },
+                        onUpdateLink = { updateLinkItem = it },
+                        onRefreshLink = onRefreshLinkFromBrowser,
+                        onChangeParts = { changePartsItem = it }
                     )
                     1 -> ScheduledDownloadsTab(
                         items = scheduledItems,
@@ -359,6 +803,18 @@ fun DownloadsPanel(
                         onDelete = { onDeleteItems(listOf(it.id)) }
                     )
                 }
+            }
+
+            // Dynamic Pause All / Resume All floating pill (portrait)
+            if (!selectMode && pagerState.currentPage == 0 && activeItems.isNotEmpty()) {
+                val hasRunning = activeItems.any { it.isRunning }
+                PauseResumeAllPill(
+                    hasRunning = hasRunning,
+                    onClick = { if (hasRunning) onPauseAll() else onResumeAll() },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(end = 16.dp, bottom = 18.dp)
+                )
             }
 
             // Floating pill-style multi-select bottom action bar
@@ -439,6 +895,8 @@ fun DownloadsPanel(
                 }
             }
         }
+            }
+        }
     }
 
     schedulingItem?.let { item ->
@@ -486,6 +944,118 @@ fun DownloadsPanel(
             }
         )
     }
+
+    updateLinkItem?.let { item ->
+        var newUrlText by remember(item.id) { mutableStateOf(item.url) }
+        AlertDialog(
+            onDismissRequest = { updateLinkItem = null },
+            modifier = Modifier.widthIn(max = 420.dp),
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = {
+                Text(
+                    text = "Update Existing Link",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Replace an expired or broken URL for \"${item.fileName}\". Downloaded progress (${fmtBytes(item.downloadedBytes)}) will be preserved and resumed when supported.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    androidx.compose.material3.OutlinedTextField(
+                        value = newUrlText,
+                        onValueChange = { newUrlText = it },
+                        label = { Text("New download URL") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { updateLinkItem = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = newUrlText.trim().startsWith("http"),
+                    onClick = {
+                        onUpdateDownloadUrl(item.id, newUrlText.trim())
+                        updateLinkItem = null
+                    }
+                ) {
+                    Text("Update & Resume")
+                }
+            }
+        )
+    }
+
+    changePartsItem?.let { item ->
+        var targetParts by remember(item.id) { mutableIntStateOf(item.customParts.coerceIn(1, 16)) }
+        AlertDialog(
+            onDismissRequest = { changePartsItem = null },
+            modifier = Modifier.widthIn(max = 380.dp),
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = {
+                Text(
+                    text = "Change Downloading Parts",
+                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                )
+            },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    ResumeSupportBadge(resumable = item.resumable)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(18.dp)
+                    ) {
+                        androidx.compose.material3.FilledTonalIconButton(
+                            onClick = { if (targetParts > 1) targetParts-- },
+                            enabled = targetParts > 1
+                        ) {
+                            Text("-", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                        }
+                        Text(
+                            text = "$targetParts ${if (targetParts == 1) "part" else "parts"}",
+                            style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
+                        )
+                        androidx.compose.material3.FilledTonalIconButton(
+                            onClick = { if (targetParts < 16) targetParts++ },
+                            enabled = targetParts < 16 && item.resumable
+                        ) {
+                            Text("+", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
+                        }
+                    }
+                    if (!item.resumable) {
+                        Text(
+                            text = "This server does not support HTTP Range requests, so multi-part splitting is unavailable.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { changePartsItem = null }) { Text("Cancel") }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onChangeDownloadParts(item.id, targetParts)
+                        changePartsItem = null
+                    }
+                ) {
+                    Text("Apply")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -508,7 +1078,10 @@ private fun ActiveDownloadsTab(
     onShare: (DownloadItem) -> Unit,
     onProperties: (DownloadItem) -> Unit,
     onSchedule: (DownloadItem) -> Unit,
-    onDelete: (DownloadItem) -> Unit
+    onDelete: (DownloadItem) -> Unit,
+    onUpdateLink: (DownloadItem) -> Unit,
+    onRefreshLink: (DownloadItem) -> Unit,
+    onChangeParts: (DownloadItem) -> Unit
 ) {
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -625,6 +1198,9 @@ private fun ActiveDownloadsTab(
                             onProperties = { onProperties(item) },
                             onSchedule = { onSchedule(item) },
                             onDelete = { onDelete(item) },
+                            onUpdateLink = { onUpdateLink(item) },
+                            onRefreshLink = { onRefreshLink(item) },
+                            onChangeParts = { onChangeParts(item) },
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -648,7 +1224,10 @@ private fun ActiveDownloadsTab(
                     onShare = { onShare(item) },
                     onProperties = { onProperties(item) },
                     onSchedule = { onSchedule(item) },
-                    onDelete = { onDelete(item) }
+                    onDelete = { onDelete(item) },
+                    onUpdateLink = { onUpdateLink(item) },
+                    onRefreshLink = { onRefreshLink(item) },
+                    onChangeParts = { onChangeParts(item) }
                 )
             }
         }
@@ -673,6 +1252,9 @@ private fun ActiveDownloadCard(
     onProperties: () -> Unit,
     onSchedule: () -> Unit,
     onDelete: () -> Unit,
+    onUpdateLink: () -> Unit,
+    onRefreshLink: () -> Unit,
+    onChangeParts: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ratio = if (item.totalBytes > 0L) {
@@ -744,7 +1326,11 @@ private fun ActiveDownloadCard(
                         onCopyLink = onCopyLink,
                         onShare = onShare,
                         onProperties = onProperties,
-                        onCancel = onCancel
+                        onCancel = onCancel,
+                        onUpdateLink = onUpdateLink,
+                        onRefreshLink = onRefreshLink,
+                        onDelete = onDelete,
+                        onChangeParts = onChangeParts
                     )
                 }
             }
@@ -779,7 +1365,7 @@ private fun ActiveDownloadCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Pause/Resume pill button directly below every download item
+            // Pause/Resume pill + Resume Supported/Not Supported badge (removed Schedule & Delete icons)
             if (!selectMode) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -812,26 +1398,7 @@ private fun ActiveDownloadCard(
                         }
                     }
 
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (!compact) {
-                            IconButton(onClick = onSchedule, modifier = Modifier.size(28.dp)) {
-                                Icon(
-                                    imageVector = BreezeIcons.Schedule,
-                                    contentDescription = "Schedule",
-                                    modifier = Modifier.size(16.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                        IconButton(onClick = onDelete, modifier = Modifier.size(28.dp)) {
-                            Icon(
-                                imageVector = Icons.Rounded.Delete,
-                                contentDescription = "Delete",
-                                modifier = Modifier.size(16.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+                    ResumeSupportBadge(resumable = item.resumable)
                 }
             }
         }
@@ -1199,11 +1766,68 @@ private fun LibraryDownloadsTab(
 }
 
 @Composable
+private fun ResumeSupportBadge(resumable: Boolean) {
+    val badgeColor = if (resumable) Color(0xFF16A34A) else Color(0xFFDC2626)
+    Surface(
+        shape = CircleShape,
+        color = badgeColor.copy(alpha = 0.14f),
+        border = BorderStroke(0.6.dp, badgeColor.copy(alpha = 0.45f))
+    ) {
+        Text(
+            text = if (resumable) "Resume Supported" else "Resume Not Supported",
+            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 10.sp),
+            color = badgeColor,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+        )
+    }
+}
+
+@Composable
+private fun PauseResumeAllPill(
+    hasRunning: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.primaryContainer,
+        shadowElevation = 6.dp,
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (hasRunning) BreezeIcons.Pause else BreezeIcons.Play,
+                contentDescription = if (hasRunning) "Pause All" else "Resume All",
+                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = if (hasRunning) "Pause All" else "Resume All",
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.onPrimaryContainer
+            )
+        }
+    }
+}
+
+@Composable
 private fun DownloadItemMoreMenu(
     onCopyLink: () -> Unit,
     onShare: () -> Unit,
     onProperties: () -> Unit,
-    onCancel: () -> Unit
+    onCancel: () -> Unit,
+    onUpdateLink: (() -> Unit)? = null,
+    onRefreshLink: (() -> Unit)? = null,
+    onDelete: (() -> Unit)? = null,
+    onChangeParts: (() -> Unit)? = null
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box {
@@ -1224,13 +1848,24 @@ private fun DownloadItemMoreMenu(
             shape = RoundedCornerShape(16.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         ) {
-            DropdownMenuItem(
-                text = { Text("Copy link") },
-                onClick = {
-                    expanded = false
-                    onCopyLink()
-                }
-            )
+            if (onUpdateLink != null) {
+                DropdownMenuItem(
+                    text = { Text("Update Existing Link") },
+                    onClick = {
+                        expanded = false
+                        onUpdateLink()
+                    }
+                )
+            }
+            if (onRefreshLink != null) {
+                DropdownMenuItem(
+                    text = { Text("Refresh Link from Browser") },
+                    onClick = {
+                        expanded = false
+                        onRefreshLink()
+                    }
+                )
+            }
             DropdownMenuItem(
                 text = { Text("Share") },
                 onClick = {
@@ -1239,19 +1874,45 @@ private fun DownloadItemMoreMenu(
                 }
             )
             DropdownMenuItem(
+                text = { Text("Copy Link") },
+                onClick = {
+                    expanded = false
+                    onCopyLink()
+                }
+            )
+            if (onChangeParts != null) {
+                DropdownMenuItem(
+                    text = { Text("Change Downloading Parts") },
+                    onClick = {
+                        expanded = false
+                        onChangeParts()
+                    }
+                )
+            }
+            DropdownMenuItem(
                 text = { Text("Properties") },
                 onClick = {
                     expanded = false
                     onProperties()
                 }
             )
-            DropdownMenuItem(
-                text = { Text("Cancel", color = MaterialTheme.colorScheme.error) },
-                onClick = {
-                    expanded = false
-                    onCancel()
-                }
-            )
+            if (onDelete != null) {
+                DropdownMenuItem(
+                    text = { Text("Delete", color = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        expanded = false
+                        onDelete()
+                    }
+                )
+            } else {
+                DropdownMenuItem(
+                    text = { Text("Cancel", color = MaterialTheme.colorScheme.error) },
+                    onClick = {
+                        expanded = false
+                        onCancel()
+                    }
+                )
+            }
         }
     }
 }

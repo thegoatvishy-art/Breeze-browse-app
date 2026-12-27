@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:translateX="19.2"
+        android:translateY="19.2"
+        android:scaleX="0.58"
+        android:scaleY="0.58">
+        <!-- Static base ring -->
+        <path
+            android:pathData="M60,29 A31,31 0 1,1 59.99,29 Z"
+            android:fillColor="#00000000"
+            android:strokeColor="#262626"
+            android:strokeWidth="11" />
+        <!-- Rotating beam group -->
+        <group
+            android:name="beam_group"
+            android:pivotX="60"
+            android:pivotY="60"
+            android:rotation="-90">
+            <path
+                android:pathData="M34.2,42.8 A31,31 0 0,1 83.2,39.4"
+                android:fillColor="#00000000"
+                android:strokeColor="#FFFFFF"
+                android:strokeWidth="11"
+                android:strokeLineCap="round" />
+        </group>
+        <!-- Cutout layer matching splash background -->
+        <path
+            android:pathData="M6,60 C24,38 44,46 60,60 C76,74 96,82 114,60 C96,72 78,66 60,52 C42,38 24,46 6,60 Z"
+            android:fillColor="#0A0A0C"
+            android:strokeColor="#0A0A0C"
+            android:strokeWidth="5.5"
+            android:strokeLineJoin="round"
+            android:strokeLineCap="round" />
+        <!-- Gently pulsing emerald wave ribbon -->
+        <group
+            android:name="wave_group"
+            android:pivotX="60"
+            android:pivotY="60">
+            <path
+                android:pathData="M6,60 C24,38 44,46 60,60 C76,74 96,82 114,60 C96,72 78,66 60,52 C42,38 24,46 6,60 Z"
+                android:fillColor="#34D399" />
+        </group>
+    </group>
+</vector>

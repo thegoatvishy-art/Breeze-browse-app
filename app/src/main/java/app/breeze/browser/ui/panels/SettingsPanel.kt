@@ -1,15 +1,27 @@
 package app.breeze.browser.ui.panels
 
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -25,6 +37,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,6 +64,7 @@ import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
@@ -61,6 +75,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -95,6 +110,28 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import app.breeze.browser.R
+import app.breeze.browser.browser.AdBlocker
+import app.breeze.browser.browser.adblock.AdBlockCustomConfig
+import app.breeze.browser.browser.adblock.AdBlockPreset
+import app.breeze.browser.browser.adblock.AdBlockSubscriptionCategory
+import app.breeze.browser.browser.adblock.AdBlockSubscriptionSource
+import app.breeze.browser.browser.adblock.FilterSubscriptionManager
+import app.breeze.browser.browser.privacy.PermissionDecision
+import app.breeze.browser.browser.privacy.PrivacySettingsConfig
+import app.breeze.browser.browser.privacy.PrivacyStatsSnapshot
+import app.breeze.browser.browser.privacy.PrivacySubSection
+import app.breeze.browser.browser.privacy.SiteEntrySummary
+import app.breeze.browser.browser.privacy.SitePermissionRecord
+import app.breeze.browser.browser.privacy.SitePermissionType
+import app.breeze.browser.browser.privacy.SiteSettingsPolicyConfig
+import app.breeze.browser.browser.privacy.SiteSettingsSubSection
+import app.breeze.browser.browser.security.PasswordSecurityHelper
+import app.breeze.browser.browser.security.PasswordStrength
+import app.breeze.browser.browser.security.VaultStatus
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import app.breeze.browser.data.AppUpdateInfo
 import app.breeze.browser.data.BackupCategory
 import app.breeze.browser.data.BlockedElementRule
 import app.breeze.browser.data.BrowserProfile
@@ -111,6 +148,7 @@ import app.breeze.browser.data.HomeShortcutId
 import app.breeze.browser.data.MaterialColorPalette
 import app.breeze.browser.data.SavedCredential
 import app.breeze.browser.data.SearchBarDisplayMode
+import app.breeze.browser.data.SearchBarSwipeAction
 import app.breeze.browser.data.SearchEngine
 import app.breeze.browser.data.SettingsSection
 import app.breeze.browser.data.SideWindowCustomizationState
@@ -147,6 +185,8 @@ import app.breeze.browser.ui.components.formatTime12h
 fun SettingsPanel(
     initialSection: SettingsSection? = null,
     initialCustomizationSub: CustomizationSubSection? = null,
+    initialSiteSub: SiteSettingsSubSection? = null,
+    initialSiteHost: String? = null,
     scrollToGrabber: Boolean = false,
     scrollToVideoPlayer: Boolean = false,
     profiles: List<BrowserProfile>,
@@ -155,17 +195,29 @@ fun SettingsPanel(
     searchEngine: SearchEngine,
     themeMode: ThemeMode,
     useDynamicColor: Boolean,
+    dynamicBgTintEnabled: Boolean = true,
+    dynamicBgTintIntensity: Float = 0.28f,
     colorPalette: MaterialColorPalette,
     forceDarkWeb: Boolean,
     textZoomPercent: Int,
     globalDesktopMode: Boolean,
     httpsOnlyMode: Boolean,
     globalJsEnabled: Boolean,
+    privacyConfig: PrivacySettingsConfig = PrivacySettingsConfig(),
+    privacyStats: PrivacyStatsSnapshot = PrivacyStatsSnapshot(),
     adBlockEnabled: Boolean,
+    adBlockPreset: AdBlockPreset = AdBlockPreset.NORMAL,
+    previousAdBlockPreset: AdBlockPreset? = null,
+    adBlockCustomConfig: AdBlockCustomConfig = AdBlockCustomConfig(),
+    remoteSubscriptions: List<AdBlockSubscriptionSource> = emptyList(),
+    isUpdatingSubscriptions: Boolean = false,
+    subscriptionUpdateProgress: FilterSubscriptionManager.UpdateProgress? = null,
+    temporaryDisabledAdBlockHosts: Set<String> = emptySet(),
     blockedAdsCount: Long,
     customFilterDomains: List<String>,
     currentSiteHost: String,
     currentSiteConfig: SiteConfig?,
+    siteConfigs: Map<String, SiteConfig> = emptyMap(),
     elementRules: List<BlockedElementRule>,
     downloadSettings: DownloadSettingsState,
     extraSettings: ExtraSettingsState,
@@ -189,14 +241,30 @@ fun SettingsPanel(
     onSelectSearchEngine: (SearchEngine) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
+    onToggleDynamicBgTint: (Boolean) -> Unit = {},
+    onDynamicBgTintIntensityChange: (Float) -> Unit = {},
     onSelectColorPalette: (MaterialColorPalette) -> Unit,
     onToggleForceDarkWeb: (Boolean) -> Unit,
     onOpenTextSize: () -> Unit,
     onToggleGlobalDesktopMode: (Boolean) -> Unit,
     onOpenSavedPages: () -> Unit,
     onToggleHttpsOnly: (Boolean) -> Unit,
+    onUpdatePrivacyConfig: (PrivacySettingsConfig) -> Unit = {},
+    onResetPrivacyStats: () -> Unit = {},
+    onOpenPasswordsSection: () -> Unit = {},
     onToggleGlobalJs: (Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
+    onSelectAdBlockPreset: (AdBlockPreset) -> Unit = {},
+    onRestorePreviousAdBlockPreset: () -> Unit = {},
+    onUpdateAdBlockCustomConfig: (AdBlockCustomConfig) -> Unit = {},
+    onToggleRemoteSubscription: (String, Boolean) -> Unit = { _, _ -> },
+    onUpdateRemoteSubscription: (String) -> Unit = {},
+    onUpdateAllSubscriptions: () -> Unit = {},
+    onAddCustomSubscriptionUrl: (String, String) -> Unit = { _, _ -> },
+    onRemoveRemoteSubscription: (String) -> Unit = {},
+    onRollbackRemoteSubscription: (String) -> Unit = {},
+    onResumeTemporaryDisabledSite: (String) -> Unit = {},
+    onResetFilterConfig: () -> Unit = {},
     onAddCustomFilter: (String) -> Unit,
     onRemoveCustomFilter: (String) -> Unit,
     onSetSiteJs: (String, Boolean) -> Unit,
@@ -214,11 +282,34 @@ fun SettingsPanel(
     onAddCredential: (host: String, username: String, password: String) -> Unit,
     onUpdateCredential: (id: String, host: String, username: String, password: String) -> Unit = { _, _, _, _ -> },
     onDeleteCredential: (String) -> Unit,
+    onDeleteAllCredentials: () -> Unit = {},
+    vaultStatus: VaultStatus = VaultStatus.EMPTY,
+    vaultErrorMessage: String? = null,
+    onResetInvalidatedVault: () -> Unit = {},
+    lastCleanupAtMs: Long = 0L,
     onAddUserScript: (name: String, pattern: String, code: String) -> Unit,
     onToggleUserScript: (String) -> Unit,
     onDeleteUserScript: (String) -> Unit,
     onClearBrowsingData: () -> Unit,
+    allSites: List<SiteEntrySummary> = emptyList(),
+    permissionRecords: List<SitePermissionRecord> = emptyList(),
+    sitePolicy: SiteSettingsPolicyConfig = SiteSettingsPolicyConfig(),
+    incognitoTabCount: Int = 0,
+    onUpdateSitePolicy: (SiteSettingsPolicyConfig) -> Unit = {},
+    onUpdateSiteConfig: (String, (SiteConfig) -> SiteConfig) -> Unit = { _, _ -> },
+    onSetSitePermission: (String, SitePermissionType, PermissionDecision) -> Unit = { _, _, _ -> },
+    onResetSitePermissions: (String) -> Unit = {},
+    onResetAllSitePermissions: () -> Unit = {},
+    onClearSiteData: (String) -> Unit = {},
+    onDeleteSiteCookiesBestEffort: (String) -> Unit = {},
+    onResetSiteSettings: (String) -> Unit = {},
+    onOpenSiteUrl: (String) -> Unit = {},
+    onEndPrivateSession: () -> Unit = {},
+    onRefreshAllSites: () -> Unit = {},
     onOpenAbout: () -> Unit,
+    onOpenAboutUrl: (String) -> Unit = {},
+    initialUpdateInfo: AppUpdateInfo? = null,
+    onUpdateInfoFound: (AppUpdateInfo) -> Unit = {},
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -238,9 +329,7 @@ fun SettingsPanel(
         val isDualPane = maxWidth >= 600.dp
 
         if (isDualPane) {
-            val selectedSection = (activeSection?.takeIf { it != SettingsSection.ABOUT })
-                ?: initialSection?.takeIf { it != SettingsSection.ABOUT }
-                ?: SettingsSection.PROFILES
+            val selectedSection = activeSection ?: initialSection ?: SettingsSection.PROFILES
 
             Row(
                 modifier = Modifier
@@ -254,6 +343,7 @@ fun SettingsPanel(
                         .widthIn(min = 250.dp, max = 360.dp)
                         .fillMaxHeight(),
                     containerColor = MaterialTheme.colorScheme.background,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
                     topBar = {
                         TopAppBar(
                             title = {
@@ -276,16 +366,14 @@ fun SettingsPanel(
                         )
                     }
                 ) { leftPadding ->
-                    Column(
+                    Box(
                         modifier = Modifier
                             .fillMaxSize()
                             .padding(top = leftPadding.calculateTopPadding())
                     ) {
                         LazyColumn(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxWidth(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 84.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp)
                         ) {
                             item {
@@ -307,11 +395,7 @@ fun SettingsPanel(
                                                         else Color.Transparent
                                                     )
                                                     .clickable {
-                                                        if (section == SettingsSection.ABOUT) {
-                                                            onOpenAbout()
-                                                        } else {
-                                                            activeSection = section
-                                                        }
+                                                        activeSection = section
                                                     }
                                                     .padding(horizontal = 14.dp, vertical = 12.dp),
                                                 verticalAlignment = Alignment.CenterVertically
@@ -375,12 +459,14 @@ fun SettingsPanel(
                             }
                         }
 
-                        // Docked search bar inside left pane so list rows are never occluded
+                        // Floating search bar over left pane with no opaque backing layout
                         Surface(
                             shape = CircleShape,
-                            color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.96f),
+                            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)),
+                            shadowElevation = 8.dp,
                             modifier = Modifier
+                                .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
                                 .navigationBarsPadding()
                                 .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -455,29 +541,61 @@ fun SettingsPanel(
                         .weight(0.62f)
                         .fillMaxHeight()
                 ) {
+                    AnimatedContent(
+                        targetState = selectedSection,
+                        transitionSpec = {
+                            (fadeIn(tween(220, easing = FastOutSlowInEasing)) +
+                                slideInVertically(tween(220, easing = FastOutSlowInEasing)) { it / 20 }) togetherWith
+                                fadeOut(tween(140))
+                        },
+                        label = "settings_dual_pane_detail"
+                    ) { targetSec ->
+                    if (targetSec == SettingsSection.ABOUT) {
+                        AboutPanel(
+                            onOpenUrl = onOpenAboutUrl,
+                            onBack = onBack,
+                            initialUpdateInfo = initialUpdateInfo,
+                            onUpdateInfoFound = onUpdateInfoFound,
+                            showBackButton = false
+                        )
+                    } else {
                     SettingsSubScreen(
-                        section = selectedSection,
-                        initialCustomizationSub = if (selectedSection == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
+                        section = targetSec,
+                        initialCustomizationSub = if (targetSec == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
+                        initialSiteSub = if (targetSec == SettingsSection.SITE_SETTINGS) initialSiteSub else null,
+                        initialSiteHost = if (targetSec == SettingsSection.SITE_SETTINGS) initialSiteHost else null,
                         showBackButton = false,
-                        scrollToGrabber = scrollToGrabber && selectedSection == SettingsSection.DOWNLOADS,
-                        scrollToVideoPlayer = scrollToVideoPlayer && selectedSection == SettingsSection.GENERAL,
+                        scrollToGrabber = scrollToGrabber && targetSec == SettingsSection.DOWNLOADS,
+                        scrollToVideoPlayer = scrollToVideoPlayer && targetSec == SettingsSection.GENERAL,
                         profiles = profiles,
                         activeProfile = activeProfile,
                         toolbarStyle = toolbarStyle,
                         searchEngine = searchEngine,
                         themeMode = themeMode,
                         useDynamicColor = useDynamicColor,
+                        dynamicBgTintEnabled = dynamicBgTintEnabled,
+                        dynamicBgTintIntensity = dynamicBgTintIntensity,
                         colorPalette = colorPalette,
                         forceDarkWeb = forceDarkWeb,
                         textZoomPercent = textZoomPercent,
                         globalDesktopMode = globalDesktopMode,
                         httpsOnlyMode = httpsOnlyMode,
                         globalJsEnabled = globalJsEnabled,
+                        privacyConfig = privacyConfig,
+                        privacyStats = privacyStats,
                         adBlockEnabled = adBlockEnabled,
+                        adBlockPreset = adBlockPreset,
+                        previousAdBlockPreset = previousAdBlockPreset,
+                        adBlockCustomConfig = adBlockCustomConfig,
+                        remoteSubscriptions = remoteSubscriptions,
+                        isUpdatingSubscriptions = isUpdatingSubscriptions,
+                        subscriptionUpdateProgress = subscriptionUpdateProgress,
+                        temporaryDisabledAdBlockHosts = temporaryDisabledAdBlockHosts,
                         blockedAdsCount = blockedAdsCount,
                         customFilterDomains = customFilterDomains,
                         currentSiteHost = currentSiteHost,
                         currentSiteConfig = currentSiteConfig,
+                        siteConfigs = siteConfigs,
                         elementRules = elementRules,
                         downloadSettings = downloadSettings,
                         extraSettings = extraSettings,
@@ -501,14 +619,31 @@ fun SettingsPanel(
                         onSelectSearchEngine = onSelectSearchEngine,
                         onSelectThemeMode = onSelectThemeMode,
                         onToggleDynamicColor = onToggleDynamicColor,
+                        onToggleDynamicBgTint = onToggleDynamicBgTint,
+                        onDynamicBgTintIntensityChange = onDynamicBgTintIntensityChange,
                         onSelectColorPalette = onSelectColorPalette,
                         onToggleForceDarkWeb = onToggleForceDarkWeb,
                         onOpenTextSize = onOpenTextSize,
                         onToggleGlobalDesktopMode = onToggleGlobalDesktopMode,
                         onOpenSavedPages = onOpenSavedPages,
                         onToggleHttpsOnly = onToggleHttpsOnly,
+                        onUpdatePrivacyConfig = onUpdatePrivacyConfig,
+                        onResetPrivacyStats = onResetPrivacyStats,
+                        onOpenPasswordsSection = { activeSection = SettingsSection.PASSWORDS; onOpenPasswordsSection() },
+                        onOpenSiteSettingsSection = { activeSection = SettingsSection.SITE_SETTINGS },
                         onToggleGlobalJs = onToggleGlobalJs,
                         onToggleAdBlock = onToggleAdBlock,
+                        onSelectAdBlockPreset = onSelectAdBlockPreset,
+                        onRestorePreviousAdBlockPreset = onRestorePreviousAdBlockPreset,
+                        onUpdateAdBlockCustomConfig = onUpdateAdBlockCustomConfig,
+                        onToggleRemoteSubscription = onToggleRemoteSubscription,
+                        onUpdateRemoteSubscription = onUpdateRemoteSubscription,
+                        onUpdateAllSubscriptions = onUpdateAllSubscriptions,
+                        onAddCustomSubscriptionUrl = onAddCustomSubscriptionUrl,
+                        onRemoveRemoteSubscription = onRemoveRemoteSubscription,
+                        onRollbackRemoteSubscription = onRollbackRemoteSubscription,
+                        onResumeTemporaryDisabledSite = onResumeTemporaryDisabledSite,
+                        onResetFilterConfig = onResetFilterConfig,
                         onAddCustomFilter = onAddCustomFilter,
                         onRemoveCustomFilter = onRemoveCustomFilter,
                         onSetSiteJs = onSetSiteJs,
@@ -526,12 +661,34 @@ fun SettingsPanel(
                         onAddCredential = onAddCredential,
                         onUpdateCredential = onUpdateCredential,
                         onDeleteCredential = onDeleteCredential,
+                        onDeleteAllCredentials = onDeleteAllCredentials,
+                        vaultStatus = vaultStatus,
+                        vaultErrorMessage = vaultErrorMessage,
+                        onResetInvalidatedVault = onResetInvalidatedVault,
+                        lastCleanupAtMs = lastCleanupAtMs,
                         onAddUserScript = onAddUserScript,
                         onToggleUserScript = onToggleUserScript,
                         onDeleteUserScript = onDeleteUserScript,
                         onClearBrowsingData = onClearBrowsingData,
+                        allSites = allSites,
+                        permissionRecords = permissionRecords,
+                        sitePolicy = sitePolicy,
+                        incognitoTabCount = incognitoTabCount,
+                        onUpdateSitePolicy = onUpdateSitePolicy,
+                        onUpdateSiteConfig = onUpdateSiteConfig,
+                        onSetSitePermission = onSetSitePermission,
+                        onResetSitePermissions = onResetSitePermissions,
+                        onResetAllSitePermissions = onResetAllSitePermissions,
+                        onClearSiteData = onClearSiteData,
+                        onDeleteSiteCookiesBestEffort = onDeleteSiteCookiesBestEffort,
+                        onResetSiteSettings = onResetSiteSettings,
+                        onOpenSiteUrl = onOpenSiteUrl,
+                        onEndPrivateSession = onEndPrivateSession,
+                        onRefreshAllSites = onRefreshAllSites,
                         onBack = onBack
                     )
+                    }
+                    }
                 }
             }
             return@BoxWithConstraints
@@ -541,30 +698,58 @@ fun SettingsPanel(
             activeSection = null
         }
 
-        if (activeSection != null) {
+        AnimatedContent(
+            targetState = activeSection,
+            transitionSpec = {
+                val enteringSub = initialState == null && targetState != null
+                if (enteringSub) {
+                    (slideInHorizontally(tween(260, easing = FastOutSlowInEasing)) { it / 3 } + fadeIn(tween(220))) togetherWith
+                        (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { -it / 6 } + fadeOut(tween(160)))
+                } else {
+                    (slideInHorizontally(tween(250, easing = FastOutSlowInEasing)) { -it / 5 } + fadeIn(tween(220))) togetherWith
+                        (slideOutHorizontally(tween(220, easing = FastOutSlowInEasing)) { it / 3 } + fadeOut(tween(170)))
+                }
+            },
+            label = "settings_mobile_section"
+        ) { currentSection ->
+        if (currentSection != null) {
             SettingsSubScreen(
-                section = activeSection!!,
-                initialCustomizationSub = if (activeSection == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
+                section = currentSection,
+                initialCustomizationSub = if (currentSection == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
+                initialSiteSub = if (currentSection == SettingsSection.SITE_SETTINGS) initialSiteSub else null,
+                initialSiteHost = if (currentSection == SettingsSection.SITE_SETTINGS) initialSiteHost else null,
                 showBackButton = true,
-                scrollToGrabber = scrollToGrabber && activeSection == SettingsSection.DOWNLOADS,
-                scrollToVideoPlayer = scrollToVideoPlayer && activeSection == SettingsSection.GENERAL,
+                scrollToGrabber = scrollToGrabber && currentSection == SettingsSection.DOWNLOADS,
+                scrollToVideoPlayer = scrollToVideoPlayer && currentSection == SettingsSection.GENERAL,
                 profiles = profiles,
                 activeProfile = activeProfile,
                 toolbarStyle = toolbarStyle,
                 searchEngine = searchEngine,
                 themeMode = themeMode,
                 useDynamicColor = useDynamicColor,
+                dynamicBgTintEnabled = dynamicBgTintEnabled,
+                dynamicBgTintIntensity = dynamicBgTintIntensity,
                 colorPalette = colorPalette,
                 forceDarkWeb = forceDarkWeb,
                 textZoomPercent = textZoomPercent,
                 globalDesktopMode = globalDesktopMode,
                 httpsOnlyMode = httpsOnlyMode,
                 globalJsEnabled = globalJsEnabled,
+                privacyConfig = privacyConfig,
+                privacyStats = privacyStats,
                 adBlockEnabled = adBlockEnabled,
+                adBlockPreset = adBlockPreset,
+                previousAdBlockPreset = previousAdBlockPreset,
+                adBlockCustomConfig = adBlockCustomConfig,
+                remoteSubscriptions = remoteSubscriptions,
+                isUpdatingSubscriptions = isUpdatingSubscriptions,
+                subscriptionUpdateProgress = subscriptionUpdateProgress,
+                temporaryDisabledAdBlockHosts = temporaryDisabledAdBlockHosts,
                 blockedAdsCount = blockedAdsCount,
                 customFilterDomains = customFilterDomains,
                 currentSiteHost = currentSiteHost,
                 currentSiteConfig = currentSiteConfig,
+                siteConfigs = siteConfigs,
                 elementRules = elementRules,
                 downloadSettings = downloadSettings,
                 extraSettings = extraSettings,
@@ -588,14 +773,31 @@ fun SettingsPanel(
                 onSelectSearchEngine = onSelectSearchEngine,
                 onSelectThemeMode = onSelectThemeMode,
                 onToggleDynamicColor = onToggleDynamicColor,
+                onToggleDynamicBgTint = onToggleDynamicBgTint,
+                onDynamicBgTintIntensityChange = onDynamicBgTintIntensityChange,
                 onSelectColorPalette = onSelectColorPalette,
                 onToggleForceDarkWeb = onToggleForceDarkWeb,
                 onOpenTextSize = onOpenTextSize,
                 onToggleGlobalDesktopMode = onToggleGlobalDesktopMode,
                 onOpenSavedPages = onOpenSavedPages,
                 onToggleHttpsOnly = onToggleHttpsOnly,
+                onUpdatePrivacyConfig = onUpdatePrivacyConfig,
+                onResetPrivacyStats = onResetPrivacyStats,
+                onOpenPasswordsSection = { activeSection = SettingsSection.PASSWORDS; onOpenPasswordsSection() },
+                onOpenSiteSettingsSection = { activeSection = SettingsSection.SITE_SETTINGS },
                 onToggleGlobalJs = onToggleGlobalJs,
                 onToggleAdBlock = onToggleAdBlock,
+                onSelectAdBlockPreset = onSelectAdBlockPreset,
+                onRestorePreviousAdBlockPreset = onRestorePreviousAdBlockPreset,
+                onUpdateAdBlockCustomConfig = onUpdateAdBlockCustomConfig,
+                onToggleRemoteSubscription = onToggleRemoteSubscription,
+                onUpdateRemoteSubscription = onUpdateRemoteSubscription,
+                onUpdateAllSubscriptions = onUpdateAllSubscriptions,
+                onAddCustomSubscriptionUrl = onAddCustomSubscriptionUrl,
+                onRemoveRemoteSubscription = onRemoveRemoteSubscription,
+                onRollbackRemoteSubscription = onRollbackRemoteSubscription,
+                onResumeTemporaryDisabledSite = onResumeTemporaryDisabledSite,
+                onResetFilterConfig = onResetFilterConfig,
                 onAddCustomFilter = onAddCustomFilter,
                 onRemoveCustomFilter = onRemoveCustomFilter,
                 onSetSiteJs = onSetSiteJs,
@@ -613,16 +815,35 @@ fun SettingsPanel(
                 onAddCredential = onAddCredential,
                 onUpdateCredential = onUpdateCredential,
                 onDeleteCredential = onDeleteCredential,
+                onDeleteAllCredentials = onDeleteAllCredentials,
+                vaultStatus = vaultStatus,
+                vaultErrorMessage = vaultErrorMessage,
+                onResetInvalidatedVault = onResetInvalidatedVault,
+                lastCleanupAtMs = lastCleanupAtMs,
                 onAddUserScript = onAddUserScript,
                 onToggleUserScript = onToggleUserScript,
                 onDeleteUserScript = onDeleteUserScript,
                 onClearBrowsingData = onClearBrowsingData,
+                allSites = allSites,
+                permissionRecords = permissionRecords,
+                sitePolicy = sitePolicy,
+                incognitoTabCount = incognitoTabCount,
+                onUpdateSitePolicy = onUpdateSitePolicy,
+                onUpdateSiteConfig = onUpdateSiteConfig,
+                onSetSitePermission = onSetSitePermission,
+                onResetSitePermissions = onResetSitePermissions,
+                onResetAllSitePermissions = onResetAllSitePermissions,
+                onClearSiteData = onClearSiteData,
+                onDeleteSiteCookiesBestEffort = onDeleteSiteCookiesBestEffort,
+                onResetSiteSettings = onResetSiteSettings,
+                onOpenSiteUrl = onOpenSiteUrl,
+                onEndPrivateSession = onEndPrivateSession,
+                onRefreshAllSites = onRefreshAllSites,
                 onBack = {
                     if (initialSection != null) onBack() else activeSection = null
                 }
             )
-            return@BoxWithConstraints
-        }
+        } else {
 
         Scaffold(
             modifier = Modifier.fillMaxSize(),
@@ -815,6 +1036,8 @@ fun SettingsPanel(
         }
     }
     }
+    }
+        }
 }
 
 @Composable
@@ -827,6 +1050,7 @@ private fun SectionIconBadge(section: SettingsSection) {
         SettingsSection.PASSWORDS -> Color(0xFFF59E0B)
         SettingsSection.DOWNLOADS -> Color(0xFF22C55E)
         SettingsSection.PRIVACY -> Color(0xFF14B8A6)
+        SettingsSection.SITE_SETTINGS -> Color(0xFF38BDF8)
         SettingsSection.BACKUP -> Color(0xFF6366F1)
         SettingsSection.DATA_SAVER -> Color(0xFF10B981)
         SettingsSection.GESTURES -> Color(0xFFF472B6)
@@ -848,6 +1072,7 @@ private fun SectionIconBadge(section: SettingsSection) {
             SettingsSection.PASSWORDS -> Icon(Icons.Rounded.Lock, null, tint = color, modifier = Modifier.size(19.dp))
             SettingsSection.DOWNLOADS -> Icon(painterResource(R.drawable.ic_download), null, tint = color, modifier = Modifier.size(19.dp))
             SettingsSection.PRIVACY -> Icon(BreezeIcons.Shield, null, tint = color, modifier = Modifier.size(19.dp))
+            SettingsSection.SITE_SETTINGS -> Icon(Icons.Rounded.Settings, null, tint = color, modifier = Modifier.size(19.dp))
             SettingsSection.BACKUP -> Icon(BreezeIcons.Archive, null, tint = color, modifier = Modifier.size(19.dp))
             SettingsSection.DATA_SAVER -> Icon(BreezeIcons.TextSize, null, tint = color, modifier = Modifier.size(19.dp))
             SettingsSection.GESTURES -> Icon(BreezeIcons.DragHandle, null, tint = color, modifier = Modifier.size(19.dp))
@@ -862,6 +1087,8 @@ private fun SectionIconBadge(section: SettingsSection) {
 private fun SettingsSubScreen(
     section: SettingsSection,
     initialCustomizationSub: CustomizationSubSection? = null,
+    initialSiteSub: SiteSettingsSubSection? = null,
+    initialSiteHost: String? = null,
     showBackButton: Boolean = true,
     scrollToGrabber: Boolean,
     scrollToVideoPlayer: Boolean,
@@ -871,17 +1098,29 @@ private fun SettingsSubScreen(
     searchEngine: SearchEngine,
     themeMode: ThemeMode,
     useDynamicColor: Boolean,
+    dynamicBgTintEnabled: Boolean,
+    dynamicBgTintIntensity: Float,
     colorPalette: MaterialColorPalette,
     forceDarkWeb: Boolean,
     textZoomPercent: Int,
     globalDesktopMode: Boolean,
     httpsOnlyMode: Boolean,
     globalJsEnabled: Boolean,
+    privacyConfig: PrivacySettingsConfig,
+    privacyStats: PrivacyStatsSnapshot,
     adBlockEnabled: Boolean,
+    adBlockPreset: AdBlockPreset,
+    previousAdBlockPreset: AdBlockPreset?,
+    adBlockCustomConfig: AdBlockCustomConfig,
+    remoteSubscriptions: List<AdBlockSubscriptionSource>,
+    isUpdatingSubscriptions: Boolean,
+    subscriptionUpdateProgress: FilterSubscriptionManager.UpdateProgress?,
+    temporaryDisabledAdBlockHosts: Set<String>,
     blockedAdsCount: Long,
     customFilterDomains: List<String>,
     currentSiteHost: String,
     currentSiteConfig: SiteConfig?,
+    siteConfigs: Map<String, SiteConfig>,
     elementRules: List<BlockedElementRule>,
     downloadSettings: DownloadSettingsState,
     extraSettings: ExtraSettingsState,
@@ -905,14 +1144,31 @@ private fun SettingsSubScreen(
     onSelectSearchEngine: (SearchEngine) -> Unit,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onToggleDynamicColor: (Boolean) -> Unit,
+    onToggleDynamicBgTint: (Boolean) -> Unit,
+    onDynamicBgTintIntensityChange: (Float) -> Unit,
     onSelectColorPalette: (MaterialColorPalette) -> Unit,
     onToggleForceDarkWeb: (Boolean) -> Unit,
     onOpenTextSize: () -> Unit,
     onToggleGlobalDesktopMode: (Boolean) -> Unit,
     onOpenSavedPages: () -> Unit,
     onToggleHttpsOnly: (Boolean) -> Unit,
+    onUpdatePrivacyConfig: (PrivacySettingsConfig) -> Unit,
+    onResetPrivacyStats: () -> Unit,
+    onOpenPasswordsSection: () -> Unit,
+    onOpenSiteSettingsSection: () -> Unit,
     onToggleGlobalJs: (Boolean) -> Unit,
     onToggleAdBlock: (Boolean) -> Unit,
+    onSelectAdBlockPreset: (AdBlockPreset) -> Unit,
+    onRestorePreviousAdBlockPreset: () -> Unit,
+    onUpdateAdBlockCustomConfig: (AdBlockCustomConfig) -> Unit,
+    onToggleRemoteSubscription: (String, Boolean) -> Unit,
+    onUpdateRemoteSubscription: (String) -> Unit,
+    onUpdateAllSubscriptions: () -> Unit,
+    onAddCustomSubscriptionUrl: (String, String) -> Unit,
+    onRemoveRemoteSubscription: (String) -> Unit,
+    onRollbackRemoteSubscription: (String) -> Unit,
+    onResumeTemporaryDisabledSite: (String) -> Unit,
+    onResetFilterConfig: () -> Unit,
     onAddCustomFilter: (String) -> Unit,
     onRemoveCustomFilter: (String) -> Unit,
     onSetSiteJs: (String, Boolean) -> Unit,
@@ -930,10 +1186,30 @@ private fun SettingsSubScreen(
     onAddCredential: (String, String, String) -> Unit,
     onUpdateCredential: (String, String, String, String) -> Unit,
     onDeleteCredential: (String) -> Unit,
+    onDeleteAllCredentials: () -> Unit,
+    vaultStatus: VaultStatus,
+    vaultErrorMessage: String?,
+    onResetInvalidatedVault: () -> Unit,
+    lastCleanupAtMs: Long,
     onAddUserScript: (String, String, String) -> Unit,
     onToggleUserScript: (String) -> Unit,
     onDeleteUserScript: (String) -> Unit,
     onClearBrowsingData: () -> Unit,
+    allSites: List<SiteEntrySummary> = emptyList(),
+    permissionRecords: List<SitePermissionRecord> = emptyList(),
+    sitePolicy: SiteSettingsPolicyConfig = SiteSettingsPolicyConfig(),
+    incognitoTabCount: Int = 0,
+    onUpdateSitePolicy: (SiteSettingsPolicyConfig) -> Unit = {},
+    onUpdateSiteConfig: (String, (SiteConfig) -> SiteConfig) -> Unit = { _, _ -> },
+    onSetSitePermission: (String, SitePermissionType, PermissionDecision) -> Unit = { _, _, _ -> },
+    onResetSitePermissions: (String) -> Unit = {},
+    onResetAllSitePermissions: () -> Unit = {},
+    onClearSiteData: (String) -> Unit = {},
+    onDeleteSiteCookiesBestEffort: (String) -> Unit = {},
+    onResetSiteSettings: (String) -> Unit = {},
+    onOpenSiteUrl: (String) -> Unit = {},
+    onEndPrivateSession: () -> Unit = {},
+    onRefreshAllSites: () -> Unit = {},
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -943,6 +1219,24 @@ private fun SettingsSubScreen(
     var activeCustomSub by remember(initialCustomizationSub, section) {
         mutableStateOf(if (section == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null)
     }
+    var activePrivacySub by remember(section) {
+        mutableStateOf<PrivacySubSection?>(null)
+    }
+    var activeSiteSub by remember(initialSiteSub, section) {
+        mutableStateOf(if (section == SettingsSection.SITE_SETTINGS) initialSiteSub else null)
+    }
+    var selectedSiteHost by remember(initialSiteHost, section) {
+        mutableStateOf(if (section == SettingsSection.SITE_SETTINGS) initialSiteHost else null)
+    }
+    var siteSearchQuery by remember(section) {
+        mutableStateOf("")
+    }
+    LaunchedEffect(section, activeSiteSub, selectedSiteHost) {
+        if (section == SettingsSection.SITE_SETTINGS) {
+            onRefreshAllSites()
+        }
+    }
+    var showAddUrlExceptionDialog by remember { mutableStateOf(false) }
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
@@ -964,11 +1258,21 @@ private fun SettingsSubScreen(
         }
     }
 
-    BackHandler(enabled = activeCustomSub != null) {
-        activeCustomSub = null
+    BackHandler(enabled = activeCustomSub != null || activePrivacySub != null || selectedSiteHost != null || activeSiteSub != null) {
+        when {
+            selectedSiteHost != null -> selectedSiteHost = null
+            activeSiteSub != null -> activeSiteSub = null
+            activePrivacySub != null -> activePrivacySub = null
+            else -> activeCustomSub = null
+        }
     }
 
     var showAddFilterDialog by remember { mutableStateOf(false) }
+    var showAddAllowRuleDialog by remember { mutableStateOf(false) }
+    var showAddBlockRuleDialog by remember { mutableStateOf(false) }
+    var showAddSubscriptionDialog by remember { mutableStateOf(false) }
+    var showAddRemoteUrlDialog by remember { mutableStateOf(false) }
+    var showResetFilterDialog by remember { mutableStateOf(false) }
     var showAddElementDialog by remember { mutableStateOf(false) }
     var showScheduleClock by remember { mutableStateOf(false) }
     var showAddCredDialog by remember { mutableStateOf(false) }
@@ -976,6 +1280,10 @@ private fun SettingsSubScreen(
     var passwordsUnlocked by remember(section) { mutableStateOf(false) }
     var passwordUnlockError by remember(section) { mutableStateOf<String?>(null) }
     var revealedCredIds by remember(section) { mutableStateOf<Set<String>>(emptySet()) }
+    var showExportPasswordsConfirm by remember { mutableStateOf(false) }
+    var showWipePasswordsConfirm by remember { mutableStateOf(false) }
+    var showResetVaultKeyConfirm by remember { mutableStateOf(false) }
+    var pendingPasswordExportJson by remember { mutableStateOf("") }
     var showAddScriptDialog by remember { mutableStateOf(false) }
     var showCustomEngineDialog by remember { mutableStateOf(false) }
     var showToolbarActionDialog by remember { mutableStateOf(false) }
@@ -1003,6 +1311,22 @@ private fun SettingsSubScreen(
             }
         }
         pendingExportJson = ""
+    }
+
+    val exportPasswordsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri: Uri? ->
+        if (uri != null && pendingPasswordExportJson.isNotBlank()) {
+            try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(pendingPasswordExportJson.toByteArray(Charsets.UTF_8))
+                }
+                Toast.makeText(context, "Passwords exported", Toast.LENGTH_SHORT).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "Could not export passwords", Toast.LENGTH_SHORT).show()
+            }
+        }
+        pendingPasswordExportJson = ""
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -1037,6 +1361,18 @@ private fun SettingsSubScreen(
         }
     }
 
+    val legacyExportAuth = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportJson(
+                credentials = credentials,
+                exportedAtMs = System.currentTimeMillis()
+            )
+            exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.json")
+        }
+    }
+
     LaunchedEffect(scrollToGrabber, scrollToVideoPlayer) {
         if (scrollToGrabber) {
             listState.animateScrollToItem(4)
@@ -1045,10 +1381,16 @@ private fun SettingsSubScreen(
         }
     }
 
-    val topTitle = if (section == SettingsSection.CUSTOMIZATION && activeCustomSub != null) {
-        activeCustomSub!!.title
-    } else {
-        section.title
+    val currentCustomSub = activeCustomSub
+    val currentPrivacySub = activePrivacySub
+    val currentSiteSub = activeSiteSub
+    val currentSelectedSite = selectedSiteHost
+    val topTitle = when {
+        section == SettingsSection.CUSTOMIZATION && currentCustomSub != null -> currentCustomSub.title
+        section == SettingsSection.PRIVACY && currentPrivacySub != null -> currentPrivacySub.title
+        section == SettingsSection.SITE_SETTINGS && currentSelectedSite != null -> currentSelectedSite
+        section == SettingsSection.SITE_SETTINGS && currentSiteSub != null -> currentSiteSub.title
+        else -> section.title
     }
 
     Scaffold(
@@ -1059,13 +1401,25 @@ private fun SettingsSubScreen(
                 title = { Text(topTitle) },
                 navigationIcon = {
                     val shouldShowBack = showBackButton ||
-                        (section == SettingsSection.CUSTOMIZATION && activeCustomSub != null)
+                        (section == SettingsSection.CUSTOMIZATION && activeCustomSub != null) ||
+                        (section == SettingsSection.PRIVACY && activePrivacySub != null) ||
+                        (section == SettingsSection.SITE_SETTINGS && (selectedSiteHost != null || activeSiteSub != null))
                     if (shouldShowBack) {
                         IconButton(onClick = {
-                            if (section == SettingsSection.CUSTOMIZATION && activeCustomSub != null) {
-                                if (initialCustomizationSub != null && showBackButton) onBack() else activeCustomSub = null
-                            } else {
-                                onBack()
+                            when {
+                                section == SettingsSection.CUSTOMIZATION && activeCustomSub != null -> {
+                                    if (initialCustomizationSub != null && showBackButton) onBack() else activeCustomSub = null
+                                }
+                                section == SettingsSection.PRIVACY && activePrivacySub != null -> {
+                                    activePrivacySub = null
+                                }
+                                section == SettingsSection.SITE_SETTINGS && selectedSiteHost != null -> {
+                                    selectedSiteHost = null
+                                }
+                                section == SettingsSection.SITE_SETTINGS && activeSiteSub != null -> {
+                                    activeSiteSub = null
+                                }
+                                else -> onBack()
                             }
                         }) {
                             Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
@@ -1078,15 +1432,38 @@ private fun SettingsSubScreen(
             )
         }
     ) { padding ->
-        LazyColumn(
-            state = listState,
+        val subRouteState = listOf(section, activeCustomSub, activePrivacySub, activeSiteSub, selectedSiteHost)
+        AnimatedContent(
+            targetState = subRouteState,
+            transitionSpec = {
+                val depthInitial = initialState.drop(1).count { it != null }
+                val depthTarget = targetState.drop(1).count { it != null }
+                if (depthTarget >= depthInitial) {
+                    (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { it / 4 } + fadeIn(tween(210))) togetherWith
+                        (slideOutHorizontally(tween(180, easing = FastOutSlowInEasing)) { -it / 6 } + fadeOut(tween(150)))
+                } else {
+                    (slideInHorizontally(tween(240, easing = FastOutSlowInEasing)) { -it / 5 } + fadeIn(tween(210))) togetherWith
+                        (slideOutHorizontally(tween(190, easing = FastOutSlowInEasing)) { it / 4 } + fadeOut(tween(160)))
+                }
+            },
+            label = "settings_sub_route",
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding),
+                .padding(padding)
+        ) { route ->
+            val routeSection = route[0] as SettingsSection
+            val routeCustomSub = route[1] as CustomizationSubSection?
+            val routePrivacySub = route[2] as PrivacySubSection?
+            val routeSiteSub = route[3] as SiteSettingsSubSection?
+            val routeSelectedHost = route[4] as String?
+            val routeListState = rememberLazyListState()
+        LazyColumn(
+            state = routeListState,
+            modifier = Modifier.fillMaxSize(),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
-            when (section) {
+            when (routeSection) {
                 SettingsSection.PROFILES -> {
                     item {
                         val multiSupported = remember { ProfileWebViewManager.isMultiProfileSupported() }
@@ -1482,6 +1859,162 @@ private fun SettingsSubScreen(
                         }
                     }
                     item {
+                        SettingsGroup("Search Engine Pill on Search Engine Page") {
+                            SettingsSwitchRow(
+                                title = "Show Search Engine Pill",
+                                subtitle = "Show a bottom pill on search results pages to switch engines for the same query",
+                                checked = extraSettings.searchEnginePillEnabled,
+                                onCheckedChange = {
+                                    onUpdateExtraSettings(extraSettings.copy(searchEnginePillEnabled = it))
+                                },
+                                showDivider = extraSettings.searchEnginePillEnabled
+                            )
+                            if (extraSettings.searchEnginePillEnabled) {
+                                val orderedEngines = extraSettings.searchEnginePillOrder
+                                val availableToAdd = SearchEngine.entries.filter { candidate ->
+                                    candidate !in orderedEngines &&
+                                        !(candidate == SearchEngine.BRAVE_SEARCH && SearchEngine.BRAVE in orderedEngines) &&
+                                        !(candidate == SearchEngine.CUSTOM && extraSettings.customSearchUrlTemplate.isBlank())
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text(
+                                        text = "Pill order (${orderedEngines.size} selected)",
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                    Text(
+                                        text = "Arrange first to last. Appears only on search engine pages and hides on regular websites.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                    if (orderedEngines.isEmpty()) {
+                                        Text(
+                                            text = "No search engines added yet. Tap engines below to add them.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(vertical = 4.dp)
+                                        )
+                                    } else {
+                                        orderedEngines.forEachIndexed { idx, eng ->
+                                            val label = if (eng == SearchEngine.CUSTOM && extraSettings.customSearchName.isNotBlank()) {
+                                                extraSettings.customSearchName
+                                            } else {
+                                                eng.label
+                                            }
+                                            Surface(
+                                                shape = RoundedCornerShape(14.dp),
+                                                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .padding(start = 10.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(28.dp)
+                                                            .clip(CircleShape)
+                                                            .background(MaterialTheme.colorScheme.surfaceContainerHighest),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        SearchEngineIcon(engine = eng, size = 18.dp)
+                                                    }
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = label,
+                                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = when (idx) {
+                                                                0 -> "First"
+                                                                orderedEngines.lastIndex -> "Last"
+                                                                else -> "Position ${idx + 1}"
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                        )
+                                                    }
+                                                    IconButton(
+                                                        enabled = idx > 0,
+                                                        onClick = {
+                                                            val list = orderedEngines.toMutableList()
+                                                            val item = list.removeAt(idx)
+                                                            list.add(idx - 1, item)
+                                                            onUpdateExtraSettings(extraSettings.copy(searchEnginePillOrder = list))
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up", modifier = Modifier.size(20.dp))
+                                                    }
+                                                    IconButton(
+                                                        enabled = idx < orderedEngines.lastIndex,
+                                                        onClick = {
+                                                            val list = orderedEngines.toMutableList()
+                                                            val item = list.removeAt(idx)
+                                                            list.add(idx + 1, item)
+                                                            onUpdateExtraSettings(extraSettings.copy(searchEnginePillOrder = list))
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down", modifier = Modifier.size(20.dp))
+                                                    }
+                                                    IconButton(
+                                                        onClick = {
+                                                            val list = orderedEngines.filterNot { it == eng }
+                                                            onUpdateExtraSettings(extraSettings.copy(searchEnginePillOrder = list))
+                                                        }
+                                                    ) {
+                                                        Icon(Icons.Rounded.Close, contentDescription = "Remove $label", modifier = Modifier.size(18.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (availableToAdd.isNotEmpty()) {
+                                        Spacer(modifier = Modifier.height(4.dp))
+                                        Text(
+                                            text = "Add search engines to pill",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            availableToAdd.forEach { eng ->
+                                                val label = if (eng == SearchEngine.CUSTOM && extraSettings.customSearchName.isNotBlank()) {
+                                                    extraSettings.customSearchName
+                                                } else {
+                                                    eng.label
+                                                }
+                                                FilterChip(
+                                                    selected = false,
+                                                    onClick = {
+                                                        onUpdateExtraSettings(
+                                                            extraSettings.copy(searchEnginePillOrder = orderedEngines + eng)
+                                                        )
+                                                    },
+                                                    label = { Text(label) },
+                                                    leadingIcon = {
+                                                        SearchEngineIcon(engine = eng, size = 16.dp)
+                                                    },
+                                                    shape = CircleShape
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
                         SettingsGroup("Search Bar Icons") {
                             SettingsSwitchRow(
                                 title = "Download icon",
@@ -1509,6 +2042,27 @@ private fun SettingsSubScreen(
                                 subtitle = "Quickly open browsing history from the search bar",
                                 checked = toolbarCustomization.showHistoryIcon,
                                 onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showHistoryIcon = it)) },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "New tab (+) icon",
+                                subtitle = "Open a fresh tab directly from the search bar",
+                                checked = toolbarCustomization.showNewTabIcon,
+                                onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showNewTabIcon = it)) },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Reload icon",
+                                subtitle = "Reload the current page (shown on the left side in landscape)",
+                                checked = toolbarCustomization.showReloadIcon,
+                                onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showReloadIcon = it)) },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Favourite star icon",
+                                subtitle = "Save or remove the current website in Favorites with one tap",
+                                checked = toolbarCustomization.showFavoriteIcon,
+                                onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showFavoriteIcon = it)) },
                                 showDivider = false
                             )
                         }
@@ -1527,7 +2081,7 @@ private fun SettingsSubScreen(
                 }
 
                 SettingsSection.CUSTOMIZATION -> {
-                    when (activeCustomSub) {
+                    when (routeCustomSub) {
                         null -> {
                             item {
                                 SettingsGroup("Theme") {
@@ -1564,6 +2118,27 @@ private fun SettingsSubScreen(
                                             onCheckedChange = onToggleDynamicColor,
                                             showDivider = true
                                         )
+                                        if (useDynamicColor) {
+                                            SettingsSwitchRow(
+                                                title = "Subtle background tint",
+                                                subtitle = "Blend a soft hint of your wallpaper color into backgrounds",
+                                                checked = dynamicBgTintEnabled,
+                                                onCheckedChange = onToggleDynamicBgTint,
+                                                showDivider = true
+                                            )
+                                            if (dynamicBgTintEnabled) {
+                                                val tintPercent = (dynamicBgTintIntensity.coerceIn(0f, 1f) * 100f).toInt()
+                                                SettingsSliderRow(
+                                                    title = "Background tint intensity",
+                                                    subtitle = "Adjust how noticeable the wallpaper tint is",
+                                                    valueLabel = "$tintPercent%",
+                                                    value = dynamicBgTintIntensity.coerceIn(0f, 1f),
+                                                    range = 0f..1f,
+                                                    onValueChange = onDynamicBgTintIntensityChange,
+                                                    showDivider = true
+                                                )
+                                            }
+                                        }
                                     }
                                     Column(
                                         modifier = Modifier
@@ -1618,12 +2193,19 @@ private fun SettingsSubScreen(
                         // A) Home Page Setting
                         CustomizationSubSection.HOME_PAGE -> {
                             item {
-                                SettingsGroup("Date & Time") {
+                                SettingsGroup("Date, Time & Top Icons") {
                                     SettingsSwitchRow(
                                         title = "Show Date and Time",
                                         subtitle = "Display live date and time on the homepage (in the corner in landscape)",
                                         checked = homeCustomization.showDateTime,
                                         onCheckedChange = { onUpdateHomeCustomization(homeCustomization.copy(showDateTime = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Show Theme & Edit pill",
+                                        subtitle = "Display the compact Theme & Customize pill in the top corner",
+                                        checked = homeCustomization.showThemeAndEditPill,
+                                        onCheckedChange = { onUpdateHomeCustomization(homeCustomization.copy(showThemeAndEditPill = it)) },
                                         showDivider = false
                                     )
                                 }
@@ -1837,26 +2419,24 @@ private fun SettingsSubScreen(
                             }
                         }
 
-                        // Tabs UI Style Setting (Classic vs Recent Style UI)
+                        // Tabs Recent Style UI Controls & Tips (Recent Style is the default & active UI)
                         CustomizationSubSection.TABS -> {
                             item {
-                                SettingsGroup("Tabs UI Style") {
-                                    TabSwitcherStyle.entries.forEachIndexed { idx, style ->
-                                        SettingsOptionRow(
-                                            title = style.label,
-                                            subtitle = style.description,
-                                            selected = tabSwitcherStyle == style,
-                                            showDivider = idx < TabSwitcherStyle.entries.lastIndex,
-                                            onClick = { onSelectTabSwitcherStyle(style) }
-                                        )
-                                    }
+                                SettingsGroup("Tab Switcher Behavior") {
+                                    SettingsSwitchRow(
+                                        title = "Default to Incognito tabs",
+                                        subtitle = "Open newly created tabs in Incognito mode by default",
+                                        checked = extraSettings.defaultIncognito,
+                                        onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(defaultIncognito = it)) },
+                                        showDivider = false
+                                    )
                                 }
                             }
                             item {
-                                SettingsGroup("Recent Style UI Tips") {
+                                SettingsGroup("Recent Style Tab Switcher") {
                                     SettingsActionRow(
-                                        title = "Swipe up on a tab",
-                                        subtitle = "Quickly close and remove any tab card",
+                                        title = "Swipe up on a tab card",
+                                        subtitle = "Smoothly closes the tab and slides the next tab forward",
                                         showDivider = true,
                                         onClick = {}
                                     )
@@ -2026,6 +2606,38 @@ private fun SettingsSubScreen(
                                 }
                             }
                             item {
+                                val heightPct = (sideWindowCustomization.windowHeightPercent * 100f).toInt().coerceIn(0, 100)
+                                val bottomOffsetPct = (sideWindowCustomization.bottomOffsetPercent * 100f).toInt().coerceIn(0, 100)
+                                SettingsGroup("Size & Position") {
+                                    SettingsSliderRow(
+                                        title = "Window Height",
+                                        subtitle = "0% = half screen height · 100% = full height from bottom to top",
+                                        valueLabel = "$heightPct%",
+                                        value = sideWindowCustomization.windowHeightPercent.coerceIn(0f, 1f),
+                                        range = 0f..1f,
+                                        onValueChange = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.copy(windowHeightPercent = it.coerceIn(0f, 1f))
+                                            )
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSliderRow(
+                                        title = "Length from Bottom Edge",
+                                        subtitle = "0% = bottom right · 100% = top right",
+                                        valueLabel = "$bottomOffsetPct%",
+                                        value = sideWindowCustomization.bottomOffsetPercent.coerceIn(0f, 1f),
+                                        range = 0f..1f,
+                                        onValueChange = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.copy(bottomOffsetPercent = it.coerceIn(0f, 1f))
+                                            )
+                                        },
+                                        showDivider = false
+                                    )
+                                }
+                            }
+                            item {
                                 SettingsGroup("Side Window Options (19)") {
                                     SideWindowOption.entries.forEachIndexed { idx, opt ->
                                         val isVisible = opt !in sideWindowCustomization.hiddenOptions
@@ -2109,6 +2721,146 @@ private fun SettingsSubScreen(
                                         subtitle = "Quickly open browsing history from the search bar",
                                         checked = toolbarCustomization.showHistoryIcon,
                                         onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showHistoryIcon = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "New tab (+) icon",
+                                        subtitle = "Open a fresh tab directly from the search bar",
+                                        checked = toolbarCustomization.showNewTabIcon,
+                                        onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showNewTabIcon = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Reload icon",
+                                        subtitle = "Reload the current page (shown on the left side in landscape)",
+                                        checked = toolbarCustomization.showReloadIcon,
+                                        onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showReloadIcon = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Favourite star icon",
+                                        subtitle = "Save or remove the current website in Favorites with one tap",
+                                        checked = toolbarCustomization.showFavoriteIcon,
+                                        onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showFavoriteIcon = it)) },
+                                        showDivider = false
+                                    )
+                                }
+                            }
+                            item {
+                                val heightPct = (sideWindowCustomization.windowHeightPercent * 100f).toInt().coerceIn(0, 100)
+                                val bottomOffsetPct = (sideWindowCustomization.bottomOffsetPercent * 100f).toInt().coerceIn(0, 100)
+                                SettingsGroup("Slide Toolbar Window") {
+                                    SettingsSliderRow(
+                                        title = "Height Slider",
+                                        subtitle = "0% = half window height · 100% = full height from bottom to top",
+                                        valueLabel = "$heightPct%",
+                                        value = sideWindowCustomization.windowHeightPercent.coerceIn(0f, 1f),
+                                        range = 0f..1f,
+                                        onValueChange = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.copy(windowHeightPercent = it.coerceIn(0f, 1f))
+                                            )
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSliderRow(
+                                        title = "Length from Bottom Edge",
+                                        subtitle = "0% = right bottom · 100% = right top",
+                                        valueLabel = "$bottomOffsetPct%",
+                                        value = sideWindowCustomization.bottomOffsetPercent.coerceIn(0f, 1f),
+                                        range = 0f..1f,
+                                        onValueChange = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.copy(bottomOffsetPercent = it.coerceIn(0f, 1f))
+                                            )
+                                        },
+                                        showDivider = false
+                                    )
+                                }
+                            }
+                        }
+
+                        // E) Sound Effects Setting
+                        CustomizationSubSection.SOUND -> {
+                            item {
+                                val sound = extraSettings.soundSettings
+                                val soundContext = androidx.compose.ui.platform.LocalContext.current
+                                SettingsGroup("Browser Sound Effects") {
+                                    SettingsSwitchRow(
+                                        title = "Homepage swipe-down-to-search",
+                                        subtitle = "Play an airy chime when pulling down to search",
+                                        checked = sound.homeSwipeSearchSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(homeSwipeSearchSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.HOME_SWIPE_SEARCH, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Download Complete sound",
+                                        subtitle = "Play a bright triad chime when a file finishes",
+                                        checked = sound.downloadCompleteSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(downloadCompleteSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.DOWNLOAD_COMPLETE, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Download Start sound",
+                                        subtitle = "Play a soft tone when a download begins",
+                                        checked = sound.downloadStartSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(downloadStartSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.DOWNLOAD_START, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Page swipe-down-to-refresh",
+                                        subtitle = "Play a crisp drop sound on web & search reload",
+                                        checked = sound.pageSwipeRefreshSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(pageSwipeRefreshSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.PAGE_SWIPE_REFRESH, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Tab Close sound",
+                                        subtitle = "Play a gentle pop when closing a tab",
+                                        checked = sound.tabCloseSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(tabCloseSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.TAB_CLOSE, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Tab Left-Right Swipe sound",
+                                        subtitle = "Play a soft tick when switching tabs by swiping",
+                                        checked = sound.tabSwipeSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(tabSwipeSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.TAB_SWIPE, updated)
+                                        },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Tap sound",
+                                        subtitle = "Play a subtle click on browser toolbar actions",
+                                        checked = sound.tapSound,
+                                        onCheckedChange = { checked ->
+                                            val updated = sound.copy(tapSound = checked)
+                                            onUpdateExtraSettings(extraSettings.copy(soundSettings = updated))
+                                            if (checked) app.breeze.browser.data.BreezeSoundEffects.play(soundContext, app.breeze.browser.data.BreezeSoundEvent.TAP, updated)
+                                        },
                                         showDivider = false
                                     )
                                 }
@@ -2119,19 +2871,442 @@ private fun SettingsSubScreen(
 
                 SettingsSection.AD_BLOCKING -> {
                     item {
-                        SettingsGroup("Built-in Filters & Rules") {
+                        val engineStats = remember(
+                            adBlockEnabled,
+                            adBlockPreset,
+                            adBlockCustomConfig,
+                            remoteSubscriptions,
+                            customFilterDomains.size,
+                            siteConfigs.size,
+                            temporaryDisabledAdBlockHosts.size,
+                            blockedAdsCount
+                        ) {
+                            AdBlocker.stats()
+                        }
+                        SettingsGroup("Protection Overview") {
                             SettingsSwitchRow(
                                 title = "Ad & Tracker Blocker",
-                                subtitle = "Built-in filter list · $blockedAdsCount blocked",
+                                subtitle = "${adBlockPreset.title} mode · $blockedAdsCount verified blocked",
                                 checked = adBlockEnabled,
                                 onCheckedChange = onToggleAdBlock,
                                 showDivider = true
                             )
+                            SettingsInfoRow(
+                                title = "Compiled Rules",
+                                value = "${engineStats.compiledBlockRules} block · ${engineStats.compiledAllowRules} allow · ${engineStats.duplicateRulesRemoved} deduped",
+                                showDivider = previousAdBlockPreset != null && previousAdBlockPreset != adBlockPreset
+                            )
+                            if (previousAdBlockPreset != null && previousAdBlockPreset != adBlockPreset) {
+                                SettingsActionRow(
+                                    title = "Restore previous preset (${previousAdBlockPreset.title})",
+                                    subtitle = "Revert from ${adBlockPreset.title} back to ${previousAdBlockPreset.title}",
+                                    showDivider = false,
+                                    onClick = onRestorePreviousAdBlockPreset
+                                )
+                            }
+                        }
+                    }
+
+                    item {
+                        SettingsGroup("Protection Presets") {
+                            AdBlockPreset.entries.forEachIndexed { idx, preset ->
+                                val tag = when (preset) {
+                                    AdBlockPreset.NORMAL -> "${preset.title} (Default)"
+                                    AdBlockPreset.AGGRESSIVE -> "${preset.title} (Higher breakage risk)"
+                                    else -> preset.title
+                                }
+                                SettingsOptionRow(
+                                    title = tag,
+                                    subtitle = preset.shortDescription,
+                                    selected = adBlockPreset == preset,
+                                    showDivider = idx < AdBlockPreset.entries.lastIndex || adBlockPreset == AdBlockPreset.AGGRESSIVE,
+                                    onClick = { onSelectAdBlockPreset(preset) }
+                                )
+                            }
+                            if (adBlockPreset == AdBlockPreset.AGGRESSIVE) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    shape = RoundedCornerShape(14.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 14.dp, vertical = 12.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(12.dp),
+                                        verticalAlignment = Alignment.Top,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Info,
+                                            contentDescription = "Breakage risk warning",
+                                            tint = MaterialTheme.colorScheme.onErrorContainer,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = AdBlockPreset.AGGRESSIVE.breakageRiskNote.orEmpty(),
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onErrorContainer
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        SettingsGroup("Download Filters — English & India (${remoteSubscriptions.count { it.enabled }} enabled)") {
+                            SettingsSwitchRow(
+                                title = "Automatic Updates",
+                                subtitle = "Check enabled subscriptions every 24h on background",
+                                checked = adBlockCustomConfig.autoUpdateSubscriptions,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(autoUpdateSubscriptions = checked)
+                                    )
+                                },
+                                showDivider = true
+                            )
+                            SettingsActionRow(
+                                title = if (isUpdatingSubscriptions) "Updating subscriptions..." else "Update enabled lists now",
+                                subtitle = subscriptionUpdateProgress?.let {
+                                    "Downloading ${it.subscriptionName} (${it.currentIndex + 1}/${it.totalCount})"
+                                } ?: "Downloads, validates, deduplicates & caches snapshots",
+                                showDivider = true,
+                                onClick = { if (!isUpdatingSubscriptions) onUpdateAllSubscriptions() }
+                            )
+                            if (isUpdatingSubscriptions) {
+                                val progress = subscriptionUpdateProgress?.fraction ?: 0f
+                                LinearProgressIndicator(
+                                    progress = { if (progress > 0f) progress else 0.15f },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                                )
+                            }
+                            SettingsActionRow(
+                                title = "Add custom filter URL",
+                                subtitle = "Subscribe to any EasyList / AdGuard / hosts filter URL",
+                                showDivider = remoteSubscriptions.isNotEmpty(),
+                                onClick = { showAddRemoteUrlDialog = true }
+                            )
+
+                            val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
+                            remoteSubscriptions.forEachIndexed { idx, sub ->
+                                val statusLine = buildString {
+                                    append(sub.regionLabel)
+                                    if (sub.lastUpdatedMs > 0L) {
+                                        append(" · Updated ${dateFmt.format(Date(sub.lastUpdatedMs))}")
+                                        append(" · ${sub.validRuleCount} rules")
+                                        if (sub.duplicateRemovedCount > 0) {
+                                            append(" (${sub.duplicateRemovedCount} deduped)")
+                                        }
+                                    } else {
+                                        append(" · Not downloaded yet")
+                                    }
+                                }
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = sub.name,
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = statusLine,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            if (!sub.lastError.isNullOrBlank()) {
+                                                Text(
+                                                    text = "Last update error: ${sub.lastError}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.error
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = { if (!isUpdatingSubscriptions) onUpdateRemoteSubscription(sub.id) },
+                                            enabled = !isUpdatingSubscriptions
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = "Update ${sub.name}",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        if (!sub.isBuiltIn) {
+                                            IconButton(onClick = { onRemoveRemoteSubscription(sub.id) }) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Delete,
+                                                    contentDescription = "Remove ${sub.name}",
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
+                                        }
+                                        Switch(
+                                            checked = sub.enabled,
+                                            onCheckedChange = { checked -> onToggleRemoteSubscription(sub.id, checked) }
+                                        )
+                                    }
+                                    if (sub.hasRollbackSnapshot) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.End
+                                        ) {
+                                            TextButton(onClick = { onRollbackRemoteSubscription(sub.id) }) {
+                                                Text("Rollback to previous valid snapshot")
+                                            }
+                                        }
+                                    }
+                                }
+                                if (idx < remoteSubscriptions.lastIndex) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        SettingsGroup("Advanced Filtering Controls") {
+                            SettingsSwitchRow(
+                                title = "Cosmetic Element Hiding",
+                                subtitle = "Hide empty ad slots & sponsored containers via CSS",
+                                checked = adBlockCustomConfig.cosmeticFilteringEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(cosmeticFilteringEnabled = checked)
+                                    )
+                                },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Tracking-Parameter Cleaning",
+                                subtitle = "Strip utm_*, fbclid, gclid, igshid while skipping OAuth & payments",
+                                checked = adBlockCustomConfig.trackingParamCleaningEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(trackingParamCleaningEnabled = checked)
+                                    )
+                                },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Ad Redirect Wrapper Removal",
+                                subtitle = "Unwrap transparent click redirects safely (never bypasses CAPTCHA/auth)",
+                                checked = adBlockCustomConfig.shortenerUnwrapEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(shortenerUnwrapEnabled = checked)
+                                    )
+                                },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Anti-Adblock Warning Prompt",
+                                subtitle = "Best-effort detection when sites block access; never auto-whitelists",
+                                checked = adBlockCustomConfig.antiAdblockDetectionEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(antiAdblockDetectionEnabled = checked)
+                                    )
+                                },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Redirect / New-Window Popup Alert",
+                                subtitle = "Ask before opening a new window or ad redirect with source & target URL",
+                                checked = adBlockCustomConfig.redirectPopupAlertEnabled,
+                                onCheckedChange = { checked ->
+                                    onUpdateAdBlockCustomConfig(
+                                        adBlockCustomConfig.copy(redirectPopupAlertEnabled = checked)
+                                    )
+                                },
+                                showDivider = false
+                            )
+                        }
+                    }
+
+                    if (adBlockPreset == AdBlockPreset.CUSTOM) {
+                        item {
+                            SettingsGroup("Custom Protection Categories") {
+                                AdBlockSubscriptionCategory.entries.forEachIndexed { idx, category ->
+                                    val enabled = category in adBlockCustomConfig.enabledCategories
+                                    SettingsSwitchRow(
+                                        title = category.title,
+                                        subtitle = category.description,
+                                        checked = enabled,
+                                        onCheckedChange = { checked ->
+                                            val updatedCats = if (checked) {
+                                                adBlockCustomConfig.enabledCategories + category
+                                            } else {
+                                                adBlockCustomConfig.enabledCategories - category
+                                            }
+                                            onUpdateAdBlockCustomConfig(
+                                                adBlockCustomConfig.copy(enabledCategories = updatedCats)
+                                            )
+                                        },
+                                        showDivider = idx < AdBlockSubscriptionCategory.entries.lastIndex
+                                    )
+                                }
+                            }
+                        }
+
+                        item {
+                            val subs = adBlockCustomConfig.customSubscriptions
+                            SettingsGroup("Pasted Filter Lists (${subs.size})") {
+                                SettingsActionRow(
+                                    title = "Add pasted filter list",
+                                    subtitle = "Paste EasyList / domain rules as a toggleable list",
+                                    showDivider = subs.isNotEmpty(),
+                                    onClick = { showAddSubscriptionDialog = true }
+                                )
+                                subs.forEachIndexed { idx, sub ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(sub.name, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            Text(
+                                                text = "${sub.ruleLines().size} rule line(s)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        Switch(
+                                            checked = sub.enabled,
+                                            onCheckedChange = { checked ->
+                                                val updated = subs.map {
+                                                    if (it.id == sub.id) it.copy(enabled = checked) else it
+                                                }
+                                                onUpdateAdBlockCustomConfig(
+                                                    adBlockCustomConfig.copy(customSubscriptions = updated)
+                                                )
+                                            }
+                                        )
+                                        IconButton(onClick = {
+                                            onUpdateAdBlockCustomConfig(
+                                                adBlockCustomConfig.copy(
+                                                    customSubscriptions = subs.filterNot { it.id == sub.id }
+                                                )
+                                            )
+                                        }) {
+                                            Icon(Icons.Rounded.Delete, "Remove subscription", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (idx < subs.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        item {
+                            val allowRules = adBlockCustomConfig.allowlistRules
+                            SettingsGroup("Custom Allowlist (${allowRules.size})") {
+                                SettingsActionRow(
+                                    title = "Add allowlist domain or rule",
+                                    subtitle = "Example: partner.com or @@||cdn.site.com^",
+                                    showDivider = allowRules.isNotEmpty(),
+                                    onClick = { showAddAllowRuleDialog = true }
+                                )
+                                allowRules.forEachIndexed { idx, rule ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(rule, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = {
+                                            onUpdateAdBlockCustomConfig(
+                                                adBlockCustomConfig.copy(allowlistRules = allowRules - rule)
+                                            )
+                                        }) {
+                                            Icon(Icons.Rounded.Delete, "Remove allowlist rule", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (idx < allowRules.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        item {
+                            val blockRules = adBlockCustomConfig.blocklistRules
+                            SettingsGroup("Custom Filtering & Blocklist Rules (${blockRules.size})") {
+                                SettingsActionRow(
+                                    title = "Add custom filter rule",
+                                    subtitle = "Supports EasyList syntax (||host^, \$third-party, /path/*)",
+                                    showDivider = blockRules.isNotEmpty(),
+                                    onClick = { showAddBlockRuleDialog = true }
+                                )
+                                blockRules.forEachIndexed { idx, rule ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(rule, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                                        IconButton(onClick = {
+                                            onUpdateAdBlockCustomConfig(
+                                                adBlockCustomConfig.copy(blocklistRules = blockRules - rule)
+                                            )
+                                        }) {
+                                            Icon(Icons.Rounded.Delete, "Remove block rule", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                    if (idx < blockRules.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    item {
+                        val disabledHosts = remember(siteConfigs) {
+                            siteConfigs.values.filter { it.adBlockEnabled == false }.map { it.host }.sorted()
+                        }
+                        val tempDisabledList = remember(temporaryDisabledAdBlockHosts) {
+                            temporaryDisabledAdBlockHosts.sorted()
+                        }
+                        SettingsGroup("Per-Site Protection & Exceptions") {
                             if (currentSiteHost.isNotBlank()) {
                                 SettingsSwitchRow(
                                     title = "Enable on $currentSiteHost",
                                     subtitle = "Per-site ad blocker override",
-                                    checked = currentSiteConfig?.adBlockEnabled ?: adBlockEnabled,
+                                    checked = (currentSiteConfig?.adBlockEnabled ?: adBlockEnabled) &&
+                                        currentSiteHost !in temporaryDisabledAdBlockHosts,
                                     onCheckedChange = { onSetSiteAdBlock(currentSiteHost, it) },
                                     showDivider = true
                                 )
@@ -2144,8 +3319,8 @@ private fun SettingsSubScreen(
                             }
                             SettingsActionRow(
                                 title = "Add custom filter domain",
-                                subtitle = "${customFilterDomains.size} custom domain(s)",
-                                showDivider = customFilterDomains.isNotEmpty(),
+                                subtitle = "${customFilterDomains.size} quick-blocked domain(s)",
+                                showDivider = customFilterDomains.isNotEmpty() || disabledHosts.isNotEmpty() || tempDisabledList.isNotEmpty(),
                                 onClick = { showAddFilterDialog = true }
                             )
                             customFilterDomains.forEachIndexed { idx, domain ->
@@ -2160,12 +3335,71 @@ private fun SettingsSubScreen(
                                         Icon(Icons.Rounded.Delete, "Remove filter", modifier = Modifier.size(18.dp))
                                     }
                                 }
-                                if (idx < customFilterDomains.lastIndex) {
-                                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f), modifier = Modifier.padding(horizontal = 16.dp))
+                                if (idx < customFilterDomains.lastIndex || disabledHosts.isNotEmpty() || tempDisabledList.isNotEmpty()) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                            }
+                            tempDisabledList.forEachIndexed { idx, host ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(host, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "Temporarily paused (this session only)",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = { onResumeTemporaryDisabledSite(host) }) {
+                                        Text("Resume")
+                                    }
+                                }
+                                if (idx < tempDisabledList.lastIndex || disabledHosts.isNotEmpty()) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
+                                }
+                            }
+                            disabledHosts.forEachIndexed { idx, host ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(host, style = MaterialTheme.typography.bodyMedium)
+                                        Text(
+                                            "Ad blocking paused on this site",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    TextButton(onClick = { onSetSiteAdBlock(host, true) }) {
+                                        Text("Re-enable")
+                                    }
+                                }
+                                if (idx < disabledHosts.lastIndex) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                        modifier = Modifier.padding(horizontal = 16.dp)
+                                    )
                                 }
                             }
                         }
                     }
+
                     item {
                         SettingsGroup("Blocked Elements (${elementRules.size})") {
                             SettingsActionRow(
@@ -2204,14 +3438,106 @@ private fun SettingsSubScreen(
                             }
                         }
                     }
+
+                    item {
+                        val engineStats = remember(
+                            adBlockEnabled,
+                            adBlockPreset,
+                            remoteSubscriptions,
+                            blockedAdsCount
+                        ) { AdBlocker.stats() }
+                        SettingsGroup("Verified Ad-Blocking Statistics") {
+                            SettingsInfoRow(
+                                title = "Total Blocked Requests",
+                                value = "$blockedAdsCount",
+                                showDivider = true
+                            )
+                            SettingsInfoRow(
+                                title = "Session Ads vs Trackers",
+                                value = "${engineStats.adsBlockedCount} ads · ${engineStats.trackersBlockedCount} trackers",
+                                showDivider = true
+                            )
+                            SettingsInfoRow(
+                                title = "Service Worker Requests",
+                                value = "${engineStats.serviceWorkerBlocked} blocked / ${engineStats.serviceWorkerInspected} inspected",
+                                showDivider = true
+                            )
+                            SettingsInfoRow(
+                                title = "Tracking Params Cleaned",
+                                value = "${engineStats.trackingParamsCleaned} parameter(s)",
+                                showDivider = true
+                            )
+                            SettingsInfoRow(
+                                title = "Shortener Redirects Unwrapped",
+                                value = "${engineStats.shortenersUnwrapped} redirect(s)",
+                                showDivider = false
+                            )
+                        }
+                    }
+
+                    item {
+                        val caps = remember { AdBlocker.capabilities() }
+                        SettingsGroup("WebView Capabilities & Reset") {
+                            SettingsInfoRow(
+                                title = "Supported Filtering",
+                                value = "Subresources · Main-frame redirects · Service Workers · Cosmetic CSS",
+                                showDivider = true
+                            )
+                            SettingsInfoRow(
+                                title = "WebView Limitations",
+                                value = caps.limitations.joinToString(" "),
+                                showDivider = true
+                            )
+                            SettingsActionRow(
+                                title = "Reset filter configuration",
+                                subtitle = "Restore Normal mode, clear custom rules, cached snapshots & counters",
+                                showDivider = false,
+                                onClick = { showResetFilterDialog = true }
+                            )
+                        }
+                    }
                 }
 
                 SettingsSection.PASSWORDS -> {
+                    val reusedMap = PasswordSecurityHelper.findReusedCredentialIds(credentials)
+                    item {
+                        SettingsGroup("Vault Protection") {
+                            SettingsInfoRow(
+                                title = "Encryption",
+                                value = vaultStatus.label,
+                                showDivider = vaultErrorMessage != null || reusedMap.isNotEmpty()
+                            )
+                            if (vaultStatus == VaultStatus.KEY_INVALIDATED || vaultStatus == VaultStatus.MIGRATION_FAILED) {
+                                SettingsActionRow(
+                                    title = vaultErrorMessage ?: "Vault key requires attention",
+                                    subtitle = if (vaultStatus == VaultStatus.KEY_INVALIDATED) {
+                                        "Tap to recreate the vault key without silent wipes"
+                                    } else {
+                                        "Original entries kept safe; tap to retry or inspect"
+                                    },
+                                    showDivider = reusedMap.isNotEmpty(),
+                                    onClick = {
+                                        if (vaultStatus == VaultStatus.KEY_INVALIDATED) {
+                                            showResetVaultKeyConfirm = true
+                                        }
+                                    }
+                                )
+                            }
+                            if (reusedMap.isNotEmpty()) {
+                                SettingsInfoRow(
+                                    title = "Password reuse warning",
+                                    value = "${reusedMap.size} saved logins share passwords across sites",
+                                    showDivider = false
+                                )
+                            }
+                        }
+                    }
+
                     item {
                         SettingsGroup("Auto Fill Passwords") {
                             SettingsSwitchRow(
                                 title = "Offer to save & autofill passwords",
-                                subtitle = "Suggest saving logins on submit and require PIN or fingerprint to autofill",
+                                subtitle = "Strict HTTPS origin check + PIN or biometric verify before filling",
                                 checked = extraSettings.autofillEnabled,
                                 onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(autofillEnabled = it)) },
                                 showDivider = false
@@ -2240,7 +3566,7 @@ private fun SettingsSubScreen(
                                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
                                     )
                                     Text(
-                                        text = "Use your phone PIN, pattern, or fingerprint to view, add, edit, or remove saved site passwords.",
+                                        text = "Use your phone PIN, pattern, or fingerprint to view, add, edit, export, or remove saved site passwords.",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -2278,12 +3604,14 @@ private fun SettingsSubScreen(
                             SettingsGroup("Saved Logins (${credentials.size})") {
                                 SettingsActionRow(
                                     title = "Add password by site",
-                                    subtitle = "Store site credentials locally in this profile",
+                                    subtitle = "Encrypt and store credentials in this profile vault",
                                     showDivider = credentials.isNotEmpty(),
                                     onClick = { showAddCredDialog = true }
                                 )
                                 credentials.forEachIndexed { idx, c ->
                                     val isRevealed = c.id in revealedCredIds
+                                    val reuseCount = reusedMap[c.id] ?: 0
+                                    val strength = PasswordSecurityHelper.assessPasswordStrength(c.password)
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
@@ -2297,20 +3625,42 @@ private fun SettingsSubScreen(
                                                     revealedCredIds = if (isRevealed) revealedCredIds - c.id else revealedCredIds + c.id
                                                 }
                                         ) {
-                                            Text(c.host, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium))
                                             Text(
-                                                text = "${c.username} · ${if (isRevealed) c.password else "••••••••"}",
+                                                text = c.host,
+                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${c.username} · ${if (isRevealed) c.password else "••••••••"} · ${strength.label}" +
+                                                    if (reuseCount > 1) " · Reused ($reuseCount)" else "",
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                color = if (reuseCount > 1) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                         IconButton(onClick = { editingCred = c }) {
                                             Icon(Icons.Rounded.Edit, "Edit password", modifier = Modifier.size(18.dp))
                                         }
                                         IconButton(onClick = {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("Password", c.password))
-                                            Toast.makeText(context, "Password copied", Toast.LENGTH_SHORT).show()
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            val clip = ClipData.newPlainText("Password", c.password)
+                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                clip.description.extras = PersistableBundle().apply {
+                                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                                }
+                                            }
+                                            cm?.setPrimaryClip(clip)
+                                            if (cm != null) Toast.makeText(
+                                                context,
+                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                                    "Password copied (marked sensitive)"
+                                                } else {
+                                                    "Password copied"
+                                                },
+                                                Toast.LENGTH_SHORT
+                                            ).show()
                                         }) {
                                             Icon(painterResource(R.drawable.ic_copy), "Copy password", modifier = Modifier.size(18.dp))
                                         }
@@ -2325,6 +3675,25 @@ private fun SettingsSubScreen(
                                             modifier = Modifier.padding(horizontal = 16.dp)
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        if (credentials.isNotEmpty()) {
+                            item {
+                                SettingsGroup("Vault Actions") {
+                                    SettingsActionRow(
+                                        title = "Export saved passwords",
+                                        subtitle = "Requires verification · writes unencrypted JSON after confirmation",
+                                        showDivider = true,
+                                        onClick = { showExportPasswordsConfirm = true }
+                                    )
+                                    SettingsActionRow(
+                                        title = "Delete all saved passwords",
+                                        subtitle = "Permanently wipe ${credentials.size} saved logins in this profile",
+                                        showDivider = false,
+                                        onClick = { showWipePasswordsConfirm = true }
+                                    )
                                 }
                             }
                         }
@@ -2530,54 +3899,65 @@ private fun SettingsSubScreen(
                 }
 
                 SettingsSection.PRIVACY -> {
-                    item {
-                        SettingsGroup("Privacy & Security") {
-                            SettingsSwitchRow(
-                                title = "HTTPS-Only Mode",
-                                subtitle = "Upgrade HTTP requests to encrypted HTTPS",
-                                checked = httpsOnlyMode,
-                                onCheckedChange = onToggleHttpsOnly,
-                                showDivider = true
-                            )
-                            SettingsSwitchRow(
-                                title = "JavaScript (global)",
-                                subtitle = "Allow websites to run JavaScript",
-                                checked = globalJsEnabled,
-                                onCheckedChange = onToggleGlobalJs,
-                                showDivider = true
-                            )
-                            if (currentSiteHost.isNotBlank()) {
-                                SettingsSwitchRow(
-                                    title = "JavaScript on $currentSiteHost",
-                                    subtitle = "Per-site override",
-                                    checked = currentSiteConfig?.javascriptEnabled ?: globalJsEnabled,
-                                    onCheckedChange = { onSetSiteJs(currentSiteHost, it) },
-                                    showDivider = true
-                                )
-                            }
-                            SettingsInfoRow("DNS Provider", extraSettings.dnsProvider, true)
-                            SettingsSwitchRow(
-                                title = "App lock",
-                                subtitle = "Require unlock when reopening Breeze",
-                                checked = extraSettings.appLockEnabled,
-                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(appLockEnabled = it)) },
-                                showDivider = true
-                            )
-                            SettingsSwitchRow(
-                                title = "Autofill",
-                                subtitle = "Suggest saved logins on matching sites",
-                                checked = extraSettings.autofillEnabled,
-                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(autofillEnabled = it)) },
-                                showDivider = true
-                            )
-                            SettingsActionRow(
-                                title = "Clear browsing data",
-                                subtitle = "History, cache, cookies & site storage",
-                                showDivider = false,
-                                onClick = onClearBrowsingData
-                            )
-                        }
-                    }
+                    privacySettingsItems(
+                        activeSub = routePrivacySub,
+                        onSelectSub = { activePrivacySub = it },
+                        privacyConfig = privacyConfig,
+                        privacyStats = privacyStats,
+                        httpsOnlyMode = httpsOnlyMode,
+                        globalJsEnabled = globalJsEnabled,
+                        incognitoTabCount = incognitoTabCount,
+                        vaultStatus = vaultStatus,
+                        lastCleanupAtMs = lastCleanupAtMs,
+                        currentSiteHost = currentSiteHost,
+                        currentSiteConfig = currentSiteConfig,
+                        extraSettings = extraSettings,
+                        onToggleHttpsOnly = onToggleHttpsOnly,
+                        onToggleGlobalJs = onToggleGlobalJs,
+                        onSetSiteJs = onSetSiteJs,
+                        onUpdatePrivacyConfig = onUpdatePrivacyConfig,
+                        onResetPrivacyStats = onResetPrivacyStats,
+                        onUpdateExtraSettings = onUpdateExtraSettings,
+                        onOpenPasswordsSection = onOpenPasswordsSection,
+                        onOpenSiteSettingsSection = onOpenSiteSettingsSection,
+                        onClearBrowsingData = onClearBrowsingData,
+                        onShowAddExceptionDialog = { showAddUrlExceptionDialog = true }
+                    )
+                }
+
+                SettingsSection.SITE_SETTINGS -> {
+                    siteSettingsItems(
+                        activeSub = routeSiteSub,
+                        selectedSiteHost = routeSelectedHost,
+                        searchQuery = siteSearchQuery,
+                        allSites = allSites,
+                        siteConfigs = siteConfigs,
+                        permissionRecords = permissionRecords,
+                        sitePolicy = sitePolicy,
+                        privacyConfig = privacyConfig,
+                        globalJsEnabled = globalJsEnabled,
+                        globalDesktopMode = globalDesktopMode,
+                        adBlockEnabled = adBlockEnabled,
+                        incognitoTabCount = incognitoTabCount,
+                        onSelectSub = { activeSiteSub = it },
+                        onSelectSiteHost = { selectedSiteHost = it },
+                        onSearchQueryChange = { siteSearchQuery = it },
+                        onUpdatePolicy = onUpdateSitePolicy,
+                        onUpdatePrivacyConfig = onUpdatePrivacyConfig,
+                        onToggleGlobalJs = onToggleGlobalJs,
+                        onToggleGlobalDesktop = onToggleGlobalDesktopMode,
+                        onToggleAdBlock = onToggleAdBlock,
+                        onUpdateSiteConfig = onUpdateSiteConfig,
+                        onSetSitePermission = onSetSitePermission,
+                        onResetSitePermissions = onResetSitePermissions,
+                        onResetAllSitePermissions = onResetAllSitePermissions,
+                        onClearSiteData = onClearSiteData,
+                        onDeleteSiteCookiesBestEffort = onDeleteSiteCookiesBestEffort,
+                        onResetSiteSettings = onResetSiteSettings,
+                        onOpenSiteUrl = onOpenSiteUrl,
+                        onClearBrowsingData = onClearBrowsingData,
+                        onEndPrivateSession = onEndPrivateSession
+                    )
                 }
 
                 SettingsSection.BACKUP -> {
@@ -2696,12 +4076,34 @@ private fun SettingsSubScreen(
                                 showDivider = true
                             )
                             SettingsSwitchRow(
-                                title = "Swipe Left / Right on Search Bar to Switch Tabs",
-                                subtitle = "Slide horizontally across the search bar to change tabs",
+                                title = "Swipe Gesture on Search Bar",
+                                subtitle = if (extraSettings.swipeToSwitchTabs) {
+                                    "Active: ${extraSettings.searchBarSwipeAction.label}"
+                                } else {
+                                    "Disabled — swipe left or right on the search bar to navigate"
+                                },
                                 checked = extraSettings.swipeToSwitchTabs,
                                 onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(swipeToSwitchTabs = it)) },
                                 showDivider = true
                             )
+                            if (extraSettings.swipeToSwitchTabs) {
+                                SearchBarSwipeAction.entries.forEach { action ->
+                                    SettingsOptionRow(
+                                        title = action.label,
+                                        subtitle = action.description,
+                                        selected = extraSettings.searchBarSwipeAction == action,
+                                        showDivider = true,
+                                        onClick = {
+                                            onUpdateExtraSettings(
+                                                extraSettings.copy(
+                                                    swipeToSwitchTabs = true,
+                                                    searchBarSwipeAction = action
+                                                )
+                                            )
+                                        }
+                                    )
+                                }
+                            }
                             SettingsSwitchRow(
                                 title = "Swipe Down to Search on Homepage",
                                 subtitle = "Pull down at the top of Home to open search",
@@ -2803,11 +4205,9 @@ private fun SettingsSubScreen(
                                 onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(webDebuggingEnabled = it)) },
                                 showDivider = true
                             )
-                            SettingsSwitchRow(
-                                title = "SSL error warnings",
-                                subtitle = "Alert on insecure certificate errors",
-                                checked = extraSettings.warnSslErrors,
-                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(warnSslErrors = it)) },
+                            SettingsInfoRow(
+                                title = "SSL certificate protection",
+                                value = "Always on (never bypassed)",
                                 showDivider = false
                             )
                         }
@@ -2847,6 +4247,7 @@ private fun SettingsSubScreen(
                 SettingsSection.ABOUT -> Unit
             }
         }
+        }
     }
 
     if (showScheduleClock) {
@@ -2857,6 +4258,19 @@ private fun SettingsSubScreen(
             onConfirm = { hhmm ->
                 onUpdateDownloadSettings(downloadSettings.copy(defaultScheduleHHMM = hhmm))
                 showScheduleClock = false
+            }
+        )
+    }
+
+    if (showAddUrlExceptionDialog) {
+        AddUrlCleanerExceptionDialog(
+            initialHost = currentSiteHost,
+            onDismiss = { showAddUrlExceptionDialog = false },
+            onConfirm = { host ->
+                onUpdatePrivacyConfig(
+                    privacyConfig.copy(urlCleanerExceptions = privacyConfig.urlCleanerExceptions + host)
+                )
+                showAddUrlExceptionDialog = false
             }
         )
     }
@@ -2890,6 +4304,211 @@ private fun SettingsSubScreen(
                 ) { Text("Add") }
             },
             dismissButton = { TextButton(onClick = { showAddFilterDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddAllowRuleDialog) {
+        var ruleInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddAllowRuleDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Add Allowlist Rule") },
+            text = {
+                OutlinedTextField(
+                    value = ruleInput,
+                    onValueChange = { ruleInput = it },
+                    label = { Text("Domain or @@ exception rule") },
+                    placeholder = { Text("example.com or @@||cdn.example.com^") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = ruleInput.trim()
+                        if (cleaned.isNotEmpty() && cleaned !in adBlockCustomConfig.allowlistRules) {
+                            onUpdateAdBlockCustomConfig(
+                                adBlockCustomConfig.copy(
+                                    allowlistRules = listOf(cleaned) + adBlockCustomConfig.allowlistRules
+                                )
+                            )
+                        }
+                        showAddAllowRuleDialog = false
+                    },
+                    enabled = ruleInput.isNotBlank(),
+                    shape = CircleShape
+                ) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddAllowRuleDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddBlockRuleDialog) {
+        var ruleInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddBlockRuleDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Add Custom Filter Rule") },
+            text = {
+                OutlinedTextField(
+                    value = ruleInput,
+                    onValueChange = { ruleInput = it },
+                    label = { Text("EasyList rule or domain") },
+                    placeholder = { Text("||tracker.example^\$third-party") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleaned = ruleInput.trim()
+                        if (cleaned.isNotEmpty() && cleaned !in adBlockCustomConfig.blocklistRules) {
+                            onUpdateAdBlockCustomConfig(
+                                adBlockCustomConfig.copy(
+                                    blocklistRules = listOf(cleaned) + adBlockCustomConfig.blocklistRules
+                                )
+                            )
+                        }
+                        showAddBlockRuleDialog = false
+                    },
+                    enabled = ruleInput.isNotBlank(),
+                    shape = CircleShape
+                ) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddBlockRuleDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddSubscriptionDialog) {
+        var nameInput by remember { mutableStateOf("") }
+        var rulesInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddSubscriptionDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("New Filter Subscription") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("List name") },
+                        placeholder = { Text("My Regional Ad List") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = rulesInput,
+                        onValueChange = { rulesInput = it },
+                        label = { Text("Filter rules (one per line)") },
+                        placeholder = { Text("||ads.example^\n/banner.js\$script") },
+                        maxLines = 6,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleanName = nameInput.trim()
+                        val cleanRules = rulesInput.trim()
+                        if (cleanName.isNotEmpty() && cleanRules.isNotEmpty()) {
+                            val nextSub = AdBlockSubscriptionSource(
+                                id = "sub_${System.currentTimeMillis()}",
+                                name = cleanName,
+                                enabled = true,
+                                rulesText = cleanRules
+                            )
+                            onUpdateAdBlockCustomConfig(
+                                adBlockCustomConfig.copy(
+                                    customSubscriptions = listOf(nextSub) + adBlockCustomConfig.customSubscriptions
+                                )
+                            )
+                        }
+                        showAddSubscriptionDialog = false
+                    },
+                    enabled = nameInput.isNotBlank() && rulesInput.isNotBlank(),
+                    shape = CircleShape
+                ) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { showAddSubscriptionDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showAddRemoteUrlDialog) {
+        var nameInput by remember { mutableStateOf("") }
+        var urlInput by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showAddRemoteUrlDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Add Filter List URL") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = nameInput,
+                        onValueChange = { nameInput = it },
+                        label = { Text("Subscription Name") },
+                        placeholder = { Text("Regional / Custom List") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = { urlInput = it },
+                        label = { Text("Filter URL (https://)") },
+                        placeholder = { Text("https://easylist-downloads.adblockplus.org/...") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onAddCustomSubscriptionUrl(nameInput.trim(), urlInput.trim())
+                        showAddRemoteUrlDialog = false
+                    },
+                    enabled = FilterSubscriptionManager.isValidSubscriptionUrl(urlInput),
+                    shape = CircleShape
+                ) { Text("Subscribe") }
+            },
+            dismissButton = { TextButton(onClick = { showAddRemoteUrlDialog = false }) { Text("Cancel") } }
+        )
+    }
+
+    if (showResetFilterDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetFilterDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Reset Filter Configuration?") },
+            text = {
+                Text(
+                    "This restores the Normal preset, clears custom allowlist/blocklist rules, resets remote subscriptions & cached snapshots, and resets verified counters.",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetFilterDialog = false
+                        onResetFilterConfig()
+                    },
+                    shape = CircleShape
+                ) { Text("Reset") }
+            },
+            dismissButton = { TextButton(onClick = { showResetFilterDialog = false }) { Text("Cancel") } }
         )
     }
 
@@ -2945,6 +4564,10 @@ private fun SettingsSubScreen(
         var user by remember(currentEdit) { mutableStateOf(currentEdit?.username ?: "") }
         var pass by remember(currentEdit) { mutableStateOf(currentEdit?.password ?: "") }
         var showPass by remember(currentEdit) { mutableStateOf(false) }
+        val passStrength = remember(pass) { PasswordSecurityHelper.assessPasswordStrength(pass) }
+        val matchesOtherSite = remember(pass, currentEdit, credentials.toList()) {
+            pass.isNotEmpty() && credentials.any { it.id != currentEdit?.id && it.password == pass }
+        }
         AlertDialog(
             onDismissRequest = {
                 showAddCredDialog = false
@@ -2971,6 +4594,38 @@ private fun SettingsSubScreen(
                         shape = RoundedCornerShape(14.dp),
                         modifier = Modifier.fillMaxWidth()
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val strengthColor = when (passStrength) {
+                            PasswordStrength.STRONG -> Color(0xFF4ADE80)
+                            PasswordStrength.FAIR -> Color(0xFFFBBF24)
+                            PasswordStrength.WEAK -> MaterialTheme.colorScheme.error
+                        }
+                        Text(
+                            text = if (pass.isEmpty()) "Enter or generate a password" else "Strength: ${passStrength.label}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = if (pass.isEmpty()) MaterialTheme.colorScheme.onSurfaceVariant else strengthColor
+                        )
+                        OutlinedButton(
+                            onClick = {
+                                pass = PasswordSecurityHelper.generateStrongPassword(16, true)
+                                showPass = true
+                            },
+                            shape = CircleShape
+                        ) {
+                            Text("Generate strong", style = MaterialTheme.typography.labelMedium)
+                        }
+                    }
+                    if (matchesOtherSite) {
+                        Text(
+                            text = "This password is already saved for another site. Consider generating a unique password.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Color(0xFFFBBF24)
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -2986,7 +4641,7 @@ private fun SettingsSubScreen(
                         showAddCredDialog = false
                         editingCred = null
                     },
-                    enabled = host.isNotBlank() && user.isNotBlank(),
+                    enabled = host.isNotBlank() && user.isNotBlank() && pass.isNotBlank(),
                     shape = CircleShape
                 ) { Text("Save") }
             },
@@ -2995,6 +4650,100 @@ private fun SettingsSubScreen(
                     showAddCredDialog = false
                     editingCred = null
                 }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showExportPasswordsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showExportPasswordsConfirm = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Export saved passwords?") },
+            text = {
+                Text(
+                    "The exported JSON file will contain your saved usernames and passwords in readable form. Only save it to a trusted location and delete it when finished.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    shape = CircleShape,
+                    onClick = {
+                        showExportPasswordsConfirm = false
+                        ProfileAuthHelper.authenticate(
+                            context = context,
+                            title = "Confirm Export",
+                            subtitle = "Verify your identity before exporting saved passwords",
+                            onLaunchLegacyIntent = { intent -> legacyExportAuth.launch(intent) },
+                            onSuccess = {
+                                pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportJson(
+                                    credentials = credentials,
+                                    exportedAtMs = System.currentTimeMillis()
+                                )
+                                exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.json")
+                            },
+                            onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                        )
+                    }
+                ) { Text("Verify & Export") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showExportPasswordsConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showWipePasswordsConfirm) {
+        AlertDialog(
+            onDismissRequest = { showWipePasswordsConfirm = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Delete all saved passwords?") },
+            text = {
+                Text(
+                    "This permanently removes all ${credentials.size} saved logins from this profile's encrypted vault.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    shape = CircleShape,
+                    onClick = {
+                        showWipePasswordsConfirm = false
+                        onDeleteAllCredentials()
+                    }
+                ) { Text("Delete All") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showWipePasswordsConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showResetVaultKeyConfirm) {
+        AlertDialog(
+            onDismissRequest = { showResetVaultKeyConfirm = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("Recreate invalidated vault key?") },
+            text = {
+                Text(
+                    "Your device lock screen security key was invalidated. Recreating the key allows saving new passwords, and removes unreadable encrypted data.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+            },
+            confirmButton = {
+                Button(
+                    shape = CircleShape,
+                    onClick = {
+                        showResetVaultKeyConfirm = false
+                        onResetInvalidatedVault()
+                    }
+                ) { Text("Recreate Key") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetVaultKeyConfirm = false }) { Text("Cancel") }
             }
         )
     }
@@ -3155,9 +4904,11 @@ private fun SettingsSubScreen(
                         OutlinedButton(
                             onClick = {
                                 onExportBackupJson(backupSelectedCategories) { json ->
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("Breeze Backup", json))
-                                    Toast.makeText(context, "Backup copied to clipboard", Toast.LENGTH_SHORT).show()
+                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    if (cm != null) {
+                                        cm.setPrimaryClip(ClipData.newPlainText("Breeze Backup", json))
+                                        Toast.makeText(context, "Backup copied to clipboard", Toast.LENGTH_SHORT).show()
+                                    }
                                     showBackupDialog = false
                                 }
                             },

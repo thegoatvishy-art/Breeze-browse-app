@@ -2,26 +2,45 @@ package app.breeze.browser.ui.components
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.provider.OpenableColumns
 import android.widget.MediaController
 import android.widget.VideoView
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -209,115 +228,185 @@ fun VideoPlayerLauncherDialog(
     var urlInput by remember { mutableStateOf("") }
     var validationError by remember { mutableStateOf<String?>(null) }
 
+    val localVideoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+            val displayName = resolveVideoDisplayName(context, uri)
+            onPlayUrl(displayName, uri.toString())
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
-            tonalElevation = 6.dp,
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp)
+                .fillMaxSize()
+                .windowInsetsPadding(
+                    WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                tonalElevation = 6.dp,
                 modifier = Modifier
+                    .widthIn(max = 380.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .heightIn(max = (maxHeight - 24.dp).coerceAtLeast(220.dp))
             ) {
-                // Header: Close on LEFT, Settings icon on RIGHT
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close",
-                            tint = MaterialTheme.colorScheme.onSurface
+                    // Header: Close on LEFT, Settings icon on RIGHT
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close",
+                                tint = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = "Video Player",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.onSurface
                         )
+                        IconButton(onClick = onOpenSettings) {
+                            Icon(
+                                imageVector = Icons.Rounded.Settings,
+                                contentDescription = "Video player settings",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                    Text(
-                        text = "Video Player",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onSurface
+
+                    OutlinedTextField(
+                        value = urlInput,
+                        onValueChange = {
+                            urlInput = it
+                            validationError = null
+                        },
+                        label = { Text("Stream or video URL") },
+                        placeholder = { Text("https://example.com/video.mp4") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        isError = validationError != null,
+                        supportingText = validationError?.let { err -> { Text(err) } },
+                        modifier = Modifier.fillMaxWidth()
                     )
-                    IconButton(onClick = onOpenSettings) {
-                        Icon(
-                            imageVector = Icons.Rounded.Settings,
-                            contentDescription = "Video player settings",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
 
-                OutlinedTextField(
-                    value = urlInput,
-                    onValueChange = {
-                        urlInput = it
-                        validationError = null
-                    },
-                    label = { Text("Stream or video URL") },
-                    placeholder = { Text("https://example.com/video.mp4") },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    isError = validationError != null,
-                    supportingText = validationError?.let { err -> { Text(err) } },
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    TextButton(
-                        onClick = {
-                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
-                            if (clip.isNotBlank()) {
-                                urlInput = clip
-                                validationError = null
-                            }
-                        }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Paste URL")
-                    }
-                    Button(
-                        shape = CircleShape,
-                        onClick = {
-                            val trimmed = urlInput.trim()
-                            if (trimmed.isBlank()) {
-                                validationError = "Enter a video URL"
-                            } else {
-                                val normalized = if (
-                                    trimmed.startsWith("http://", true) ||
-                                    trimmed.startsWith("https://", true) ||
-                                    trimmed.startsWith("content://", true) ||
-                                    trimmed.startsWith("file://", true)
-                                ) trimmed else "https://$trimmed"
-                                val title = Uri.parse(normalized).lastPathSegment
-                                    ?.takeIf { it.isNotBlank() }
-                                    ?: "Video stream"
-                                onPlayUrl(title, normalized)
+                        TextButton(
+                            onClick = {
+                                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty().trim()
+                                if (clip.isNotBlank()) {
+                                    urlInput = clip
+                                    validationError = null
+                                }
                             }
+                        ) {
+                            Text("Paste URL")
                         }
+                        Button(
+                            shape = CircleShape,
+                            onClick = {
+                                val trimmed = urlInput.trim()
+                                if (trimmed.isBlank()) {
+                                    validationError = "Enter a video URL"
+                                } else {
+                                    val normalized = if (
+                                        trimmed.startsWith("http://", true) ||
+                                        trimmed.startsWith("https://", true) ||
+                                        trimmed.startsWith("content://", true) ||
+                                        trimmed.startsWith("file://", true)
+                                    ) trimmed else "https://$trimmed"
+                                    val title = Uri.parse(normalized).lastPathSegment
+                                        ?.takeIf { it.isNotBlank() }
+                                        ?: "Video stream"
+                                    onPlayUrl(title, normalized)
+                                }
+                            }
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Play",
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                localVideoPicker.launch(arrayOf("video/*"))
+                            }.onFailure { err ->
+                                validationError = "Couldn't open file picker"
+                                app.breeze.browser.data.CrashDiagnosticsLogger.logError(
+                                    "VideoPlayer",
+                                    "Local video picker failed",
+                                    err
+                                )
+                            }
+                        },
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
+                            imageVector = BreezeIcons.Folder,
                             contentDescription = null,
                             modifier = Modifier.size(18.dp)
                         )
-                        Text(
-                            text = "Play",
-                            modifier = Modifier.padding(start = 4.dp)
-                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Play Video From Local")
                     }
                 }
             }
         }
     }
+}
+
+private fun resolveVideoDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIdx >= 0) {
+                        val name = cursor.getString(nameIdx)
+                        if (!name.isNullOrBlank()) return name
+                    }
+                }
+            }
+    }
+    return uri.lastPathSegment?.takeIf { it.isNotBlank() } ?: "Local video"
 }

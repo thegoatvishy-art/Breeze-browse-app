@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
@@ -55,6 +57,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
@@ -62,6 +65,10 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -110,11 +117,17 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import app.breeze.browser.browser.VerifiedVideoQuality
 import app.breeze.browser.browser.VideoQualityMatcher
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.VideoPlaybackSession
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private enum class VideoZoomMode(val label: String) {
@@ -137,7 +150,7 @@ private data class SubtitleCue(
 )
 
 private enum class PlayerSheet {
-    NONE, QUALITY, AUDIO, SUBTITLE, ZOOM, OPTIONS
+    NONE, QUALITY, AUDIO, SUBTITLE, OPTIONS
 }
 
 /**
@@ -203,6 +216,8 @@ fun FullScreenVideoPlayer(
     var selectedAudioTrack by remember { mutableIntStateOf(-1) }
     var subtitleTracks by remember { mutableStateOf<List<VideoTrackOption>>(emptyList()) }
     var selectedSubtitleTrack by remember { mutableIntStateOf(-1) }
+    var embeddedSubtitleText by remember { mutableStateOf<String?>(null) }
+    var detectedContainerSubtitles by remember { mutableStateOf<List<String>>(emptyList()) }
     var externalSubtitles by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
     var externalSubtitleName by remember { mutableStateOf<String?>(null) }
     var verifiedQualities by remember { mutableStateOf<List<VerifiedVideoQuality>>(emptyList()) }
@@ -231,6 +246,17 @@ fun FullScreenVideoPlayer(
                     selectedSubtitleTrack = -2
                 }
             }
+        }
+    }
+    var subtitleUrlInput by remember { mutableStateOf("") }
+    var subtitleLoadError by remember { mutableStateOf<String?>(null) }
+    var isLoadingSubUrl by remember { mutableStateOf(false) }
+    var trackSwitchFeedback by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(trackSwitchFeedback) {
+        if (trackSwitchFeedback != null) {
+            delay(2_200L)
+            trackSwitchFeedback = null
         }
     }
 
@@ -298,10 +324,17 @@ fun FullScreenVideoPlayer(
             runCatching { mp.setOnPreparedListener(null) }
             runCatching { mp.setOnCompletionListener(null) }
             runCatching { mp.setOnInfoListener(null) }
+            runCatching { mp.setOnVideoSizeChangedListener(null) }
             runCatching { mp.setDisplay(null) }
-            runCatching { mp.stop() }
-            runCatching { mp.reset() }
-            runCatching { mp.release() }
+            // Release off the main thread so Back navigation is instant and never ANRs/crashes.
+            Thread({
+                runCatching { mp.stop() }
+                runCatching { mp.reset() }
+                runCatching { mp.release() }
+            }, "breeze-mp-release").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
@@ -331,6 +364,17 @@ fun FullScreenVideoPlayer(
         }
     }
 
+    fun refreshEmbeddedTracks(player: MediaPlayer) {
+        val (discoveredAudio, discoveredSubs) = discoverPlayerTracks(player)
+        if (discoveredAudio.isNotEmpty()) {
+            audioTracks = discoveredAudio
+            if (selectedAudioTrack < 0) selectedAudioTrack = discoveredAudio.first().index
+        }
+        if (discoveredSubs.isNotEmpty()) {
+            subtitleTracks = discoveredSubs
+        }
+    }
+
     fun preparePlayer(holder: SurfaceHolder, targetUrl: String, seekToMs: Long) {
         releasePlayer()
         isBuffering = true
@@ -338,6 +382,8 @@ fun FullScreenVideoPlayer(
         errorMessage = null
         audioTracks = emptyList()
         subtitleTracks = emptyList()
+        embeddedSubtitleText = null
+        detectedContainerSubtitles = emptyList()
         selectedAudioTrack = -1
         if (selectedSubtitleTrack != -2) selectedSubtitleTrack = -1
 
@@ -358,9 +404,8 @@ fun FullScreenVideoPlayer(
                 setVolume(vol, vol)
 
                 val uri = Uri.parse(targetUrl)
-                if ((targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true)) &&
-                    session.headers.isNotEmpty()
-                ) {
+                val isHttp = targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true)
+                if (isHttp && session.headers.isNotEmpty()) {
                     setDataSource(context, uri, session.headers)
                 } else {
                     setDataSource(context, uri)
@@ -383,10 +428,17 @@ fun FullScreenVideoPlayer(
                         MediaPlayer.MEDIA_INFO_BUFFERING_END,
                         MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
                             isBuffering = false
+                            if (subtitleTracks.isEmpty() || audioTracks.isEmpty()) {
+                                refreshEmbeddedTracks(player)
+                            }
                             true
                         }
                         else -> false
                     }
+                }
+                setOnTimedTextListener { player, text ->
+                    if (mediaPlayerRef !== player) return@setOnTimedTextListener
+                    embeddedSubtitleText = text?.text?.trim()?.takeIf { it.isNotEmpty() }
                 }
                 setOnCompletionListener { player ->
                     if (mediaPlayerRef !== player) return@setOnCompletionListener
@@ -397,6 +449,10 @@ fun FullScreenVideoPlayer(
                 }
                 setOnErrorListener { player, what, extra ->
                     if (mediaPlayerRef !== player) return@setOnErrorListener true
+                    CrashDiagnosticsLogger.logError(
+                        "VideoPlayer",
+                        "MediaPlayer error what=$what extra=$extra url=${targetUrl.take(120)}"
+                    )
                     val isTransient = extra == MediaPlayer.MEDIA_ERROR_IO ||
                         extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT ||
                         what == MediaPlayer.MEDIA_ERROR_SERVER_DIED
@@ -413,65 +469,49 @@ fun FullScreenVideoPlayer(
                 }
                 setOnPreparedListener { player ->
                     if (mediaPlayerRef !== player) return@setOnPreparedListener
-                    isPrepared = true
-                    preparedOnce = true
-                    autoRetryUsed = false
-                    isBuffering = false
-                    durationMs = player.duration.toLong().coerceAtLeast(durationMs).coerceAtLeast(0L)
-                    if (player.videoWidth > 0 && player.videoHeight > 0) {
-                        videoWidth = player.videoWidth
-                        videoHeight = player.videoHeight
-                    }
-                    // Discover embedded audio and subtitle tracks
-                    val discoveredAudio = mutableListOf<VideoTrackOption>()
-                    val discoveredSubs = mutableListOf<VideoTrackOption>()
                     runCatching {
-                        val tracks = player.trackInfo
-                        tracks.forEachIndexed { idx, info ->
-                            val lang = info.language.orEmpty().ifBlank { "und" }
-                            when (info.trackType) {
-                                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO -> {
-                                    discoveredAudio.add(
-                                        VideoTrackOption(
-                                            index = idx,
-                                            label = "Audio ${discoveredAudio.size + 1} (${lang.uppercase()})",
-                                            language = lang
-                                        )
-                                    )
-                                }
-                                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT,
-                                MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE -> {
-                                    discoveredSubs.add(
-                                        VideoTrackOption(
-                                            index = idx,
-                                            label = "Subtitle ${discoveredSubs.size + 1} (${lang.uppercase()})",
-                                            language = lang
-                                        )
-                                    )
-                                }
-                            }
+                        isPrepared = true
+                        preparedOnce = true
+                        autoRetryUsed = false
+                        isBuffering = false
+                        val dur = runCatching { player.duration.toLong() }.getOrDefault(0L)
+                        durationMs = dur.coerceAtLeast(durationMs).coerceAtLeast(0L)
+                        val vw = runCatching { player.videoWidth }.getOrDefault(0)
+                        val vh = runCatching { player.videoHeight }.getOrDefault(0)
+                        if (vw > 0 && vh > 0) {
+                            videoWidth = vw
+                            videoHeight = vh
                         }
-                    }
-                    audioTracks = discoveredAudio
-                    subtitleTracks = discoveredSubs
-                    if (discoveredAudio.isNotEmpty()) selectedAudioTrack = discoveredAudio.first().index
+                        // Discover embedded audio and subtitle tracks
+                        refreshEmbeddedTracks(player)
 
-                    if (seekToMs > 0L) {
-                        runCatching { player.seekTo(seekToMs, MediaPlayer.SEEK_CLOSEST_SYNC) }
-                            .onFailure { runCatching { player.seekTo(seekToMs.toInt()) } }
-                        currentPosMs = seekToMs
-                    }
-                    if (autoPlay) {
-                        runCatching { player.start() }
-                        isPlaying = true
-                    }
-                    if (abs(baseSpeed - 1.0f) > 0.05f) {
-                        applySpeed(baseSpeed)
+                        if (seekToMs > 0L) {
+                            runCatching { player.seekTo(seekToMs, MediaPlayer.SEEK_CLOSEST_SYNC) }
+                                .onFailure { runCatching { player.seekTo(seekToMs.toInt()) } }
+                            currentPosMs = seekToMs
+                        }
+                        if (autoPlay) {
+                            runCatching { player.start() }
+                                .onSuccess { isPlaying = true }
+                                .onFailure { err ->
+                                    CrashDiagnosticsLogger.logError("VideoPlayer", "start() failed", err)
+                                    isPlaying = false
+                                }
+                        }
+                        if (abs(baseSpeed - 1.0f) > 0.05f) {
+                            applySpeed(baseSpeed)
+                        }
+                    }.onFailure { err ->
+                        CrashDiagnosticsLogger.logError("VideoPlayer", "onPrepared handler failed", err)
+                        isBuffering = false
+                        errorMessage = "Couldn't finish loading video. Tap Retry or try an external player."
                     }
                 }
                 prepareAsync()
             }
-        } catch (_: Exception) {
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError("VideoPlayer", "preparePlayer failed for ${targetUrl.take(120)}", err)
+            releasePlayer()
             isBuffering = false
             errorMessage = "Couldn't open video stream. Check the link or try an external player."
         }
@@ -494,6 +534,22 @@ fun FullScreenVideoPlayer(
 
     DisposableEffect(Unit) {
         onDispose { releasePlayer() }
+    }
+
+    // Retry embedded track discovery once rendering settles, and fallback to MediaExtractor scan
+    LaunchedEffect(activeUrl, isPrepared) {
+        if (!isPrepared) return@LaunchedEffect
+        delay(600L)
+        mediaPlayerRef?.let { mp ->
+            if (subtitleTracks.isEmpty() || audioTracks.isEmpty()) {
+                refreshEmbeddedTracks(mp)
+            }
+        }
+        if (subtitleTracks.isEmpty()) {
+            detectedContainerSubtitles = withContext(Dispatchers.IO) {
+                scanContainerSubtitleTracks(context, activeUrl, session.headers)
+            }
+        }
     }
 
     // Verify available quality streams only once prepared (avoids concurrent HTTP hits during stream startup)
@@ -557,7 +613,13 @@ fun FullScreenVideoPlayer(
         val mp = mediaPlayerRef ?: return
         val maxDur = durationMs.coerceAtLeast(0L)
         val next = (currentPosMs + deltaMs).coerceIn(0L, if (maxDur > 0L) maxDur else Long.MAX_VALUE)
-        runCatching { mp.seekTo(next.toInt()) }
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(next, MediaPlayer.SEEK_CLOSEST_SYNC)
+            } else {
+                mp.seekTo(next.toInt())
+            }
+        }
         currentPosMs = next
         seekHudText = if (deltaMs > 0) "+${deltaMs / 1000}s" else "${deltaMs / 1000}s"
     }
@@ -600,10 +662,14 @@ fun FullScreenVideoPlayer(
         }
     }
 
-    val activeSubtitleText = remember(currentPosMs, externalSubtitles, selectedSubtitleTrack) {
-        if (selectedSubtitleTrack == -2 && externalSubtitles.isNotEmpty()) {
-            externalSubtitles.firstOrNull { currentPosMs in it.startMs..it.endMs }?.text
-        } else null
+    val activeSubtitleText = remember(currentPosMs, externalSubtitles, embeddedSubtitleText, selectedSubtitleTrack) {
+        when {
+            selectedSubtitleTrack == -2 && externalSubtitles.isNotEmpty() -> {
+                externalSubtitles.firstOrNull { currentPosMs in it.startMs..it.endMs }?.text
+            }
+            selectedSubtitleTrack >= 0 -> embeddedSubtitleText
+            else -> null
+        }
     }
 
     BackHandler {
@@ -697,7 +763,7 @@ fun FullScreenVideoPlayer(
                             if (event.changes.count { it.pressed } >= 2) {
                                 val zoomChange = event.calculateZoom()
                                 if (zoomChange != 1f) {
-                                    pinchZoom = (pinchZoom * zoomChange).coerceIn(1f, 3f)
+                                    pinchZoom = (pinchZoom * zoomChange).coerceIn(0.4f, 3.5f)
                                     event.changes.forEach { it.consume() }
                                 }
                             }
@@ -732,27 +798,37 @@ fun FullScreenVideoPlayer(
                 .pointerInput(isLocked, containerWidthPx, containerHeightPx) {
                     if (isLocked) return@pointerInput
                     var dragStartX = 0f
+                    var dragVolumeFloat = 0f
+                    var dragBrightnessFloat = currentBrightness
+                    var lastAppliedVolInt = -1
                     detectVerticalDragGestures(
-                        onDragStart = { start -> dragStartX = start.x },
+                        onDragStart = { start ->
+                            dragStartX = start.x
+                            dragBrightnessFloat = currentBrightness
+                            val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                            val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                            dragVolumeFloat = curVol.toFloat() / maxVol.toFloat()
+                            lastAppliedVolInt = curVol
+                        },
                         onVerticalDrag = { _, dragAmount ->
-                            val delta = -dragAmount / containerHeightPx.toFloat().coerceAtLeast(1f) * 1.4f
+                            val delta = -dragAmount / containerHeightPx.toFloat().coerceAtLeast(1f) * 1.45f
                             if (dragStartX < containerWidthPx / 2f) {
-                                val next = (currentBrightness + delta).coerceIn(0.02f, 1f)
-                                currentBrightness = next
+                                dragBrightnessFloat = (dragBrightnessFloat + delta).coerceIn(0.02f, 1f)
+                                currentBrightness = dragBrightnessFloat
                                 activity?.window?.let { w ->
-                                    w.attributes = w.attributes.apply { screenBrightness = next }
+                                    w.attributes = w.attributes.apply { screenBrightness = dragBrightnessFloat }
                                 }
-                                brightnessHud = next
+                                brightnessHud = dragBrightnessFloat
                             } else {
+                                // Smooth float accumulation eliminates integer truncation stalling
                                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC).toFloat() / maxVol
-                                val nextVol = (curVol + delta).coerceIn(0f, 1f)
-                                audioManager.setStreamVolume(
-                                    AudioManager.STREAM_MUSIC,
-                                    (nextVol * maxVol).toInt().coerceIn(0, maxVol),
-                                    0
-                                )
-                                volumeHud = nextVol
+                                dragVolumeFloat = (dragVolumeFloat + delta).coerceIn(0f, 1f)
+                                val targetInt = (dragVolumeFloat * maxVol).roundToInt().coerceIn(0, maxVol)
+                                if (targetInt != lastAppliedVolInt) {
+                                    lastAppliedVolInt = targetInt
+                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetInt, 0)
+                                }
+                                volumeHud = dragVolumeFloat
                             }
                         }
                     )
@@ -857,27 +933,46 @@ fun FullScreenVideoPlayer(
             }
         }
 
-        // Brightness HUD (left)
+        // Transient track/background feedback toast pill
+        trackSwitchFeedback?.let { msg ->
+            Surface(
+                shape = CircleShape,
+                color = Color.Black.copy(alpha = 0.78f),
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                    .padding(top = 58.dp)
+            ) {
+                Text(
+                    text = msg,
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                )
+            }
+        }
+
+        // Brightness HUD (opposite side of left swipe -> shown on RIGHT)
         brightnessHud?.let { level ->
             VerticalGestureHud(
                 label = "Brightness",
-                percent = (level * 100).toInt(),
-                fraction = level,
-                modifier = Modifier
-                    .align(Alignment.CenterStart)
-                    .padding(start = 28.dp)
-            )
-        }
-
-        // Volume HUD (right)
-        volumeHud?.let { level ->
-            VerticalGestureHud(
-                label = "Volume",
-                percent = (level * 100).toInt(),
+                percent = (level * 100).roundToInt().coerceIn(0, 100),
                 fraction = level,
                 modifier = Modifier
                     .align(Alignment.CenterEnd)
                     .padding(end = 28.dp)
+            )
+        }
+
+        // Volume HUD (opposite side of right swipe -> shown on LEFT)
+        volumeHud?.let { level ->
+            VerticalGestureHud(
+                label = "Volume",
+                percent = (level * 100).roundToInt().coerceIn(0, 100),
+                fraction = level,
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = 28.dp)
             )
         }
 
@@ -925,7 +1020,7 @@ fun FullScreenVideoPlayer(
                     )
                     .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
             ) {
-                // Top bar: Back, Title, Quality badge, PiP, Rotate, More Options
+                // Top bar: Back, Title | Right side: Audio Track, Subtitle, Quality, MoreVert
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -944,29 +1039,34 @@ fun FullScreenVideoPlayer(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    if (verifiedQualities.size > 1) {
-                        val activeQualityLabel = verifiedQualities.firstOrNull { it.url == activeUrl }?.label ?: "Auto"
-                        Surface(
-                            shape = CircleShape,
-                            color = Color.White.copy(alpha = 0.16f),
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .clickable { activeSheet = PlayerSheet.QUALITY }
-                        ) {
-                            Text(
-                                text = activeQualityLabel,
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                            )
-                        }
+                    // Top-right requested icons: Audio Track, Subtitle, Quality (+ MoreVert)
+                    IconButton(onClick = { activeSheet = PlayerSheet.AUDIO }) {
+                        Icon(
+                            imageVector = PlayerIcons.Audiotrack,
+                            contentDescription = "Audio track",
+                            tint = if (audioTracks.size > 1) MaterialTheme.colorScheme.primary else Color.White
+                        )
+                    }
+                    IconButton(onClick = { activeSheet = PlayerSheet.SUBTITLE }) {
+                        Icon(
+                            imageVector = PlayerIcons.ClosedCaption,
+                            contentDescription = "Subtitles",
+                            tint = if (selectedSubtitleTrack != -1) MaterialTheme.colorScheme.primary else Color.White
+                        )
+                    }
+                    IconButton(onClick = { activeSheet = PlayerSheet.QUALITY }) {
+                        Icon(
+                            imageVector = PlayerIcons.HighQuality,
+                            contentDescription = "Video quality",
+                            tint = if (verifiedQualities.size > 1) MaterialTheme.colorScheme.primary else Color.White
+                        )
                     }
                     IconButton(onClick = { activeSheet = PlayerSheet.OPTIONS }) {
                         Icon(Icons.Rounded.MoreVert, contentDescription = "Player options", tint = Color.White)
                     }
                 }
 
-                // Center controls: -10s | Play/Pause | +10s (hidden when error card is visible to prevent overlap)
+                // Center controls: Fast Rewind | Play/Pause | Fast Forward
                 if (errorMessage == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
@@ -975,21 +1075,27 @@ fun FullScreenVideoPlayer(
                     ) {
                         Surface(
                             shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.42f),
+                            color = Color.Black.copy(alpha = 0.45f),
                             modifier = Modifier
-                                .size(52.dp)
+                                .size(54.dp)
                                 .clip(CircleShape)
                                 .clickable { seekBy(-10_000L) }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text("-10", color = Color.White, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                Icon(
+                                    imageVector = PlayerIcons.FastRewind,
+                                    contentDescription = "Rewind 10 seconds",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(30.dp)
+                                )
                             }
                         }
                         Surface(
                             shape = CircleShape,
                             color = MaterialTheme.colorScheme.primary,
+                            shadowElevation = 6.dp,
                             modifier = Modifier
-                                .size(66.dp)
+                                .size(68.dp)
                                 .clip(CircleShape)
                                 .clickable { togglePlayPause() }
                         ) {
@@ -1004,33 +1110,38 @@ fun FullScreenVideoPlayer(
                                         imageVector = Icons.Rounded.PlayArrow,
                                         contentDescription = "Play",
                                         tint = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.size(36.dp)
+                                        modifier = Modifier.size(38.dp)
                                     )
                                 }
                             }
                         }
                         Surface(
                             shape = CircleShape,
-                            color = Color.Black.copy(alpha = 0.42f),
+                            color = Color.Black.copy(alpha = 0.45f),
                             modifier = Modifier
-                                .size(52.dp)
+                                .size(54.dp)
                                 .clip(CircleShape)
                                 .clickable { seekBy(10_000L) }
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text("+10", color = Color.White, style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold))
+                                Icon(
+                                    imageVector = PlayerIcons.FastForward,
+                                    contentDescription = "Fast forward 10 seconds",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(30.dp)
+                                )
                             }
                         }
                     }
                 }
 
-                // Bottom area: Wavy Seekbar + times + quick action chips (Lock, Audio, Sub, Quality, Zoom, PiP, Rotate)
+                // Bottom area: Wavy Seekbar + times + left-aligned icon controls (Zoom, Rotate, PiP, Lock, Background Playback)
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -1048,7 +1159,13 @@ fun FullScreenVideoPlayer(
                             onSeek = { frac ->
                                 if (durationMs > 0L) {
                                     val target = (frac * durationMs).toLong().coerceIn(0L, durationMs)
-                                    runCatching { mediaPlayerRef?.seekTo(target.toInt()) }
+                                    runCatching {
+                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                            mediaPlayerRef?.seekTo(target, MediaPlayer.SEEK_CLOSEST_SYNC)
+                                        } else {
+                                            mediaPlayerRef?.seekTo(target.toInt())
+                                        }
+                                    }
                                     currentPosMs = target
                                 }
                             },
@@ -1063,18 +1180,77 @@ fun FullScreenVideoPlayer(
                         )
                     }
 
+                    // Below seek bar, left side: Zoom, Rotate, PiP, Lock, Background Playback
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        PlayerBottomChip(label = "Lock", onClick = { isLocked = true })
-                        PlayerBottomChip(label = "Audio", onClick = { activeSheet = PlayerSheet.AUDIO })
-                        PlayerBottomChip(label = "Sub", onClick = { activeSheet = PlayerSheet.SUBTITLE })
-                        PlayerBottomChip(label = "Quality", onClick = { activeSheet = PlayerSheet.QUALITY })
-                        PlayerBottomChip(label = zoomMode.label, onClick = { activeSheet = PlayerSheet.ZOOM })
-                        PlayerBottomChip(label = "PiP", onClick = { enterPip() })
-                        PlayerBottomChip(label = if (isLandscapeLocked) "Port" else "Land", onClick = { toggleOrientation() })
+                        IconButton(
+                            onClick = {
+                                val modes = VideoZoomMode.entries
+                                val next = modes[(modes.indexOf(zoomMode) + 1) % modes.size]
+                                zoomMode = next
+                                pinchZoom = 1f
+                                trackSwitchFeedback = "Zoom: ${next.label}"
+                            },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = PlayerIcons.ZoomOutMap,
+                                contentDescription = "Zoom mode (${zoomMode.label})",
+                                tint = if (zoomMode != VideoZoomMode.FIT) MaterialTheme.colorScheme.primary else Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { toggleOrientation() },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = BreezeIcons.Rotate,
+                                contentDescription = if (isLandscapeLocked) "Rotate to portrait" else "Rotate to landscape",
+                                tint = if (isLandscapeLocked) MaterialTheme.colorScheme.primary else Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { enterPip() },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = PlayerIcons.PictureInPicture,
+                                contentDescription = "Picture-in-picture",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { isLocked = true },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Lock controls",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = {
+                                val next = !backgroundPlayback
+                                onToggleBackgroundPlayback(next)
+                                trackSwitchFeedback = if (next) "Background playback ON" else "Background playback OFF"
+                            },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                imageVector = PlayerIcons.Headphones,
+                                contentDescription = "Background playback",
+                                tint = if (backgroundPlayback) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.72f),
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1085,6 +1261,7 @@ fun FullScreenVideoPlayer(
     if (activeSheet == PlayerSheet.QUALITY) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
+            modifier = Modifier.widthIn(max = 420.dp),
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Video Quality") },
@@ -1143,14 +1320,18 @@ fun FullScreenVideoPlayer(
     if (activeSheet == PlayerSheet.AUDIO) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
+            modifier = Modifier.widthIn(max = 420.dp),
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Audio Track") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     if (audioTracks.isEmpty()) {
                         Text(
-                            "No alternate audio tracks detected in this stream.",
+                            "No alternate audio tracks detected in this stream. Note: Android's built-in MediaPlayer supports multi-audio mainly in local MP4/MKV containers and may not expose separate HLS/DASH audio tracks.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1164,8 +1345,26 @@ fun FullScreenVideoPlayer(
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable {
-                                        runCatching { mediaPlayerRef?.selectTrack(track.index) }
-                                        selectedAudioTrack = track.index
+                                        val mp = mediaPlayerRef
+                                        if (mp == null || !isPrepared) {
+                                            trackSwitchFeedback = "Player not ready to switch audio track"
+                                        } else {
+                                            val savedPos = runCatching { mp.currentPosition }.getOrDefault(currentPosMs.toInt())
+                                            val ok = runCatching { mp.selectTrack(track.index) }.isSuccess
+                                            if (ok) {
+                                                selectedAudioTrack = track.index
+                                                runCatching {
+                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                                        mp.seekTo(savedPos.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC)
+                                                    } else {
+                                                        mp.seekTo(savedPos)
+                                                    }
+                                                }
+                                                trackSwitchFeedback = "Audio: ${track.label}"
+                                            } else {
+                                                trackSwitchFeedback = "Codec doesn't support switching to ${track.label}"
+                                            }
+                                        }
                                         activeSheet = PlayerSheet.NONE
                                     }
                             ) {
@@ -1189,11 +1388,15 @@ fun FullScreenVideoPlayer(
     if (activeSheet == PlayerSheet.SUBTITLE) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
+            modifier = Modifier.widthIn(max = 420.dp),
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Subtitles") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Surface(
                         shape = RoundedCornerShape(14.dp),
                         color = if (selectedSubtitleTrack == -1) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
@@ -1202,6 +1405,7 @@ fun FullScreenVideoPlayer(
                             .clip(RoundedCornerShape(14.dp))
                             .clickable {
                                 if (selectedSubtitleTrack >= 0) runCatching { mediaPlayerRef?.deselectTrack(selectedSubtitleTrack) }
+                                embeddedSubtitleText = null
                                 selectedSubtitleTrack = -1
                                 activeSheet = PlayerSheet.NONE
                             }
@@ -1220,6 +1424,7 @@ fun FullScreenVideoPlayer(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable {
+                                    embeddedSubtitleText = null
                                     runCatching { mediaPlayerRef?.selectTrack(track.index) }
                                     selectedSubtitleTrack = track.index
                                     activeSheet = PlayerSheet.NONE
@@ -1231,6 +1436,43 @@ fun FullScreenVideoPlayer(
                             }
                         }
                     }
+                    if (subtitleTracks.isEmpty() && detectedContainerSubtitles.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = "Embedded tracks detected in file:",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.primary
+                                )
+                                detectedContainerSubtitles.forEach { desc ->
+                                    Text(
+                                        text = "• $desc",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Text(
+                                    text = "This format can't be rendered directly by the built-in decoder. Load a .srt/.vtt file below or open in an external player.",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    } else if (subtitleTracks.isEmpty() && externalSubtitleName == null) {
+                        Text(
+                            text = "No embedded subtitles detected",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                        )
+                    }
                     externalSubtitleName?.let { name ->
                         val selected = selectedSubtitleTrack == -2
                         Surface(
@@ -1240,6 +1482,7 @@ fun FullScreenVideoPlayer(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
                                 .clickable {
+                                    embeddedSubtitleText = null
                                     selectedSubtitleTrack = -2
                                     activeSheet = PlayerSheet.NONE
                                 }
@@ -1250,48 +1493,72 @@ fun FullScreenVideoPlayer(
                             }
                         }
                     }
+                    Text(
+                        text = "Add External Subtitle",
+                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
                     TextButton(
                         onClick = {
                             subtitlePicker.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Load .srt / .vtt file")
+                        Text("Pick local .srt / .vtt file")
                     }
-                }
-            },
-            confirmButton = { TextButton(onClick = { activeSheet = PlayerSheet.NONE }) { Text("Close") } }
-        )
-    }
-
-    // Zoom mode picker
-    if (activeSheet == PlayerSheet.ZOOM) {
-        AlertDialog(
-            onDismissRequest = { activeSheet = PlayerSheet.NONE },
-            shape = RoundedCornerShape(24.dp),
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Zoom & Aspect Ratio") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    VideoZoomMode.entries.forEach { mode ->
-                        val selected = zoomMode == mode
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    zoomMode = mode
-                                    pinchZoom = 1f
-                                    activeSheet = PlayerSheet.NONE
+                    OutlinedTextField(
+                        value = subtitleUrlInput,
+                        onValueChange = {
+                            subtitleUrlInput = it
+                            subtitleLoadError = null
+                        },
+                        label = { Text("Subtitle URL (.srt / .vtt)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    subtitleLoadError?.let { err ->
+                        Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
+                    }
+                    TextButton(
+                        enabled = subtitleUrlInput.trim().startsWith("http") && !isLoadingSubUrl,
+                        onClick = {
+                            val url = subtitleUrlInput.trim()
+                            isLoadingSubUrl = true
+                            subtitleLoadError = null
+                            scope.launch {
+                                val text = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                                            connectTimeout = 5000
+                                            readTimeout = 5000
+                                        }
+                                        try {
+                                            if (conn.responseCode in 200..299) {
+                                                conn.inputStream.bufferedReader().use { it.readText() }
+                                            } else ""
+                                        } finally {
+                                            conn.disconnect()
+                                        }
+                                    }.getOrDefault("")
                                 }
-                        ) {
-                            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(mode.label, modifier = Modifier.weight(1f))
-                                if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                isLoadingSubUrl = false
+                                val parsed = parseSubtitles(text)
+                                if (parsed.isNotEmpty()) {
+                                    externalSubtitles = parsed
+                                    externalSubtitleName = url.substringAfterLast('/').substringBefore('?').ifBlank { "URL subtitle" }
+                                    selectedSubtitleTrack = -2
+                                    subtitleUrlInput = ""
+                                    activeSheet = PlayerSheet.NONE
+                                    trackSwitchFeedback = "Loaded ${parsed.size} subtitle cues"
+                                } else {
+                                    subtitleLoadError = "Could not parse .srt/.vtt cues from URL"
+                                }
                             }
-                        }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isLoadingSubUrl) "Loading subtitle…" else "Load from URL")
                     }
                 }
             },
@@ -1303,11 +1570,15 @@ fun FullScreenVideoPlayer(
     if (activeSheet == PlayerSheet.OPTIONS) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
+            modifier = Modifier.widthIn(max = 420.dp),
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Player Options") },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1353,7 +1624,7 @@ fun FullScreenVideoPlayer(
                             }
                         }
                     }
-                    if (pinchZoom > 1.01f) {
+                    if (abs(pinchZoom - 1f) > 0.02f) {
                         TextButton(
                             onClick = {
                                 pinchZoom = 1f
@@ -1570,3 +1841,216 @@ private fun toMs(hRaw: String, mRaw: String, sRaw: String, msRaw: String): Long 
     val ms = msRaw.toLongOrNull() ?: 0L
     return (h * 3600L + m * 60L + s) * 1000L + ms
 }
+
+private object PlayerIcons {
+    val Audiotrack: ImageVector by lazy {
+        ImageVector.Builder("Audiotrack", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 3f); verticalLineTo(13.55f)
+                curveTo(11.41f, 13.21f, 10.73f, 13f, 10f, 13f)
+                curveTo(7.79f, 13f, 6f, 14.79f, 6f, 17f)
+                curveTo(6f, 19.21f, 7.79f, 21f, 10f, 21f)
+                curveTo(12.21f, 21f, 14f, 19.21f, 14f, 17f)
+                verticalLineTo(7f); horizontalLineTo(18f); verticalLineTo(3f); horizontalLineTo(12f); close()
+            }
+        }.build()
+    }
+
+    val ClosedCaption: ImageVector by lazy {
+        ImageVector.Builder("ClosedCaption", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(19f, 4f); horizontalLineTo(5f)
+                curveTo(3.89f, 4f, 3f, 4.9f, 3f, 6f)
+                verticalLineTo(18f)
+                curveTo(3f, 19.1f, 3.89f, 20f, 5f, 20f)
+                horizontalLineTo(19f)
+                curveTo(20.1f, 20f, 21f, 19.1f, 21f, 18f)
+                verticalLineTo(6f)
+                curveTo(21f, 4.9f, 20.1f, 4f, 19f, 4f); close()
+                moveTo(11f, 11f); horizontalLineTo(9.5f); verticalLineTo(10.5f); horizontalLineTo(7.5f)
+                verticalLineTo(13.5f); horizontalLineTo(9.5f); verticalLineTo(13f); horizontalLineTo(11f)
+                verticalLineTo(14f); curveTo(11f, 14.55f, 10.55f, 15f, 10f, 15f)
+                horizontalLineTo(7f); curveTo(6.45f, 15f, 6f, 14.55f, 6f, 14f)
+                verticalLineTo(10f); curveTo(6f, 9.45f, 6.45f, 9f, 7f, 9f)
+                horizontalLineTo(10f); curveTo(10.55f, 9f, 11f, 9.45f, 11f, 10f); close()
+                moveTo(18f, 11f); horizontalLineTo(16.5f); verticalLineTo(10.5f); horizontalLineTo(14.5f)
+                verticalLineTo(13.5f); horizontalLineTo(16.5f); verticalLineTo(13f); horizontalLineTo(18f)
+                verticalLineTo(14f); curveTo(18f, 14.55f, 17.55f, 15f, 17f, 15f)
+                horizontalLineTo(14f); curveTo(13.45f, 15f, 13f, 14.55f, 13f, 14f)
+                verticalLineTo(10f); curveTo(13f, 9.45f, 13.45f, 9f, 14f, 9f)
+                horizontalLineTo(17f); curveTo(17.55f, 9f, 18f, 9.45f, 18f, 10f); close()
+            }
+        }.build()
+    }
+
+    val HighQuality: ImageVector by lazy {
+        ImageVector.Builder("HighQuality", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(19f, 4f); horizontalLineTo(5f)
+                curveTo(3.89f, 4f, 3f, 4.9f, 3f, 6f); verticalLineTo(18f)
+                curveTo(3f, 19.1f, 3.89f, 20f, 5f, 20f); horizontalLineTo(19f)
+                curveTo(20.1f, 20f, 21f, 19.1f, 21f, 18f); verticalLineTo(6f)
+                curveTo(21f, 4.9f, 20.1f, 4f, 19f, 4f); close()
+                moveTo(11f, 15f); horizontalLineTo(9.5f); verticalLineTo(13f); horizontalLineTo(7.5f)
+                verticalLineTo(15f); horizontalLineTo(6f); verticalLineTo(9f); horizontalLineTo(7.5f)
+                verticalLineTo(11.5f); horizontalLineTo(9.5f); verticalLineTo(9f); horizontalLineTo(11f); close()
+                moveTo(18f, 14f); curveTo(18f, 14.55f, 17.55f, 15f, 17f, 15f)
+                horizontalLineTo(16.25f); verticalLineTo(16.5f); horizontalLineTo(14.75f); verticalLineTo(15f)
+                horizontalLineTo(14f); curveTo(13.45f, 15f, 13f, 14.55f, 13f, 14f)
+                verticalLineTo(10f); curveTo(13f, 9.45f, 13.45f, 9f, 14f, 9f)
+                horizontalLineTo(17f); curveTo(17.55f, 9f, 18f, 9.45f, 18f, 10f); close()
+                moveTo(14.5f, 13.5f); horizontalLineTo(16.5f); verticalLineTo(10.5f); horizontalLineTo(14.5f); close()
+            }
+        }.build()
+    }
+
+    val FastRewind: ImageVector by lazy {
+        ImageVector.Builder("FastRewind", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(11f, 18f); verticalLineTo(6f); lineTo(2.5f, 12f); close()
+                moveTo(11.5f, 12f); lineTo(20f, 18f); verticalLineTo(6f); close()
+            }
+        }.build()
+    }
+
+    val FastForward: ImageVector by lazy {
+        ImageVector.Builder("FastForward", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(4f, 18f); lineTo(12.5f, 12f); lineTo(4f, 6f); close()
+                moveTo(13f, 6f); verticalLineTo(18f); lineTo(21.5f, 12f); close()
+            }
+        }.build()
+    }
+
+    val ZoomOutMap: ImageVector by lazy {
+        ImageVector.Builder("ZoomOutMap", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(15f, 3f); lineTo(17.3f, 5.3f); lineTo(14.41f, 8.17f); lineTo(15.83f, 9.59f)
+                lineTo(18.7f, 6.7f); lineTo(21f, 9f); verticalLineTo(3f); close()
+                moveTo(3f, 9f); lineTo(5.3f, 6.7f); lineTo(8.17f, 9.59f); lineTo(9.59f, 8.17f)
+                lineTo(6.7f, 5.3f); lineTo(9f, 3f); horizontalLineTo(3f); close()
+                moveTo(9f, 21f); lineTo(6.7f, 18.7f); lineTo(9.59f, 15.83f); lineTo(8.17f, 14.41f)
+                lineTo(5.3f, 17.3f); lineTo(3f, 15f); verticalLineTo(21f); close()
+                moveTo(21f, 15f); lineTo(18.7f, 17.3f); lineTo(15.83f, 14.41f); lineTo(14.41f, 15.83f)
+                lineTo(17.3f, 18.7f); lineTo(15f, 21f); horizontalLineTo(21f); close()
+            }
+        }.build()
+    }
+
+    val PictureInPicture: ImageVector by lazy {
+        ImageVector.Builder("PictureInPicture", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(19f, 11f); horizontalLineTo(11f); verticalLineTo(17f); horizontalLineTo(19f); close()
+                moveTo(21f, 3f); horizontalLineTo(3f)
+                curveTo(1.9f, 3f, 1f, 3.88f, 1f, 4.98f); verticalLineTo(19f)
+                curveTo(1f, 20.1f, 1.9f, 21f, 3f, 21f); horizontalLineTo(21f)
+                curveTo(22.1f, 21f, 23f, 20.1f, 23f, 19f); verticalLineTo(4.98f)
+                curveTo(23f, 3.88f, 22.1f, 3f, 21f, 3f); close()
+                moveTo(21f, 19.02f); horizontalLineTo(3f); verticalLineTo(4.97f); horizontalLineTo(21f); close()
+            }
+        }.build()
+    }
+
+    val Headphones: ImageVector by lazy {
+        ImageVector.Builder("Headphones", 24.dp, 24.dp, 24f, 24f).apply {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 3f)
+                curveTo(7.03f, 3f, 3f, 7.03f, 3f, 12f); verticalLineTo(19f)
+                curveTo(3f, 20.1f, 3.9f, 21f, 5f, 21f); horizontalLineTo(9f); verticalLineTo(13f); horizontalLineTo(5f)
+                verticalLineTo(12f); curveTo(5f, 8.13f, 8.13f, 5f, 12f, 5f)
+                curveTo(15.87f, 5f, 19f, 8.13f, 19f, 12f); verticalLineTo(13f); horizontalLineTo(15f)
+                verticalLineTo(21f); horizontalLineTo(19f); curveTo(20.1f, 21f, 21f, 20.1f, 21f, 19f)
+                verticalLineTo(12f); curveTo(21f, 7.03f, 16.97f, 3f, 12f, 3f); close()
+            }
+        }.build()
+    }
+}
+
+private fun isSubtitleMime(mime: String?): Boolean {
+    val m = mime?.lowercase().orEmpty()
+    if (m.isBlank()) return false
+    return m.startsWith("text/") ||
+        m.contains("subrip") ||
+        m.contains("ssa") ||
+        m.contains("ass") ||
+        m.contains("vtt") ||
+        m.contains("cea-608") ||
+        m.contains("cea-708") ||
+        m.contains("dvb") ||
+        m.contains("pgs") ||
+        m.contains("tx3g") ||
+        m.contains("ttml") ||
+        m.contains("subtitle")
+}
+
+private fun discoverPlayerTracks(player: MediaPlayer): Pair<List<VideoTrackOption>, List<VideoTrackOption>> {
+    val discoveredAudio = mutableListOf<VideoTrackOption>()
+    val discoveredSubs = mutableListOf<VideoTrackOption>()
+    runCatching {
+        val tracks = player.trackInfo
+        tracks.forEachIndexed { idx, info ->
+            val lang = info.language.orEmpty().ifBlank { "und" }
+            val mime = runCatching { info.format?.getString(MediaFormat.KEY_MIME) }.getOrNull()
+            when {
+                info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO ||
+                    mime?.startsWith("audio/", ignoreCase = true) == true -> {
+                    discoveredAudio.add(
+                        VideoTrackOption(
+                            index = idx,
+                            label = "Audio ${discoveredAudio.size + 1} (${lang.uppercase()})",
+                            language = lang
+                        )
+                    )
+                }
+                info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT ||
+                    info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE ||
+                    isSubtitleMime(mime) -> {
+                    val mimeTag = mime?.substringAfter('/')?.uppercase()?.takeIf { it.isNotBlank() }
+                    val suffix = if (mimeTag != null) " • $mimeTag" else ""
+                    discoveredSubs.add(
+                        VideoTrackOption(
+                            index = idx,
+                            label = "Subtitle ${discoveredSubs.size + 1} (${lang.uppercase()})$suffix",
+                            language = lang
+                        )
+                    )
+                }
+            }
+        }
+    }
+    return discoveredAudio to discoveredSubs
+}
+
+private fun scanContainerSubtitleTracks(
+    context: Context,
+    url: String,
+    headers: Map<String, String>
+): List<String> {
+    val extractor = MediaExtractor()
+    return try {
+        val uri = Uri.parse(url)
+        val isHttp = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
+        if (isHttp && headers.isNotEmpty()) {
+            extractor.setDataSource(context, uri, headers)
+        } else {
+            extractor.setDataSource(context, uri, null)
+        }
+        val results = mutableListOf<String>()
+        for (i in 0 until extractor.trackCount) {
+            val fmt = runCatching { extractor.getTrackFormat(i) }.getOrNull() ?: continue
+            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
+            if (isSubtitleMime(mime)) {
+                val lang = runCatching { fmt.getString(MediaFormat.KEY_LANGUAGE) }.getOrNull().orEmpty().ifBlank { "und" }
+                val codec = mime.substringAfter('/').uppercase()
+                results.add("Subtitle ${results.size + 1} (${lang.uppercase()} • $codec)")
+            }
+        }
+        results
+    } catch (_: Throwable) {
+        emptyList()
+    } finally {
+        runCatching { extractor.release() }
+    }
+}
+
+

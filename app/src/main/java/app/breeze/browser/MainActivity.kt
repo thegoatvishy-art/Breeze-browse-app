@@ -13,6 +13,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import app.breeze.browser.browser.DownloadNotificationManager
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.ui.BreezeBrowserApp
 
 class MainActivity : ComponentActivity() {
@@ -25,10 +26,16 @@ class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
+        CrashDiagnosticsLogger.install(this)
+        CrashDiagnosticsLogger.logBreadcrumb("Startup", "MainActivity onCreate started")
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        try {
+            enableEdgeToEdge()
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError("Startup", "enableEdgeToEdge failed", err)
+        }
         externalUrl = extractUrl(intent)
-        if (intent?.getBooleanExtra(DownloadNotificationManager.EXTRA_OPEN_DOWNLOADS, false) == true) {
+        if (runCatching { intent?.getBooleanExtra(DownloadNotificationManager.EXTRA_OPEN_DOWNLOADS, false) == true }.getOrDefault(false)) {
             openDownloadsToken++
         }
 
@@ -43,6 +50,7 @@ class MainActivity : ComponentActivity() {
                 onVolumeKeysScrollActiveChanged = { active -> volumeKeysScrollActive = active }
             )
         }
+        CrashDiagnosticsLogger.logBreadcrumb("Startup", "MainActivity setContent completed")
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
@@ -71,16 +79,21 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         externalUrl = extractUrl(intent)
-        if (intent.getBooleanExtra(DownloadNotificationManager.EXTRA_OPEN_DOWNLOADS, false)) {
+        if (runCatching { intent.getBooleanExtra(DownloadNotificationManager.EXTRA_OPEN_DOWNLOADS, false) }.getOrDefault(false)) {
             openDownloadsToken++
         }
     }
 
     private fun extractUrl(intent: Intent?): String? {
-        if (intent?.action != Intent.ACTION_VIEW) return null
-        return intent.dataString?.takeIf {
-            it.startsWith("http://", ignoreCase = true) ||
-                it.startsWith("https://", ignoreCase = true)
+        return try {
+            if (intent?.action != Intent.ACTION_VIEW) return null
+            intent.dataString?.takeIf {
+                it.startsWith("http://", ignoreCase = true) ||
+                    it.startsWith("https://", ignoreCase = true)
+            }
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError("Startup", "Failed reading intent URL", err)
+            null
         }
     }
 }

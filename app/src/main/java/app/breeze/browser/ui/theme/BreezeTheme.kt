@@ -11,6 +11,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowCompat
@@ -21,10 +22,42 @@ private val PureBlack = Color(0xFF000000)
 private val DarkGrayBg = Color(0xFF121316)
 private val PureWhite = Color(0xFFFFFFFF)
 
+/**
+ * Pure-JVM alpha calculation for subtle dynamic Material You background tinting.
+ * Keeps light surfaces airy (<= 11% accent blend) and dark surfaces rich/legible (<= 14% blend).
+ */
+object ThemeTintMath {
+    const val DEFAULT_INTENSITY = 0.28f
+
+    fun backgroundTintAlpha(intensity: Float, useDark: Boolean, isAmoled: Boolean): Float {
+        val clamped = intensity.coerceIn(0f, 1f)
+        if (clamped <= 0f) return 0f
+        val maxAlpha = when {
+            isAmoled && useDark -> 0.11f
+            useDark -> 0.14f
+            else -> 0.10f
+        }
+        return clamped * maxAlpha
+    }
+
+    fun surfaceTintAlpha(intensity: Float, useDark: Boolean, isAmoled: Boolean): Float {
+        val clamped = intensity.coerceIn(0f, 1f)
+        if (clamped <= 0f) return 0f
+        val maxAlpha = when {
+            isAmoled && useDark -> 0.14f
+            useDark -> 0.17f
+            else -> 0.13f
+        }
+        return clamped * maxAlpha
+    }
+}
+
 @Composable
 fun BreezeTheme(
     themeMode: ThemeMode,
     useDynamicColor: Boolean = true,
+    dynamicBgTintEnabled: Boolean = true,
+    dynamicBgTintIntensity: Float = ThemeTintMath.DEFAULT_INTENSITY,
     colorPalette: MaterialColorPalette = MaterialColorPalette.LAVENDER,
     isIncognito: Boolean = false,
     content: @Composable () -> Unit
@@ -37,16 +70,61 @@ fun BreezeTheme(
         themeMode == ThemeMode.LIGHT -> false
         else -> systemDark
     }
-    val usePureAmoled = isIncognito || themeMode == ThemeMode.AMOLED || (themeMode == ThemeMode.SYSTEM && systemDark)
+    val usePureAmoled = isIncognito || themeMode == ThemeMode.AMOLED
 
     val context = LocalContext.current
     val supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
-    val bgDark = if (usePureAmoled) PureBlack else DarkGrayBg
-    val surfaceLowDark = if (usePureAmoled) Color(0xFF0E0F12) else Color(0xFF181A1F)
-    val surfaceDark = if (usePureAmoled) Color(0xFF14161A) else Color(0xFF1E2026)
-    val surfaceHighDark = if (usePureAmoled) Color(0xFF1C1E23) else Color(0xFF262930)
-    val surfaceHighestDark = if (usePureAmoled) Color(0xFF25282E) else Color(0xFF30333B)
+    val bgDark = if (usePureAmoled) PureBlack else Color(0xFF16181E)
+    val surfaceLowDark = if (usePureAmoled) Color(0xFF0A0A0C) else Color(0xFF1D2028)
+    val surfaceDark = if (usePureAmoled) Color(0xFF121216) else Color(0xFF242832)
+    val surfaceHighDark = if (usePureAmoled) Color(0xFF1A1A20) else Color(0xFF2E3340)
+    val surfaceHighestDark = if (usePureAmoled) Color(0xFF23232B) else Color(0xFF393F4E)
+
+    val tintIntensity = if (dynamicBgTintEnabled) dynamicBgTintIntensity.coerceIn(0f, 1f) else 0f
+    val bgTintAlpha = ThemeTintMath.backgroundTintAlpha(tintIntensity, useDark, usePureAmoled)
+    val surfaceTintAlpha = ThemeTintMath.surfaceTintAlpha(tintIntensity, useDark, usePureAmoled)
+
+    val dynamicScheme = if (useDynamicColor && supportsDynamic && !isIncognito) {
+        try {
+            if (useDark) {
+                val base = dynamicDarkColorScheme(context)
+                val tintedBg = if (bgTintAlpha > 0f && !usePureAmoled) lerp(bgDark, base.primary, bgTintAlpha) else bgDark
+                val tintedLowest = if (bgTintAlpha > 0f && !usePureAmoled) lerp(bgDark, base.primary, bgTintAlpha * 0.75f) else bgDark
+                val tintedLow = if (surfaceTintAlpha > 0f && !usePureAmoled) lerp(surfaceLowDark, base.primary, surfaceTintAlpha * 0.55f) else surfaceLowDark
+                val tintedContainer = if (surfaceTintAlpha > 0f && !usePureAmoled) lerp(surfaceDark, base.primary, surfaceTintAlpha * 0.5f) else surfaceDark
+                val tintedHigh = if (surfaceTintAlpha > 0f && !usePureAmoled) lerp(surfaceHighDark, base.primary, surfaceTintAlpha * 0.45f) else surfaceHighDark
+                val tintedHighest = if (surfaceTintAlpha > 0f && !usePureAmoled) lerp(surfaceHighestDark, base.primary, surfaceTintAlpha * 0.4f) else surfaceHighestDark
+                base.copy(
+                    background = tintedBg,
+                    surface = tintedBg,
+                    surfaceContainerLowest = tintedLowest,
+                    surfaceContainerLow = tintedLow,
+                    surfaceContainer = tintedContainer,
+                    surfaceContainerHigh = tintedHigh,
+                    surfaceContainerHighest = tintedHighest
+                )
+            } else {
+                val base = dynamicLightColorScheme(context)
+                val tintedBg = if (bgTintAlpha > 0f) lerp(PureWhite, base.primary, bgTintAlpha) else PureWhite
+                val tintedLowest = if (bgTintAlpha > 0f) lerp(PureWhite, base.primary, bgTintAlpha * 0.6f) else PureWhite
+                val tintedLow = if (surfaceTintAlpha > 0f) lerp(base.surfaceContainerLow, base.primary, surfaceTintAlpha * 0.45f) else base.surfaceContainerLow
+                val tintedContainer = if (surfaceTintAlpha > 0f) lerp(base.surfaceContainer, base.primary, surfaceTintAlpha * 0.45f) else base.surfaceContainer
+                base.copy(
+                    background = tintedBg,
+                    surface = tintedBg,
+                    surfaceContainerLowest = tintedLowest,
+                    surfaceContainerLow = tintedLow,
+                    surfaceContainer = tintedContainer
+                )
+            }
+        } catch (_: Throwable) {
+            // Some OEM Android 12 / Go Edition ROMs throw when system Monet tokens are absent.
+            null
+        }
+    } else {
+        null
+    }
 
     val colorScheme = when {
         isIncognito -> darkColorScheme(
@@ -68,16 +146,7 @@ fun BreezeTheme(
             outline = Color(0xFF6E7378),
             outlineVariant = Color(0xFF2E3136)
         )
-        useDark && useDynamicColor && supportsDynamic -> dynamicDarkColorScheme(context).copy(
-            background = bgDark,
-            surface = bgDark,
-            surfaceContainerLowest = bgDark
-        )
-        !useDark && useDynamicColor && supportsDynamic -> dynamicLightColorScheme(context).copy(
-            background = PureWhite,
-            surface = PureWhite,
-            surfaceContainerLowest = PureWhite
-        )
+        dynamicScheme != null -> dynamicScheme
         useDark -> {
             val primary = Color(colorPalette.primaryDark)
             val container = Color(colorPalette.containerDark)
@@ -139,10 +208,12 @@ fun BreezeTheme(
     val view = LocalView.current
     if (!view.isInEditMode) {
         SideEffect {
-            val window = (view.context as? Activity)?.window ?: return@SideEffect
-            val controller = WindowCompat.getInsetsController(window, view)
-            controller.isAppearanceLightStatusBars = !useDark
-            controller.isAppearanceLightNavigationBars = !useDark
+            runCatching {
+                val window = (view.context as? Activity)?.window ?: return@runCatching
+                val controller = WindowCompat.getInsetsController(window, view)
+                controller.isAppearanceLightStatusBars = !useDark
+                controller.isAppearanceLightNavigationBars = !useDark
+            }
         }
     }
 

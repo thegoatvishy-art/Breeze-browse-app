@@ -2,20 +2,39 @@ package app.breeze.browser.ui.components
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -45,7 +64,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -99,13 +120,45 @@ fun NewDownloadDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val animProgress = remember { Animatable(0f) }
+    var isClosing by remember { mutableStateOf(false) }
 
+    LaunchedEffect(Unit) {
+        animProgress.animateTo(
+            targetValue = 1f,
+            animationSpec = spring(
+                dampingRatio = 0.84f,
+                stiffness = Spring.StiffnessMedium
+            )
+        )
+    }
+
+    fun dismissAnimated() {
+        if (isClosing) return
+        isClosing = true
+        scope.launch {
+            animProgress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 150, easing = FastOutSlowInEasing)
+            )
+            onDismiss()
+        }
+    }
+
+    val initialNameSplit = remember(draft) {
+        MultiPartDownloader.splitFileNameAndExt(
+            rawName = draft?.fileName.orEmpty(),
+            url = draft?.url.orEmpty(),
+            mimeType = draft?.mimeType.orEmpty()
+        )
+    }
     var url by remember(draft) { mutableStateOf(draft?.url.orEmpty()) }
-    var fileName by remember(draft) { mutableStateOf(draft?.fileName.orEmpty()) }
+    var fileName by remember(draft) { mutableStateOf(initialNameSplit.first) }
     var fileExt by remember(draft) {
         mutableStateOf(
-            draft?.fileExt?.removePrefix(".")?.uppercase(Locale.ROOT)
-                ?: MultiPartDownloader.extractExt(draft?.fileName.orEmpty())
+            draft?.fileExt?.removePrefix(".")?.trim()?.lowercase(Locale.ROOT)
+                ?.ifBlank { initialNameSplit.second }
+                ?: initialNameSplit.second
         )
     }
     var mimeType by remember(draft) { mutableStateOf(draft?.mimeType.orEmpty()) }
@@ -133,6 +186,18 @@ fun NewDownloadDialog(
     var showRetryMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
 
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri: Uri? ->
+        if (treeUri != null) {
+            runCatching {
+                val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }
+            storagePath = resolveTreeUriToPath(treeUri)
+        }
+    }
+
     fun pasteFromClipboard() {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
@@ -140,11 +205,14 @@ fun NewDownloadDialog(
             url = text
             isFetched = false
             statusBadge = "Link ready"
-            val ext = MultiPartDownloader.extractExt(text)
-            if (ext.isNotBlank()) fileExt = ext
-            if (fileName.isBlank()) {
-                val g = MultiPartDownloader.guessFileName(text, null, "")
-                if (g != "download") fileName = g
+            val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
+                rawName = "",
+                url = text,
+                mimeType = mimeType
+            )
+            if (splitExt.isNotBlank()) fileExt = splitExt
+            if (fileName.isBlank() && splitBase.isNotBlank() && splitBase != "download") {
+                fileName = splitBase
             }
         }
     }
@@ -165,12 +233,18 @@ fun NewDownloadDialog(
             )
             isFetching = false
             isFetched = true
-            if (res.fileName.isNotBlank() && fileName.isBlank()) {
-                fileName = res.fileName
-            } else if (res.ok && res.fileName.isNotBlank()) {
-                fileName = res.fileName
+            val effectiveMime = res.mimeType.ifBlank { mimeType }
+            val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
+                rawName = res.fileName,
+                url = trimmed,
+                mimeType = effectiveMime
+            )
+            if ((res.fileName.isNotBlank() && fileName.isBlank()) || (res.ok && splitBase.isNotBlank())) {
+                fileName = splitBase
             }
-            if (res.extension.isNotBlank()) fileExt = res.extension
+            val resolvedExt = res.extension.removePrefix(".").trim().lowercase(Locale.ROOT)
+                .ifBlank { splitExt }
+            if (resolvedExt.isNotBlank()) fileExt = resolvedExt
             if (res.mimeType.isNotBlank()) mimeType = res.mimeType
             if (res.contentLength > 0L) estBytes = res.contentLength
             statusBadge = when {
@@ -190,24 +264,691 @@ fun NewDownloadDialog(
 
     val estSizeLabel = if (estBytes > 0L) formatEstSize(estBytes) else "—"
 
+    fun cleanExtForSubmit(nameValue: String, urlValue: String): String {
+        val manual = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
+        if (manual.isNotBlank()) return manual
+        return MultiPartDownloader.splitFileNameAndExt(nameValue, urlValue, mimeType).second
+    }
+
+    fun cleanBaseNameForSubmit(nameValue: String, urlValue: String): String {
+        val trimmedName = nameValue.trim()
+        if (trimmedName.isBlank()) {
+            return MultiPartDownloader.splitFileNameAndExt("", urlValue, mimeType).first.ifBlank { "download" }
+        }
+        val cleanExt = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
+        return if (cleanExt.isNotBlank() && trimmedName.lowercase(Locale.ROOT).endsWith(".$cleanExt")) {
+            trimmedName.dropLast(cleanExt.length + 1).ifBlank { trimmedName }
+        } else {
+            trimmedName
+        }
+    }
+
+    val onScheduleClick: () -> Unit = {
+        val trimmed = url.trim()
+        if (trimmed.isNotEmpty()) {
+            val finalName = cleanBaseNameForSubmit(fileName, trimmed)
+            onSubmit(
+                trimmed,
+                finalName,
+                cleanExtForSubmit(fileName, trimmed),
+                mimeType,
+                estBytes,
+                storagePath,
+                parts,
+                retryLimit,
+                speedLimitKBps,
+                timerHHMM,
+                false
+            )
+        } else {
+            showClockPicker = true
+        }
+    }
+
+    val onPlayClick: () -> Unit = {
+        val trimmed = url.trim()
+        if (trimmed.isNotEmpty()) {
+            onPlayOnline(trimmed, fileName.ifBlank { "Stream" })
+        }
+    }
+
+    val onAddClick: () -> Unit = {
+        val trimmed = url.trim()
+        if (trimmed.isNotEmpty()) {
+            val finalName = cleanBaseNameForSubmit(fileName, trimmed)
+            onSubmit(
+                trimmed,
+                finalName,
+                cleanExtForSubmit(fileName, trimmed),
+                mimeType,
+                estBytes,
+                storagePath,
+                parts,
+                retryLimit,
+                speedLimitKBps,
+                null,
+                false
+            )
+        }
+    }
+
+    val onPrimaryClick: () -> Unit = {
+        if (isFetched && url.isNotBlank()) {
+            val trimmed = url.trim()
+            val finalName = cleanBaseNameForSubmit(fileName, trimmed)
+            onSubmit(
+                trimmed,
+                finalName,
+                cleanExtForSubmit(fileName, trimmed),
+                mimeType,
+                estBytes,
+                storagePath,
+                parts,
+                retryLimit,
+                speedLimitKBps,
+                null,
+                true
+            )
+        } else {
+            performFetch()
+        }
+    }
+
+    val primaryButtonLabel = when {
+        isFetching -> "..."
+        isFetched && url.isNotBlank() -> "Start"
+        else -> "Fetch"
+    }
+
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { dismissAnimated() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 18.dp)
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.36f * animProgress.value.coerceIn(0f, 1f)))
+                .clickable(
+                    interactionSource = null,
+                    indication = null,
+                    onClick = { dismissAnimated() }
+                ),
+            contentAlignment = Alignment.Center
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 18.dp, vertical = 18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+            val isLandscape = maxWidth > maxHeight
+            if (isLandscape) {
+                val maxDialogHeight = (maxHeight - 16.dp).coerceAtLeast(220.dp)
+                Surface(
+                    shape = RoundedCornerShape(24.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .widthIn(max = 440.dp)
+                        .fillMaxWidth()
+                        .heightIn(max = maxDialogHeight)
+                        .graphicsLayer {
+                            val p = animProgress.value.coerceIn(0f, 1f)
+                            alpha = p
+                            val s = 0.90f + 0.10f * p
+                            scaleX = s
+                            scaleY = s
+                            translationY = (1f - p) * 24f
+                        }
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        // Compact header row matching Vertical style
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primaryContainer),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_open_in_new),
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "New Download",
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    text = "Est. size: $estSizeLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceContainerHighest
+                            ) {
+                                Text(
+                                    text = statusBadge,
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = if (statusBadge == "Range OK" || statusBadge == "Ready") {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                        )
+
+                        // Compact single-column scrollable form matching Vertical layout proportions
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState()),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                UpperLabel("DOWNLOAD LINK")
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(40.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(start = 5.dp, end = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(30.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
+                                                .clickable { pasteFromClipboard() },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                painter = painterResource(R.drawable.ic_copy),
+                                                contentDescription = "Paste from clipboard",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                        }
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        BasicTextField(
+                                            value = url,
+                                            onValueChange = { next ->
+                                                url = next
+                                                val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
+                                                if (se.isNotBlank() && fileExt.isBlank()) fileExt = se
+                                                if (sb.isNotBlank() && sb != "download" && fileName.isBlank()) fileName = sb
+                                            },
+                                            singleLine = true,
+                                            textStyle = TextStyle(
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                fontSize = 13.sp
+                                            ),
+                                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                            modifier = Modifier.weight(1f),
+                                            decorationBox = { inner ->
+                                                if (url.isEmpty()) {
+                                                    Text(
+                                                        text = "Paste link or tap Fetch...",
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        fontSize = 13.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                                inner()
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    UpperLabel("FILE NAME")
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(38.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            BasicTextField(
+                                                value = fileName,
+                                                onValueChange = { fileName = it },
+                                                singleLine = true,
+                                                textStyle = TextStyle(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    fontSize = 13.sp
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier.fillMaxWidth(),
+                                                decorationBox = { inner ->
+                                                    if (fileName.isEmpty()) {
+                                                        Text(
+                                                            text = "Auto-filled on fetch",
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            fontSize = 13.sp,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                    inner()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+
+                                Column(
+                                    modifier = Modifier.width(106.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    UpperLabel("EXTENSION")
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(38.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 10.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = ".",
+                                                style = TextStyle(
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontSize = 14.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            )
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            BasicTextField(
+                                                value = fileExt,
+                                                onValueChange = { next ->
+                                                    fileExt = next.removePrefix(".").trim().take(10)
+                                                },
+                                                singleLine = true,
+                                                textStyle = TextStyle(
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontSize = 13.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier.weight(1f),
+                                                decorationBox = { inner ->
+                                                    if (fileExt.isEmpty()) {
+                                                        Text(
+                                                            text = "mp4",
+                                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                            fontSize = 12.5.sp,
+                                                            maxLines = 1
+                                                        )
+                                                    }
+                                                    inner()
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                UpperLabel("STORAGE PATH")
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(14.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(38.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            BasicTextField(
+                                                value = storagePath,
+                                                onValueChange = { storagePath = it },
+                                                singleLine = true,
+                                                textStyle = TextStyle(
+                                                    color = MaterialTheme.colorScheme.onSurface,
+                                                    fontSize = 12.5.sp
+                                                ),
+                                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                    }
+                                    Box {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(38.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
+                                                .clickable {
+                                                    runCatching { folderPickerLauncher.launch(null) }
+                                                        .onFailure { showPathMenu = true }
+                                                },
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = BreezeIcons.Folder,
+                                                contentDescription = "Select folder",
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        DropdownMenu(
+                                            expanded = showPathMenu,
+                                            onDismissRequest = { showPathMenu = false },
+                                            shape = RoundedCornerShape(18.dp),
+                                            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                        ) {
+                                            QUICK_PATHS.forEach { path ->
+                                                DropdownMenuItem(
+                                                    text = {
+                                                        Text(
+                                                            text = path,
+                                                            style = MaterialTheme.typography.bodySmall,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    },
+                                                    onClick = {
+                                                        storagePath = path
+                                                        showPathMenu = false
+                                                    }
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    ParamPill(
+                                        label = "PARTS",
+                                        value = "$parts",
+                                        showChevron = true,
+                                        onClick = { showPartsMenu = true },
+                                        modifier = Modifier.height(38.dp)
+                                    )
+                                    DropdownMenu(
+                                        expanded = showPartsMenu,
+                                        onDismissRequest = { showPartsMenu = false },
+                                        shape = RoundedCornerShape(16.dp),
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                    ) {
+                                        PARTS_OPTIONS.forEach { p ->
+                                            DropdownMenuItem(
+                                                text = { Text("$p parallel part${if (p == 1) "" else "s"}") },
+                                                onClick = {
+                                                    parts = p
+                                                    showPartsMenu = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                Box(modifier = Modifier.weight(1f)) {
+                                    ParamPill(
+                                        label = "RETRY",
+                                        value = if (retryLimit == 0) "∞" else "${retryLimit}x",
+                                        showChevron = true,
+                                        onClick = { showRetryMenu = true },
+                                        modifier = Modifier.height(38.dp)
+                                    )
+                                    DropdownMenu(
+                                        expanded = showRetryMenu,
+                                        onDismissRequest = { showRetryMenu = false },
+                                        shape = RoundedCornerShape(16.dp),
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                    ) {
+                                        RETRY_OPTIONS.forEach { r ->
+                                            DropdownMenuItem(
+                                                text = { Text(if (r == 0) "Unlimited (0)" else "${r}x retries") },
+                                                onClick = {
+                                                    retryLimit = r
+                                                    showRetryMenu = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Box(modifier = Modifier.weight(1f)) {
+                                    ParamPill(
+                                        label = "SPEED",
+                                        value = speedLabel(speedLimitKBps),
+                                        showChevron = true,
+                                        onClick = { showSpeedMenu = true },
+                                        modifier = Modifier.height(38.dp)
+                                    )
+                                    DropdownMenu(
+                                        expanded = showSpeedMenu,
+                                        onDismissRequest = { showSpeedMenu = false },
+                                        shape = RoundedCornerShape(16.dp),
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                                    ) {
+                                        SPEED_OPTIONS.forEach { s ->
+                                            DropdownMenuItem(
+                                                text = { Text(speedLabel(s)) },
+                                                onClick = {
+                                                    speedLimitKBps = s
+                                                    showSpeedMenu = false
+                                                }
+                                            )
+                                        }
+                                    }
+                                }
+                                ParamPill(
+                                    label = "TIMER",
+                                    value = formatTime12h(timerHHMM),
+                                    highlightedValue = true,
+                                    showChevron = false,
+                                    onClick = { showClockPicker = true },
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                )
+                            }
+                        }
+
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
+                        )
+
+                        // Pinned compact 2-row action bar matching Vertical style
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = onScheduleClick,
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = BreezeIcons.Schedule,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Schedule", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                }
+
+                                FilledTonalButton(
+                                    onClick = onPlayClick,
+                                    enabled = url.isNotBlank(),
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = BreezeIcons.Play,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(5.dp))
+                                    Text("Play Online", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = { dismissAnimated() },
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                        contentColor = MaterialTheme.colorScheme.onSurface
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) {
+                                    Text("Cancel", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                }
+
+                                FilledTonalButton(
+                                    onClick = onAddClick,
+                                    enabled = url.isNotBlank(),
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.filledTonalButtonColors(
+                                        containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                        contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.weight(1f).height(38.dp)
+                                ) {
+                                    Text("Add", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                }
+
+                                Button(
+                                    onClick = onPrimaryClick,
+                                    enabled = !isFetching,
+                                    shape = CircleShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp),
+                                    modifier = Modifier.weight(1.15f).height(38.dp)
+                                ) {
+                                    Text(
+                                        text = primaryButtonLabel,
+                                        maxLines = 1,
+                                        fontWeight = FontWeight.SemiBold,
+                                        style = MaterialTheme.typography.labelLarge
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Vertical / Portrait layout — intentionally preserved verbatim.
+                Surface(
+                    shape = RoundedCornerShape(28.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 18.dp)
+                        .graphicsLayer {
+                            val p = animProgress.value.coerceIn(0f, 1f)
+                            alpha = p
+                            val s = 0.90f + 0.10f * p
+                            scaleX = s
+                            scaleY = s
+                            translationY = (1f - p) * 28f
+                        }
+                        .clickable(
+                            interactionSource = null,
+                            indication = null,
+                            onClick = {}
+                        )
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 18.dp, vertical = 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 // Header row: circular icon badge + title + Est. size + status pill
                 Row(
@@ -298,7 +1039,12 @@ fun NewDownloadDialog(
                             Spacer(modifier = Modifier.width(10.dp))
                             BasicTextField(
                                 value = url,
-                                onValueChange = { url = it },
+                                onValueChange = { next ->
+                                    url = next
+                                    val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
+                                    if (se.isNotBlank() && fileExt.isBlank()) fileExt = se
+                                    if (sb.isNotBlank() && sb != "download" && fileName.isBlank()) fileName = sb
+                                },
                                 singleLine = true,
                                 textStyle = TextStyle(
                                     color = MaterialTheme.colorScheme.onSurface,
@@ -377,7 +1123,7 @@ fun NewDownloadDialog(
                         modifier = Modifier.width(114.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        UpperLabel("TYPE")
+                        UpperLabel("EXTENSION")
                         Surface(
                             shape = RoundedCornerShape(16.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -389,25 +1135,42 @@ fun NewDownloadDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(horizontal = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "EXT",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceContainerHighest
-                                ) {
-                                    Text(
-                                        text = fileExt.ifBlank { "—" },
-                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                                    text = ".",
+                                    style = TextStyle(
                                         color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        fontSize = 15.sp,
+                                        fontWeight = FontWeight.Bold
                                     )
-                                }
+                                )
+                                Spacer(modifier = Modifier.width(2.dp))
+                                BasicTextField(
+                                    value = fileExt,
+                                    onValueChange = { next ->
+                                        fileExt = next.removePrefix(".").trim().take(10)
+                                    },
+                                    singleLine = true,
+                                    textStyle = TextStyle(
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    modifier = Modifier.weight(1f),
+                                    decorationBox = { inner ->
+                                        if (fileExt.isEmpty()) {
+                                            Text(
+                                                text = "mp4",
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                                                fontSize = 13.5.sp,
+                                                maxLines = 1
+                                            )
+                                        }
+                                        inner()
+                                    }
+                                )
                             }
                         }
                     }
@@ -454,7 +1217,10 @@ fun NewDownloadDialog(
                                     .size(46.dp)
                                     .clip(CircleShape)
                                     .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
-                                    .clickable { showPathMenu = true },
+                                    .clickable {
+                                        runCatching { folderPickerLauncher.launch(null) }
+                                            .onFailure { showPathMenu = true }
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
@@ -597,29 +1363,7 @@ fun NewDownloadDialog(
                     horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     FilledTonalButton(
-                        onClick = {
-                            val trimmed = url.trim()
-                            if (trimmed.isNotEmpty()) {
-                                val finalName = fileName.trim().ifBlank {
-                                    MultiPartDownloader.guessFileName(trimmed, null, mimeType)
-                                }
-                                onSubmit(
-                                    trimmed,
-                                    finalName,
-                                    fileExt,
-                                    mimeType,
-                                    estBytes,
-                                    storagePath,
-                                    parts,
-                                    retryLimit,
-                                    speedLimitKBps,
-                                    timerHHMM,
-                                    false
-                                )
-                            } else {
-                                showClockPicker = true
-                            }
-                        },
+                        onClick = { onScheduleClick() },
                         shape = CircleShape,
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
@@ -639,12 +1383,7 @@ fun NewDownloadDialog(
                     }
 
                     FilledTonalButton(
-                        onClick = {
-                            val trimmed = url.trim()
-                            if (trimmed.isNotEmpty()) {
-                                onPlayOnline(trimmed, fileName.ifBlank { "Stream" })
-                            }
-                        },
+                        onClick = { onPlayClick() },
                         enabled = url.isNotBlank(),
                         shape = CircleShape,
                         colors = ButtonDefaults.filledTonalButtonColors(
@@ -671,7 +1410,7 @@ fun NewDownloadDialog(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     FilledTonalButton(
-                        onClick = onDismiss,
+                        onClick = { dismissAnimated() },
                         shape = CircleShape,
                         colors = ButtonDefaults.filledTonalButtonColors(
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -686,27 +1425,7 @@ fun NewDownloadDialog(
                     }
 
                     FilledTonalButton(
-                        onClick = {
-                            val trimmed = url.trim()
-                            if (trimmed.isNotEmpty()) {
-                                val finalName = fileName.trim().ifBlank {
-                                    MultiPartDownloader.guessFileName(trimmed, null, mimeType)
-                                }
-                                onSubmit(
-                                    trimmed,
-                                    finalName,
-                                    fileExt,
-                                    mimeType,
-                                    estBytes,
-                                    storagePath,
-                                    parts,
-                                    retryLimit,
-                                    speedLimitKBps,
-                                    null,
-                                    true
-                                )
-                            }
-                        },
+                        onClick = { onAddClick() },
                         enabled = url.isNotBlank(),
                         shape = CircleShape,
                         colors = ButtonDefaults.filledTonalButtonColors(
@@ -722,29 +1441,7 @@ fun NewDownloadDialog(
                     }
 
                     Button(
-                        onClick = {
-                            if (isFetched && url.isNotBlank()) {
-                                val trimmed = url.trim()
-                                val finalName = fileName.trim().ifBlank {
-                                    MultiPartDownloader.guessFileName(trimmed, null, mimeType)
-                                }
-                                onSubmit(
-                                    trimmed,
-                                    finalName,
-                                    fileExt,
-                                    mimeType,
-                                    estBytes,
-                                    storagePath,
-                                    parts,
-                                    retryLimit,
-                                    speedLimitKBps,
-                                    null,
-                                    true
-                                )
-                            } else {
-                                performFetch()
-                            }
-                        },
+                        onClick = { onPrimaryClick() },
                         enabled = !isFetching,
                         shape = CircleShape,
                         contentPadding = PaddingValues(horizontal = 12.dp),
@@ -764,7 +1461,9 @@ fun NewDownloadDialog(
                     }
                 }
             }
+            }
         }
+    }
     }
 
     if (showClockPicker) {
@@ -873,3 +1572,25 @@ private fun formatEstSize(bytes: Long): String {
         else -> "${maxOf(1L, bytes / 1024L)} KB"
     }
 }
+
+private fun resolveTreeUriToPath(treeUri: Uri): String {
+    val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    if (!docId.isNullOrBlank()) {
+        val parts = docId.split(":", limit = 2)
+        val volume = parts.firstOrNull().orEmpty()
+        val rel = parts.getOrNull(1).orEmpty().trimStart('/')
+        return when {
+            volume.equals("primary", ignoreCase = true) -> {
+                if (rel.isBlank()) "/storage/emulated/0" else "/storage/emulated/0/$rel"
+            }
+            volume.isNotBlank() && rel.isNotBlank() -> "/storage/$volume/$rel"
+            volume.isNotBlank() -> "/storage/$volume"
+            else -> docId
+        }
+    }
+    return treeUri.path?.substringAfter("tree/", missingDelimiterValue = treeUri.toString())
+        ?.replace(":", "/")
+        ?.ifBlank { treeUri.toString() }
+        ?: treeUri.toString()
+}
+

@@ -7,7 +7,11 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.core.content.FileProvider
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -40,6 +44,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -56,8 +61,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.breeze.browser.R
 import app.breeze.browser.data.AppUpdateCheckResult
 import app.breeze.browser.data.AppUpdateInfo
@@ -67,9 +74,11 @@ import app.breeze.browser.data.BREEZE_GITHUB_PROFILE_URL
 import app.breeze.browser.data.BREEZE_REPO_HTML_URL
 import app.breeze.browser.data.BREEZE_TELEGRAM_URL
 import app.breeze.browser.data.BREEZE_UPI_ID
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.UpdateAvailableDialog
 import app.breeze.browser.data.UpdateDownloadProgress
 import app.breeze.browser.ui.components.BreezeIcons
+import app.breeze.browser.ui.components.BreezeLogoMark
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -79,6 +88,7 @@ fun AboutPanel(
     onBack: () -> Unit,
     initialUpdateInfo: AppUpdateInfo? = null,
     onUpdateInfoFound: (AppUpdateInfo) -> Unit = {},
+    showBackButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -94,6 +104,50 @@ fun AboutPanel(
     var isDownloadingUpdate by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
+
+    var crashLogsEnabled by remember(context) { mutableStateOf(CrashDiagnosticsLogger.isEnabled(context)) }
+    var crashLogCount by remember(context) { mutableStateOf(CrashDiagnosticsLogger.entryCount(context)) }
+    var showCrashLogsDialog by remember { mutableStateOf(false) }
+    var crashLogsPreviewText by remember { mutableStateOf("") }
+
+    fun refreshCrashLogsState() {
+        crashLogsEnabled = CrashDiagnosticsLogger.isEnabled(context)
+        crashLogCount = CrashDiagnosticsLogger.entryCount(context)
+    }
+
+    fun copyCrashLogs() {
+        val text = CrashDiagnosticsLogger.readReport(context)
+            .ifBlank { "No crashes or runtime errors recorded." }
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("Breeze Crash Logs", text))
+            Toast.makeText(context, "Crash logs copied", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun exportCrashLogs() {
+        val file = CrashDiagnosticsLogger.ensureShareableLogFile(context)
+        if (file == null) {
+            Toast.makeText(context, "Unable to prepare log file", Toast.LENGTH_SHORT).show()
+            return
+        }
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, "Breeze Browser Crash Logs")
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(sendIntent, "Share crash logs").apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(chooser)
+        }.onFailure { err ->
+            CrashDiagnosticsLogger.logError("Diagnostics", "Failed sharing crash log file", err)
+            Toast.makeText(context, "No app available to share logs", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     fun checkForUpdates() {
         if (isChecking) return
@@ -156,11 +210,13 @@ fun AboutPanel(
             TopAppBar(
                 title = { Text("About Breeze Browser") },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                            contentDescription = "Back"
-                        )
+                    if (showBackButton) {
+                        IconButton(onClick = onBack) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                contentDescription = "Back"
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -190,19 +246,14 @@ fun AboutPanel(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = MaterialTheme.colorScheme.primaryContainer,
-                            modifier = Modifier.size(64.dp)
-                        ) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "B",
-                                    style = MaterialTheme.typography.headlineMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                                )
-                            }
-                        }
+                        BreezeLogoMark(
+                            size = 76.dp,
+                            isIncognito = false,
+                            animated = true,
+                            withBadge = true,
+                            badgeShape = CircleShape,
+                            badgeElevation = 6.dp
+                        )
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = "Breeze Browser",
@@ -391,9 +442,11 @@ fun AboutPanel(
                                 ) {
                                     OutlinedButton(
                                         onClick = {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                            cm.setPrimaryClip(ClipData.newPlainText("UPI ID", BREEZE_UPI_ID))
-                                            Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
+                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                            if (cm != null) {
+                                                cm.setPrimaryClip(ClipData.newPlainText("UPI ID", BREEZE_UPI_ID))
+                                                Toast.makeText(context, "UPI ID copied", Toast.LENGTH_SHORT).show()
+                                            }
                                         },
                                         shape = CircleShape,
                                         modifier = Modifier.weight(1f)
@@ -507,7 +560,156 @@ fun AboutPanel(
                     }
                 }
             }
+            // App crashing logs section
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SectionLabel("App crashing logs")
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .padding(end = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Text(
+                                        text = "Record crash & error logs",
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                    Text(
+                                        text = when {
+                                            !crashLogsEnabled -> "Recording paused · Logs stay on this device"
+                                            crashLogCount == 0 -> "Recording enabled · No crashes recorded"
+                                            crashLogCount == 1 -> "Recording enabled · 1 event recorded"
+                                            else -> "Recording enabled · $crashLogCount events recorded"
+                                        },
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Switch(
+                                    checked = crashLogsEnabled,
+                                    onCheckedChange = { enabled ->
+                                        crashLogsEnabled = enabled
+                                        CrashDiagnosticsLogger.setEnabled(context, enabled)
+                                        refreshCrashLogsState()
+                                    }
+                                )
+                            }
+                            Text(
+                                text = "Captures recent activity, device info, and stack traces without saving passwords or cookies.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        refreshCrashLogsState()
+                                        crashLogsPreviewText = CrashDiagnosticsLogger.readReport(context)
+                                            .ifBlank { "No crashes or runtime errors recorded yet." }
+                                        showCrashLogsDialog = true
+                                    },
+                                    shape = CircleShape,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("View")
+                                }
+                                OutlinedButton(
+                                    onClick = { copyCrashLogs() },
+                                    shape = CircleShape,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Copy")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = { exportCrashLogs() },
+                                    shape = CircleShape,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Export .txt")
+                                }
+                                OutlinedButton(
+                                    onClick = {
+                                        CrashDiagnosticsLogger.clear(context)
+                                        refreshCrashLogsState()
+                                        crashLogsPreviewText = ""
+                                        Toast.makeText(context, "Crash logs cleared", Toast.LENGTH_SHORT).show()
+                                    },
+                                    shape = CircleShape,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Clear")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if (showCrashLogsDialog) {
+        AlertDialog(
+            onDismissRequest = { showCrashLogsDialog = false },
+            shape = RoundedCornerShape(24.dp),
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+            title = { Text("App crashing logs") },
+            text = {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 360.dp)
+                ) {
+                    Text(
+                        text = crashLogsPreviewText,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .horizontalScroll(rememberScrollState())
+                            .padding(12.dp)
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { exportCrashLogs() }) {
+                    Text("Share .txt")
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { copyCrashLogs() }) {
+                    Text("Copy")
+                }
+            }
+        )
     }
 
     if (showUpdateDialog) {

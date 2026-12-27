@@ -2,6 +2,26 @@ package app.breeze.browser.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import app.breeze.browser.browser.adblock.AdBlockCustomConfig
+import app.breeze.browser.browser.adblock.AdBlockPreset
+import app.breeze.browser.browser.adblock.AdBlockSubscriptionCategory
+import app.breeze.browser.browser.adblock.AdBlockSubscriptionSource
+import app.breeze.browser.browser.adblock.FilterSubscriptionManager
+import app.breeze.browser.browser.privacy.ClearDataSelection
+import app.breeze.browser.browser.privacy.MixedContentPolicy
+import app.breeze.browser.browser.privacy.PermissionDecision
+import app.breeze.browser.browser.privacy.PrivacyPreset
+import app.breeze.browser.browser.privacy.PrivacySettingsConfig
+import app.breeze.browser.browser.privacy.ReferrerPolicyMode
+import app.breeze.browser.browser.privacy.SitePermissionRecord
+import app.breeze.browser.browser.privacy.SitePermissionType
+import app.breeze.browser.browser.privacy.SitePrivacyOverride
+import app.breeze.browser.browser.privacy.SiteSecurityValidator
+import app.breeze.browser.browser.privacy.SiteSettingsPolicyConfig
+import app.breeze.browser.browser.security.AndroidKeystoreVaultCrypto
+import app.breeze.browser.browser.security.CredentialVaultCodec
+import app.breeze.browser.browser.security.VaultLoadResult
+import app.breeze.browser.browser.security.VaultStatus
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -14,10 +34,16 @@ class BrowserStore(private val context: Context) {
     private val globalPrefs: SharedPreferences =
         context.getSharedPreferences(GLOBAL_PREFS_NAME, Context.MODE_PRIVATE)
 
-    var activeProfile: BrowserProfile = loadActiveProfile()
+    var activeProfile: BrowserProfile = BrowserProfile.PERSONAL
         private set
 
-    private var prefs: SharedPreferences = prefsFor(activeProfile)
+    private var prefs: SharedPreferences
+
+    init {
+        val loaded = loadActiveProfile()
+        activeProfile = loaded
+        prefs = prefsFor(loaded)
+    }
 
     private fun prefsNameFor(profileId: String): String =
         if (profileId == BrowserProfile.PERSONAL.id) PERSONAL_PREFS_NAME
@@ -30,7 +56,7 @@ class BrowserStore(private val context: Context) {
         val raw = globalPrefs.getString(KEY_PROFILES_LIST, null)
         if (raw.isNullOrBlank()) {
             val defaults = BrowserProfile.defaultProfiles
-            saveProfiles(defaults)
+            persistProfilesRaw(defaults)
             return defaults
         }
         return try {
@@ -44,13 +70,10 @@ class BrowserStore(private val context: Context) {
                     val rawPreset = if (o.has("wallpaperPreset")) o.optString("wallpaperPreset", "") else ""
                     val resolvedPreset = rawPreset.ifBlank {
                         when (id) {
-                            BrowserProfile.PERSONAL.id -> "ocean"
+                            BrowserProfile.PERSONAL.id -> "none"
                             BrowserProfile.WORK.id -> "forest"
                             BrowserProfile.STUDY.id -> "lavender"
-                            else -> {
-                                val nonEmpty = PROFILE_WALLPAPER_PRESETS.filter { it.id != "none" }
-                                nonEmpty[i % nonEmpty.size].id
-                            }
+                            else -> "none"
                         }
                     }
                     add(
@@ -76,7 +99,7 @@ class BrowserStore(private val context: Context) {
         }
     }
 
-    fun saveProfiles(profiles: List<BrowserProfile>) {
+    private fun persistProfilesRaw(profiles: List<BrowserProfile>) {
         val arr = JSONArray()
         profiles.forEach { p ->
             arr.put(
@@ -95,9 +118,12 @@ class BrowserStore(private val context: Context) {
             )
         }
         globalPrefs.edit().putString(KEY_PROFILES_LIST, arr.toString()).apply()
-        if (profiles.any { it.id == activeProfile.id }) {
-            activeProfile = profiles.first { it.id == activeProfile.id }
-        }
+    }
+
+    fun saveProfiles(profiles: List<BrowserProfile>) {
+        persistProfilesRaw(profiles)
+        val currentId = activeProfile.id
+        profiles.firstOrNull { it.id == currentId }?.let { activeProfile = it }
     }
 
     fun loadActiveProfile(): BrowserProfile {
@@ -122,6 +148,7 @@ class BrowserStore(private val context: Context) {
                     .edit().clear().apply()
             } catch (_: Exception) {}
         }
+        AndroidKeystoreVaultCrypto(vaultAliasForProfile(profileId)).deleteKey()
         ProfileMediaHelper.deleteAllMediaForProfile(context, profileId)
     }
 
@@ -222,6 +249,107 @@ class BrowserStore(private val context: Context) {
         prefs.edit().putString(KEY_SITE_PERMISSIONS, o.toString()).apply()
     }
 
+    fun loadSitePermissionRecords(): List<SitePermissionRecord> {
+        val raw = prefs.getString(KEY_SITE_PERMISSION_RECORDS, null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            buildList(arr.length()) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val host = SiteSecurityValidator.normalizeAndValidateHost(o.optString("host"))
+                    val type = SitePermissionType.fromId(o.optString("permission")) ?: continue
+                    val decision = PermissionDecision.entries.firstOrNull { it.name == o.optString("decision") }
+                        ?: continue
+                    if (host.isNotEmpty()) {
+                        add(
+                            SitePermissionRecord(
+                                host = host,
+                                permission = type,
+                                decision = decision,
+                                lastVisitedMs = o.optLong("lastVisitedMs", 0L),
+                                updatedAtMs = o.optLong("updatedAtMs", 0L)
+                            )
+                        )
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    fun saveSitePermissionRecords(records: List<SitePermissionRecord>) {
+        val arr = JSONArray()
+        records.forEach { rec ->
+            val host = SiteSecurityValidator.normalizeAndValidateHost(rec.host)
+            if (host.isEmpty()) return@forEach
+            arr.put(
+                JSONObject()
+                    .put("host", host)
+                    .put("permission", rec.permission.id)
+                    .put("decision", rec.decision.name)
+                    .put("lastVisitedMs", rec.lastVisitedMs)
+                    .put("updatedAtMs", rec.updatedAtMs)
+            )
+        }
+        prefs.edit().putString(KEY_SITE_PERMISSION_RECORDS, arr.toString()).apply()
+    }
+
+    fun loadSiteSettingsPolicy(): SiteSettingsPolicyConfig {
+        val raw = prefs.getString(KEY_SITE_SETTINGS_POLICY, null) ?: return SiteSettingsPolicyConfig()
+        return try {
+            val o = JSONObject(raw)
+            val defaultsObj = o.optJSONObject("permissionDefaults")
+            val permDefaults = SitePermissionType.entries.associateWith { type ->
+                val rawDecision = defaultsObj?.optString(type.id)
+                PermissionDecision.entries.firstOrNull { it.name == rawDecision } ?: type.defaultDecision
+            }
+            val coe = o.optJSONObject("clearOnExit")
+            val clearOnExit = if (coe != null) {
+                ClearDataSelection(
+                    history = coe.optBoolean("history", false),
+                    cache = coe.optBoolean("cache", false),
+                    cookies = coe.optBoolean("cookies", false),
+                    storage = coe.optBoolean("storage", false),
+                    permissions = coe.optBoolean("permissions", false)
+                )
+            } else ClearDataSelection()
+            SiteSettingsPolicyConfig(
+                popupsAllowedDefault = o.optBoolean("popupsAllowedDefault", false),
+                soundAllowedDefault = o.optBoolean("soundAllowedDefault", true),
+                permissionDefaults = permDefaults,
+                autoRemoveUnusedPermissions = o.optBoolean("autoRemoveUnusedPermissions", true),
+                unusedPermissionDays = o.optInt("unusedPermissionDays", 60).coerceIn(7, 365),
+                clearOnExit = clearOnExit,
+                warnSuspiciousDownloads = o.optBoolean("warnSuspiciousDownloads", true)
+            )
+        } catch (_: Exception) {
+            SiteSettingsPolicyConfig()
+        }
+    }
+
+    fun saveSiteSettingsPolicy(policy: SiteSettingsPolicyConfig) {
+        val defaultsObj = JSONObject()
+        policy.permissionDefaults.forEach { (type, decision) ->
+            defaultsObj.put(type.id, decision.name)
+        }
+        val coeObj = JSONObject()
+            .put("history", policy.clearOnExit.history)
+            .put("cache", policy.clearOnExit.cache)
+            .put("cookies", policy.clearOnExit.cookies)
+            .put("storage", policy.clearOnExit.storage)
+            .put("permissions", policy.clearOnExit.permissions)
+        val o = JSONObject()
+            .put("popupsAllowedDefault", policy.popupsAllowedDefault)
+            .put("soundAllowedDefault", policy.soundAllowedDefault)
+            .put("permissionDefaults", defaultsObj)
+            .put("autoRemoveUnusedPermissions", policy.autoRemoveUnusedPermissions)
+            .put("unusedPermissionDays", policy.unusedPermissionDays.coerceIn(7, 365))
+            .put("clearOnExit", coeObj)
+            .put("warnSuspiciousDownloads", policy.warnSuspiciousDownloads)
+        prefs.edit().putString(KEY_SITE_SETTINGS_POLICY, o.toString()).apply()
+    }
+
     fun loadToolbarStyle(): ToolbarStyle {
         val raw = prefs.getString(KEY_TOOLBAR_STYLE, ToolbarStyle.TOP.name)
         return ToolbarStyle.entries.firstOrNull { it.name == raw } ?: ToolbarStyle.TOP
@@ -252,6 +380,15 @@ class BrowserStore(private val context: Context) {
     fun loadUseDynamicColor(): Boolean = prefs.getBoolean(KEY_USE_DYNAMIC_COLOR, true)
     fun saveUseDynamicColor(enabled: Boolean) { prefs.edit().putBoolean(KEY_USE_DYNAMIC_COLOR, enabled).apply() }
 
+    fun loadDynamicBgTintEnabled(): Boolean = prefs.getBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, true)
+    fun saveDynamicBgTintEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, enabled).apply() }
+
+    fun loadDynamicBgTintIntensity(): Float =
+        prefs.getFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, 0.28f).coerceIn(0f, 1f)
+    fun saveDynamicBgTintIntensity(intensity: Float) {
+        prefs.edit().putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, intensity.coerceIn(0f, 1f)).apply()
+    }
+
     fun loadColorPalette(): MaterialColorPalette {
         val raw = prefs.getString(KEY_COLOR_PALETTE, MaterialColorPalette.LAVENDER.name)
         return MaterialColorPalette.entries.firstOrNull { it.name == raw } ?: MaterialColorPalette.LAVENDER
@@ -267,8 +404,324 @@ class BrowserStore(private val context: Context) {
     fun loadJavaScriptEnabled(): Boolean = prefs.getBoolean(KEY_JS_ENABLED, true)
     fun saveJavaScriptEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_JS_ENABLED, enabled).apply() }
 
+    fun loadPrivacyConfig(): PrivacySettingsConfig {
+        val raw = prefs.getString(KEY_PRIVACY_CONFIG, null) ?: return PrivacySettingsConfig()
+        return try {
+            val o = JSONObject(raw)
+            val preset = PrivacyPreset.entries.firstOrNull { it.name == o.optString("preset") }
+                ?: PrivacyPreset.BALANCED
+            val mixed = MixedContentPolicy.entries.firstOrNull { it.name == o.optString("mixedContentPolicy") }
+                ?: MixedContentPolicy.COMPATIBILITY_ONLY
+            val refPolicy = ReferrerPolicyMode.entries.firstOrNull { it.name == o.optString("referrerPolicy") }
+                ?: ReferrerPolicyMode.STRICT_ORIGIN_WHEN_CROSS_ORIGIN
+            val exArr = o.optJSONArray("urlCleanerExceptions")
+            val exceptions = if (exArr != null) {
+                buildSet {
+                    for (i in 0 until exArr.length()) {
+                        exArr.optString(i).trim().lowercase().removePrefix("www.")
+                            .takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            } else emptySet()
+            val ovArr = o.optJSONArray("perSiteOverrides")
+            val overrides = if (ovArr != null) {
+                buildMap {
+                    for (i in 0 until ovArr.length()) {
+                        val so = ovArr.optJSONObject(i) ?: continue
+                        val host = so.optString("host").trim().lowercase().removePrefix("www.")
+                        if (host.isEmpty()) continue
+                        val sitePreset = so.optString("preset").takeIf { it.isNotBlank() }?.let { rawP ->
+                            PrivacyPreset.entries.firstOrNull { it.name == rawP }
+                        }
+                        put(
+                            host,
+                            SitePrivacyOverride(
+                                host = host,
+                                preset = sitePreset,
+                                urlCleanerDisabled = if (so.has("urlCleanerDisabled") && !so.isNull("urlCleanerDisabled")) so.getBoolean("urlCleanerDisabled") else null,
+                                allowThirdPartyCookies = if (so.has("allowThirdPartyCookies") && !so.isNull("allowThirdPartyCookies")) so.getBoolean("allowThirdPartyCookies") else null,
+                                allowHttp = if (so.has("allowHttp") && !so.isNull("allowHttp")) so.getBoolean("allowHttp") else null
+                            )
+                        )
+                    }
+                }
+            } else emptyMap()
+            PrivacySettingsConfig(
+                preset = preset,
+                urlCleanerEnabled = o.optBoolean("urlCleanerEnabled", true),
+                urlCleanerExceptions = exceptions,
+                sendDntSignal = o.optBoolean("sendDntSignal", false),
+                sendGpcSignal = o.optBoolean("sendGpcSignal", true),
+                blockThirdPartyCookies = o.optBoolean("blockThirdPartyCookies", false),
+                mixedContentPolicy = mixed,
+                referrerPolicy = refPolicy,
+                safeBrowsingEnabled = o.optBoolean("safeBrowsingEnabled", true),
+                blockWebViewPermissions = o.optBoolean("blockWebViewPermissions", false),
+                strictSslWarnings = true,
+                perSiteOverrides = overrides
+            )
+        } catch (_: Exception) {
+            PrivacySettingsConfig()
+        }
+    }
+
+    fun savePrivacyConfig(config: PrivacySettingsConfig) {
+        val exArr = JSONArray().apply {
+            config.urlCleanerExceptions.forEach { put(it) }
+        }
+        val ovArr = JSONArray().apply {
+            config.perSiteOverrides.values.forEach { ov ->
+                val so = JSONObject().put("host", ov.host)
+                ov.preset?.let { so.put("preset", it.name) }
+                ov.urlCleanerDisabled?.let { so.put("urlCleanerDisabled", it) }
+                ov.allowThirdPartyCookies?.let { so.put("allowThirdPartyCookies", it) }
+                ov.allowHttp?.let { so.put("allowHttp", it) }
+                put(so)
+            }
+        }
+        val o = JSONObject()
+            .put("preset", config.preset.name)
+            .put("urlCleanerEnabled", config.urlCleanerEnabled)
+            .put("urlCleanerExceptions", exArr)
+            .put("sendDntSignal", config.sendDntSignal)
+            .put("sendGpcSignal", config.sendGpcSignal)
+            .put("blockThirdPartyCookies", config.blockThirdPartyCookies)
+            .put("mixedContentPolicy", config.mixedContentPolicy.name)
+            .put("referrerPolicy", config.referrerPolicy.name)
+            .put("safeBrowsingEnabled", config.safeBrowsingEnabled)
+            .put("blockWebViewPermissions", config.blockWebViewPermissions)
+            .put("perSiteOverrides", ovArr)
+        prefs.edit().putString(KEY_PRIVACY_CONFIG, o.toString()).apply()
+    }
+
     fun loadAdBlockEnabled(): Boolean = prefs.getBoolean(KEY_ADBLOCK_ENABLED, true)
     fun saveAdBlockEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_ADBLOCK_ENABLED, enabled).apply() }
+
+    fun loadAdBlockPreset(): AdBlockPreset {
+        val raw = prefs.getString(KEY_ADBLOCK_PRESET, AdBlockPreset.NORMAL.name)
+        return AdBlockPreset.entries.firstOrNull { it.name == raw } ?: AdBlockPreset.NORMAL
+    }
+
+    fun saveAdBlockPreset(preset: AdBlockPreset) {
+        prefs.edit().putString(KEY_ADBLOCK_PRESET, preset.name).apply()
+    }
+
+    fun loadPreviousAdBlockPreset(): AdBlockPreset? {
+        val raw = prefs.getString(KEY_PREVIOUS_ADBLOCK_PRESET, null) ?: return null
+        return AdBlockPreset.entries.firstOrNull { it.name == raw }
+    }
+
+    fun savePreviousAdBlockPreset(preset: AdBlockPreset?) {
+        prefs.edit().apply {
+            if (preset == null) remove(KEY_PREVIOUS_ADBLOCK_PRESET)
+            else putString(KEY_PREVIOUS_ADBLOCK_PRESET, preset.name)
+        }.apply()
+    }
+
+    fun loadAdBlockCustomConfig(): AdBlockCustomConfig {
+        val raw = prefs.getString(KEY_ADBLOCK_CUSTOM_CONFIG, null) ?: return AdBlockCustomConfig()
+        return parseAdBlockCustomConfig(raw)
+    }
+
+    fun saveAdBlockCustomConfig(config: AdBlockCustomConfig) {
+        prefs.edit().putString(KEY_ADBLOCK_CUSTOM_CONFIG, encodeAdBlockCustomConfig(config).toString()).apply()
+    }
+
+    private fun parseAdBlockCustomConfig(raw: String): AdBlockCustomConfig {
+        return try {
+            val o = JSONObject(raw)
+            val catArr = o.optJSONArray("enabledCategories")
+            val cats = if (catArr != null) {
+                buildSet {
+                    for (i in 0 until catArr.length()) {
+                        val name = catArr.optString(i)
+                        AdBlockSubscriptionCategory.entries.firstOrNull { it.name == name }?.let(::add)
+                    }
+                }
+            } else {
+                AdBlockSubscriptionCategory.defaultCustomCategories()
+            }
+            val allowArr = o.optJSONArray("allowlistRules")
+            val allowList = if (allowArr != null) {
+                buildList(allowArr.length()) {
+                    for (i in 0 until allowArr.length()) {
+                        allowArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            } else emptyList()
+
+            val blockArr = o.optJSONArray("blocklistRules")
+            val blockList = if (blockArr != null) {
+                buildList(blockArr.length()) {
+                    for (i in 0 until blockArr.length()) {
+                        blockArr.optString(i).trim().takeIf { it.isNotEmpty() }?.let(::add)
+                    }
+                }
+            } else emptyList()
+
+            val subsArr = o.optJSONArray("customSubscriptions")
+            val subs = if (subsArr != null) {
+                buildList(subsArr.length()) {
+                    for (i in 0 until subsArr.length()) {
+                        val so = subsArr.optJSONObject(i) ?: continue
+                        val id = so.optString("id").trim()
+                        val name = so.optString("name").trim()
+                        if (id.isEmpty() || name.isEmpty()) continue
+                        add(
+                            AdBlockSubscriptionSource(
+                                id = id,
+                                name = name,
+                                enabled = so.optBoolean("enabled", true),
+                                rulesText = so.optString("rulesText", "")
+                            )
+                        )
+                    }
+                }
+            } else emptyList()
+
+            AdBlockCustomConfig(
+                enabledCategories = cats,
+                allowlistRules = allowList,
+                blocklistRules = blockList,
+                customSubscriptions = subs,
+                cosmeticFilteringEnabled = o.optBoolean("cosmeticFilteringEnabled", true),
+                trackingParamCleaningEnabled = o.optBoolean("trackingParamCleaningEnabled", true),
+                shortenerUnwrapEnabled = o.optBoolean("shortenerUnwrapEnabled", true),
+                antiAdblockDetectionEnabled = o.optBoolean("antiAdblockDetectionEnabled", true),
+                redirectPopupAlertEnabled = o.optBoolean("redirectPopupAlertEnabled", true),
+                autoUpdateSubscriptions = o.optBoolean("autoUpdateSubscriptions", true),
+                lastAutoUpdateCheckMs = o.optLong("lastAutoUpdateCheckMs", 0L)
+            )
+        } catch (_: Exception) {
+            AdBlockCustomConfig()
+        }
+    }
+
+    private fun encodeAdBlockCustomConfig(config: AdBlockCustomConfig): JSONObject {
+        val catArr = JSONArray().apply {
+            config.enabledCategories.forEach { put(it.name) }
+        }
+        val allowArr = JSONArray().apply {
+            config.allowlistRules.forEach { put(it) }
+        }
+        val blockArr = JSONArray().apply {
+            config.blocklistRules.forEach { put(it) }
+        }
+        val subsArr = JSONArray().apply {
+            config.customSubscriptions.forEach { s ->
+                put(
+                    JSONObject()
+                        .put("id", s.id)
+                        .put("name", s.name)
+                        .put("enabled", s.enabled)
+                        .put("rulesText", s.rulesText)
+                )
+            }
+        }
+        return JSONObject()
+            .put("enabledCategories", catArr)
+            .put("allowlistRules", allowArr)
+            .put("blocklistRules", blockArr)
+            .put("customSubscriptions", subsArr)
+            .put("cosmeticFilteringEnabled", config.cosmeticFilteringEnabled)
+            .put("trackingParamCleaningEnabled", config.trackingParamCleaningEnabled)
+            .put("shortenerUnwrapEnabled", config.shortenerUnwrapEnabled)
+            .put("antiAdblockDetectionEnabled", config.antiAdblockDetectionEnabled)
+            .put("redirectPopupAlertEnabled", config.redirectPopupAlertEnabled)
+            .put("autoUpdateSubscriptions", config.autoUpdateSubscriptions)
+            .put("lastAutoUpdateCheckMs", config.lastAutoUpdateCheckMs)
+    }
+
+    fun loadRemoteSubscriptions(): List<AdBlockSubscriptionSource> {
+        val builtIns = FilterSubscriptionManager.defaultBuiltInSubscriptions()
+        val raw = prefs.getString(KEY_ADBLOCK_REMOTE_SUBS, null) ?: return builtIns
+        return try {
+            val arr = JSONArray(raw)
+            val savedById = LinkedHashMap<String, AdBlockSubscriptionSource>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val id = o.optString("id").trim()
+                val name = o.optString("name").trim()
+                if (id.isEmpty() || name.isEmpty()) continue
+                savedById[id] = AdBlockSubscriptionSource(
+                    id = id,
+                    name = name,
+                    enabled = o.optBoolean("enabled", false),
+                    url = o.optString("url", ""),
+                    isBuiltIn = o.optBoolean("isBuiltIn", false),
+                    regionLabel = o.optString("regionLabel", "Custom"),
+                    lastUpdatedMs = o.optLong("lastUpdatedMs", 0L),
+                    previousUpdatedMs = o.optLong("previousUpdatedMs", 0L),
+                    validRuleCount = o.optInt("validRuleCount", 0),
+                    unsupportedRuleCount = o.optInt("unsupportedRuleCount", 0),
+                    duplicateRemovedCount = o.optInt("duplicateRemovedCount", 0),
+                    lastError = o.optString("lastError", "").takeIf { it.isNotBlank() },
+                    hasRollbackSnapshot = o.optBoolean("hasRollbackSnapshot", false)
+                )
+            }
+            val merged = ArrayList<AdBlockSubscriptionSource>(builtIns.size + savedById.size)
+            for (b in builtIns) {
+                val saved = savedById.remove(b.id)
+                merged.add(
+                    if (saved != null) {
+                        b.copy(
+                            enabled = saved.enabled,
+                            lastUpdatedMs = saved.lastUpdatedMs,
+                            previousUpdatedMs = saved.previousUpdatedMs,
+                            validRuleCount = saved.validRuleCount,
+                            unsupportedRuleCount = saved.unsupportedRuleCount,
+                            duplicateRemovedCount = saved.duplicateRemovedCount,
+                            lastError = saved.lastError,
+                            hasRollbackSnapshot = saved.hasRollbackSnapshot
+                        )
+                    } else {
+                        b
+                    }
+                )
+            }
+            savedById.values.filter { !it.isBuiltIn }.forEach { merged.add(it) }
+            merged
+        } catch (_: Exception) {
+            builtIns
+        }
+    }
+
+    fun saveRemoteSubscriptions(subs: List<AdBlockSubscriptionSource>) {
+        val arr = JSONArray()
+        subs.forEach { s ->
+            arr.put(
+                JSONObject()
+                    .put("id", s.id)
+                    .put("name", s.name)
+                    .put("enabled", s.enabled)
+                    .put("url", s.url)
+                    .put("isBuiltIn", s.isBuiltIn)
+                    .put("regionLabel", s.regionLabel)
+                    .put("lastUpdatedMs", s.lastUpdatedMs)
+                    .put("previousUpdatedMs", s.previousUpdatedMs)
+                    .put("validRuleCount", s.validRuleCount)
+                    .put("unsupportedRuleCount", s.unsupportedRuleCount)
+                    .put("duplicateRemovedCount", s.duplicateRemovedCount)
+                    .put("lastError", s.lastError.orEmpty())
+                    .put("hasRollbackSnapshot", s.hasRollbackSnapshot)
+            )
+        }
+        prefs.edit().putString(KEY_ADBLOCK_REMOTE_SUBS, arr.toString()).apply()
+    }
+
+    fun resetAdBlockConfiguration() {
+        saveAdBlockEnabled(true)
+        saveAdBlockPreset(AdBlockPreset.NORMAL)
+        savePreviousAdBlockPreset(null)
+        saveAdBlockCustomConfig(AdBlockCustomConfig())
+        saveCustomFilterDomains(emptyList())
+        saveRemoteSubscriptions(FilterSubscriptionManager.defaultBuiltInSubscriptions())
+        val currentSites = loadSiteConfigs().mapValues { (_, cfg) ->
+            cfg.copy(adBlockEnabled = null)
+        }.filterValues { it.javascriptEnabled != null }
+        saveSiteConfigs(currentSites)
+        saveBlockedAdsCount(0L)
+    }
 
     fun loadBlockedAdsCount(): Long = prefs.getLong(KEY_BLOCKED_ADS_COUNT, 0L)
     fun saveBlockedAdsCount(count: Long) { prefs.edit().putLong(KEY_BLOCKED_ADS_COUNT, count.coerceAtLeast(0L)).apply() }
@@ -388,11 +841,35 @@ class BrowserStore(private val context: Context) {
                 volumeKeysScroll = o.optBoolean("volumeKeysScroll", false),
                 edgeSwipeBackForward = o.optBoolean("edgeSwipeBackForward", false),
                 swipeToSwitchTabs = o.optBoolean("swipeToSwitchTabs", true),
+                searchBarSwipeAction = SearchBarSwipeAction.entries.firstOrNull {
+                    it.name == o.optString("searchBarSwipeAction")
+                } ?: SearchBarSwipeAction.SWITCH_TAB,
                 swipeDownToSearchHome = o.optBoolean("swipeDownToSearchHome", true),
+                searchEnginePillEnabled = o.optBoolean("searchEnginePillEnabled", true),
+                searchEnginePillOrder = o.optJSONArray("searchEnginePillOrder")?.let { arr ->
+                    buildList {
+                        for (i in 0 until arr.length()) {
+                            val name = arr.optString(i)
+                            val engine = SearchEngine.entries.firstOrNull { it.name == name }
+                            if (engine != null && engine !in this) add(engine)
+                        }
+                    }
+                } ?: defaultSearchPillEngines(),
                 longPressToolbarAction = o.optString("longPressToolbarAction", "Tab manager"),
                 keyboardShortcuts = shortcuts,
                 webDebuggingEnabled = o.optBoolean("webDebuggingEnabled", false),
-                warnSslErrors = o.optBoolean("warnSslErrors", true)
+                warnSslErrors = o.optBoolean("warnSslErrors", true),
+                soundSettings = o.optJSONObject("soundSettings")?.let { so ->
+                    SoundSettingsState(
+                        homeSwipeSearchSound = so.optBoolean("homeSwipeSearchSound", true),
+                        downloadCompleteSound = so.optBoolean("downloadCompleteSound", true),
+                        downloadStartSound = so.optBoolean("downloadStartSound", true),
+                        pageSwipeRefreshSound = so.optBoolean("pageSwipeRefreshSound", true),
+                        tabCloseSound = so.optBoolean("tabCloseSound", true),
+                        tabSwipeSound = so.optBoolean("tabSwipeSound", true),
+                        tapSound = so.optBoolean("tapSound", false)
+                    )
+                } ?: SoundSettingsState()
             )
         } catch (_: Exception) {
             ExtraSettingsState()
@@ -435,40 +912,110 @@ class BrowserStore(private val context: Context) {
             .put("volumeKeysScroll", s.volumeKeysScroll)
             .put("edgeSwipeBackForward", s.edgeSwipeBackForward)
             .put("swipeToSwitchTabs", s.swipeToSwitchTabs)
+            .put("searchBarSwipeAction", s.searchBarSwipeAction.name)
             .put("swipeDownToSearchHome", s.swipeDownToSearchHome)
+            .put("searchEnginePillEnabled", s.searchEnginePillEnabled)
+            .put("searchEnginePillOrder", org.json.JSONArray(s.searchEnginePillOrder.map { it.name }))
             .put("longPressToolbarAction", s.longPressToolbarAction)
             .put("keyboardShortcuts", scObj)
             .put("webDebuggingEnabled", s.webDebuggingEnabled)
             .put("warnSslErrors", s.warnSslErrors)
+            .put(
+                "soundSettings",
+                JSONObject()
+                    .put("homeSwipeSearchSound", s.soundSettings.homeSwipeSearchSound)
+                    .put("downloadCompleteSound", s.soundSettings.downloadCompleteSound)
+                    .put("downloadStartSound", s.soundSettings.downloadStartSound)
+                    .put("pageSwipeRefreshSound", s.soundSettings.pageSwipeRefreshSound)
+                    .put("tabCloseSound", s.soundSettings.tabCloseSound)
+                    .put("tabSwipeSound", s.soundSettings.tabSwipeSound)
+                    .put("tapSound", s.soundSettings.tapSound)
+            )
         prefs.edit().putString(KEY_EXTRA_SETTINGS, o.toString()).apply()
     }
 
-    fun loadCredentials(): List<SavedCredential> {
-        val raw = prefs.getString(KEY_CREDENTIALS, null) ?: return emptyList()
-        return parseJsonList(raw) { o ->
-            SavedCredential(
-                id = o.getString("id"),
-                host = o.optString("host"),
-                username = o.optString("username"),
-                password = o.optString("password"),
-                updatedAtMs = o.optLong("updatedAtMs", 0L)
+    var lastVaultStatus: VaultStatus = VaultStatus.EMPTY
+        private set
+    var lastVaultError: String? = null
+        private set
+
+    private fun vaultAliasForProfile(profileId: String): String =
+        "breeze_pw_vault_${profileId.ifBlank { BrowserProfile.PERSONAL.id }}"
+
+    private fun vaultCryptoForActiveProfile(): AndroidKeystoreVaultCrypto =
+        AndroidKeystoreVaultCrypto(vaultAliasForProfile(activeProfile.id))
+
+    fun loadCredentialsWithStatus(): VaultLoadResult {
+        return try {
+            val result = CredentialVaultCodec.loadAndMigrate(
+                encryptedRaw = prefs.getString(KEY_CREDENTIALS_ENC, null),
+                legacyPlaintextRaw = prefs.getString(KEY_CREDENTIALS, null),
+                crypto = vaultCryptoForActiveProfile(),
+                writeEncrypted = { cipher ->
+                    prefs.edit().putString(KEY_CREDENTIALS_ENC, cipher).commit()
+                },
+                readBackEncrypted = {
+                    prefs.getString(KEY_CREDENTIALS_ENC, null)
+                },
+                removeLegacy = {
+                    prefs.edit().remove(KEY_CREDENTIALS).commit()
+                }
+            )
+            lastVaultStatus = result.status
+            lastVaultError = result.errorMessage
+            result
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError("Vault", "Failed loading credentials vault on startup", err)
+            lastVaultStatus = VaultStatus.MIGRATION_FAILED
+            lastVaultError = err.message ?: "Unable to access device keystore"
+            VaultLoadResult(
+                credentials = emptyList(),
+                status = VaultStatus.MIGRATION_FAILED,
+                errorMessage = lastVaultError
             )
         }
     }
 
-    fun saveCredentials(items: List<SavedCredential>) {
-        val arr = JSONArray()
-        items.forEach { c ->
-            arr.put(
-                JSONObject()
-                    .put("id", c.id)
-                    .put("host", c.host)
-                    .put("username", c.username)
-                    .put("password", c.password)
-                    .put("updatedAtMs", c.updatedAtMs)
-            )
+    fun loadCredentials(): List<SavedCredential> = loadCredentialsWithStatus().credentials
+
+    fun saveCredentials(items: List<SavedCredential>): VaultStatus {
+        val status = CredentialVaultCodec.saveEncrypted(
+            items = items,
+            crypto = vaultCryptoForActiveProfile(),
+            writeEncrypted = { cipher ->
+                prefs.edit().putString(KEY_CREDENTIALS_ENC, cipher).commit()
+            },
+            readBackEncrypted = {
+                prefs.getString(KEY_CREDENTIALS_ENC, null)
+            }
+        )
+        if (status == VaultStatus.ENCRYPTED || status == VaultStatus.EMPTY) {
+            if (prefs.contains(KEY_CREDENTIALS)) {
+                prefs.edit().remove(KEY_CREDENTIALS).commit()
+            }
+            lastVaultError = null
+        } else if (status == VaultStatus.KEY_INVALIDATED) {
+            lastVaultError = "Device security key invalidated. Reset vault key to save passwords."
+        } else {
+            lastVaultError = "Could not verify encrypted password write."
         }
-        prefs.edit().putString(KEY_CREDENTIALS, arr.toString()).apply()
+        lastVaultStatus = status
+        return status
+    }
+
+    fun resetInvalidatedCredentialVault(): Boolean {
+        val recreated = vaultCryptoForActiveProfile().recreateKey()
+        if (!recreated) return false
+        prefs.edit().remove(KEY_CREDENTIALS_ENC).remove(KEY_CREDENTIALS).commit()
+        lastVaultStatus = VaultStatus.EMPTY
+        lastVaultError = null
+        return true
+    }
+
+    fun loadLastCleanupMs(): Long = prefs.getLong(KEY_LAST_CLEANUP_MS, 0L)
+
+    fun saveLastCleanupMs(timestampMs: Long) {
+        prefs.edit().putLong(KEY_LAST_CLEANUP_MS, timestampMs).apply()
     }
 
     fun loadUserScripts(): List<UserScriptEntry> {
@@ -528,6 +1075,8 @@ class BrowserStore(private val context: Context) {
                 .put("searchEngine", loadSearchEngine().name)
                 .put("themeMode", loadThemeMode().name)
                 .put("useDynamicColor", loadUseDynamicColor())
+                .put("dynamicBgTintEnabled", loadDynamicBgTintEnabled())
+                .put("dynamicBgTintIntensity", loadDynamicBgTintIntensity().toDouble())
                 .put("colorPalette", loadColorPalette().name)
                 .put("forceDarkWeb", loadForceDarkWeb())
                 .put("httpsOnlyMode", loadHttpsOnlyMode())
@@ -600,6 +1149,10 @@ class BrowserStore(private val context: Context) {
 
         if (BackupCategory.AD_BLOCKER_RULES in selectedCategories) {
             root.put("customFilters", JSONArray(prefs.getString(KEY_CUSTOM_FILTERS, "[]") ?: "[]"))
+            root.put("adBlockPreset", loadAdBlockPreset().name)
+            loadPreviousAdBlockPreset()?.let { root.put("previousAdBlockPreset", it.name) }
+            root.put("adBlockCustomConfig", encodeAdBlockCustomConfig(loadAdBlockCustomConfig()))
+            root.put("adBlockRemoteSubs", JSONArray(prefs.getString(KEY_ADBLOCK_REMOTE_SUBS, "[]") ?: "[]"))
         }
 
         if (BackupCategory.SITE_RULES in selectedCategories) {
@@ -630,7 +1183,9 @@ class BrowserStore(private val context: Context) {
                 if (root.has("tabs")) add(BackupCategory.TABS)
                 if (root.has("tabGroups")) add(BackupCategory.TAB_GROUPS)
                 if (root.has("archivedTabs") || root.has("archivedGroups")) add(BackupCategory.ARCHIVED_TABS)
-                if (root.has("customFilters")) add(BackupCategory.AD_BLOCKER_RULES)
+                if (root.has("customFilters") || root.has("adBlockPreset") || root.has("adBlockCustomConfig")) {
+                    add(BackupCategory.AD_BLOCKER_RULES)
+                }
                 if (root.has("siteConfigs") || root.has("blockedSites") || root.has("dataSaverDisabledSites")) {
                     add(BackupCategory.SITE_RULES)
                 }
@@ -664,6 +1219,8 @@ class BrowserStore(private val context: Context) {
                 root.optString("searchEngine").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_SEARCH_ENGINE, it) }
                 root.optString("themeMode").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_THEME_MODE, it) }
                 if (root.has("useDynamicColor")) editor.putBoolean(KEY_USE_DYNAMIC_COLOR, root.getBoolean("useDynamicColor"))
+                if (root.has("dynamicBgTintEnabled")) editor.putBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, root.getBoolean("dynamicBgTintEnabled"))
+                if (root.has("dynamicBgTintIntensity")) editor.putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, root.optDouble("dynamicBgTintIntensity", 0.28).toFloat().coerceIn(0f, 1f))
                 root.optString("colorPalette").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_COLOR_PALETTE, it) }
                 if (root.has("forceDarkWeb")) editor.putBoolean(KEY_FORCE_DARK_WEB, root.getBoolean("forceDarkWeb"))
                 if (root.has("httpsOnlyMode")) editor.putBoolean(KEY_HTTPS_ONLY, root.getBoolean("httpsOnlyMode"))
@@ -683,6 +1240,22 @@ class BrowserStore(private val context: Context) {
 
             if (BackupCategory.AD_BLOCKER_RULES in selectedCategories) {
                 root.optJSONArray("customFilters")?.let { editor.putString(KEY_CUSTOM_FILTERS, it.toString()) }
+                root.optString("adBlockPreset").takeIf { it.isNotBlank() }?.let { rawPreset ->
+                    if (AdBlockPreset.entries.any { it.name == rawPreset }) {
+                        editor.putString(KEY_ADBLOCK_PRESET, rawPreset)
+                    }
+                }
+                root.optString("previousAdBlockPreset").takeIf { it.isNotBlank() }?.let { rawPrev ->
+                    if (AdBlockPreset.entries.any { it.name == rawPrev }) {
+                        editor.putString(KEY_PREVIOUS_ADBLOCK_PRESET, rawPrev)
+                    }
+                }
+                root.optJSONObject("adBlockCustomConfig")?.let {
+                    editor.putString(KEY_ADBLOCK_CUSTOM_CONFIG, it.toString())
+                }
+                root.optJSONArray("adBlockRemoteSubs")?.let {
+                    editor.putString(KEY_ADBLOCK_REMOTE_SUBS, it.toString())
+                }
             }
 
             if (BackupCategory.SITE_RULES in selectedCategories) {
@@ -822,9 +1395,21 @@ class BrowserStore(private val context: Context) {
                     val obj = arr.getJSONObject(i)
                     val host = obj.optString("host").lowercase().trim()
                     if (host.isEmpty()) continue
-                    val js = if (obj.has("js") && !obj.isNull("js")) obj.getBoolean("js") else null
-                    val ab = if (obj.has("ab") && !obj.isNull("ab")) obj.getBoolean("ab") else null
-                    put(host, SiteConfig(host = host, javascriptEnabled = js, adBlockEnabled = ab))
+                    put(
+                        host,
+                        SiteConfig(
+                            host = host,
+                            javascriptEnabled = if (obj.has("js") && !obj.isNull("js")) obj.getBoolean("js") else null,
+                            adBlockEnabled = if (obj.has("ab") && !obj.isNull("ab")) obj.getBoolean("ab") else null,
+                            popupsAllowed = if (obj.has("popups") && !obj.isNull("popups")) obj.getBoolean("popups") else null,
+                            soundAllowed = if (obj.has("sound") && !obj.isNull("sound")) obj.getBoolean("sound") else null,
+                            autoDownloadsAllowed = if (obj.has("autoDl") && !obj.isNull("autoDl")) obj.getBoolean("autoDl") else null,
+                            desktopSite = if (obj.has("desktop") && !obj.isNull("desktop")) obj.getBoolean("desktop") else null,
+                            thirdPartyCookiesAllowed = if (obj.has("cookies3p") && !obj.isNull("cookies3p")) obj.getBoolean("cookies3p") else null,
+                            externalAppsAllowed = if (obj.has("extApps") && !obj.isNull("extApps")) obj.getBoolean("extApps") else null,
+                            lastVisitedMs = obj.optLong("lastVisitedMs", 0L)
+                        )
+                    )
                 }
             }
         } catch (_: Exception) {
@@ -838,6 +1423,13 @@ class BrowserStore(private val context: Context) {
             val obj = JSONObject().put("host", cfg.host)
             if (cfg.javascriptEnabled != null) obj.put("js", cfg.javascriptEnabled)
             if (cfg.adBlockEnabled != null) obj.put("ab", cfg.adBlockEnabled)
+            if (cfg.popupsAllowed != null) obj.put("popups", cfg.popupsAllowed)
+            if (cfg.soundAllowed != null) obj.put("sound", cfg.soundAllowed)
+            if (cfg.autoDownloadsAllowed != null) obj.put("autoDl", cfg.autoDownloadsAllowed)
+            if (cfg.desktopSite != null) obj.put("desktop", cfg.desktopSite)
+            if (cfg.thirdPartyCookiesAllowed != null) obj.put("cookies3p", cfg.thirdPartyCookiesAllowed)
+            if (cfg.externalAppsAllowed != null) obj.put("extApps", cfg.externalAppsAllowed)
+            if (cfg.lastVisitedMs > 0L) obj.put("lastVisitedMs", cfg.lastVisitedMs)
             arr.put(obj)
         }
         prefs.edit().putString(KEY_SITE_CONFIGS, arr.toString()).apply()
@@ -875,16 +1467,9 @@ class BrowserStore(private val context: Context) {
     }
     fun saveTabViewMode(mode: TabViewMode) { prefs.edit().putString(KEY_TAB_VIEW_MODE, mode.name).apply() }
 
-    fun loadTabSwitcherStyle(): TabSwitcherStyle {
-        val raw = globalPrefs.getString(KEY_TAB_SWITCHER_STYLE, null)
-            ?: prefs.getString(KEY_TAB_SWITCHER_STYLE, null)?.also { legacy ->
-                globalPrefs.edit().putString(KEY_TAB_SWITCHER_STYLE, legacy).apply()
-            }
-            ?: TabSwitcherStyle.CLASSIC.name
-        return TabSwitcherStyle.entries.firstOrNull { it.name == raw } ?: TabSwitcherStyle.CLASSIC
-    }
+    fun loadTabSwitcherStyle(): TabSwitcherStyle = TabSwitcherStyle.RECENT_STYLE
     fun saveTabSwitcherStyle(style: TabSwitcherStyle) {
-        globalPrefs.edit().putString(KEY_TAB_SWITCHER_STYLE, style.name).apply()
+        globalPrefs.edit().putString(KEY_TAB_SWITCHER_STYLE, TabSwitcherStyle.RECENT_STYLE.name).apply()
     }
 
     fun loadDownloadsViewMode(): DownloadsViewMode {
@@ -1107,7 +1692,8 @@ class BrowserStore(private val context: Context) {
                 customParts = obj.optInt("customParts", 8),
                 retryLimit = obj.optInt("retryLimit", 3),
                 speedLimitKBps = obj.optInt("speedLimitKBps", 0),
-                fileExt = obj.optString("fileExt", "")
+                fileExt = obj.optString("fileExt", ""),
+                referer = obj.optString("referer", "")
             )
         }
     }
@@ -1138,6 +1724,7 @@ class BrowserStore(private val context: Context) {
                     .put("retryLimit", item.retryLimit)
                     .put("speedLimitKBps", item.speedLimitKBps)
                     .put("fileExt", item.fileExt)
+                    .put("referer", item.referer)
             )
         }
         prefs.edit().putString(KEY_DOWNLOADS, array.toString()).apply()
@@ -1169,7 +1756,8 @@ class BrowserStore(private val context: Context) {
                 favoritesLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("favoritesLayout") } ?: TileLayoutStyle.ROUND,
                 favoritesColored = o.optBoolean("favoritesColored", false),
                 favoriteIconStyle = FavoriteIconStyle.entries.firstOrNull { it.name == o.optString("favoriteIconStyle") } ?: FavoriteIconStyle.GENERIC_TEXT,
-                showRecentActivity = o.optBoolean("showRecentActivity", true)
+                showRecentActivity = o.optBoolean("showRecentActivity", true),
+                showThemeAndEditPill = o.optBoolean("showThemeAndEditPill", true)
             )
         } catch (_: Exception) { HomeCustomizationState() }
     }
@@ -1192,6 +1780,7 @@ class BrowserStore(private val context: Context) {
             .put("favoritesColored", s.favoritesColored)
             .put("favoriteIconStyle", s.favoriteIconStyle.name)
             .put("showRecentActivity", s.showRecentActivity)
+            .put("showThemeAndEditPill", s.showThemeAndEditPill)
         prefs.edit().putString(KEY_HOME_CUSTOM, o.toString()).apply()
     }
 
@@ -1235,7 +1824,15 @@ class BrowserStore(private val context: Context) {
             } else SideWindowCustomizationState().topShortcuts
             val layout = SideWindowShortcutLayout.entries.firstOrNull { it.name == o.optString("shortcutLayout") }
                 ?: SideWindowShortcutLayout.MATERIAL
-            SideWindowCustomizationState(hiddenOptions = hidden, topShortcuts = shortcuts, shortcutLayout = layout)
+            val heightPct = o.optDouble("windowHeightPercent", 0.65).toFloat().coerceIn(0f, 1f)
+            val bottomOffsetPct = o.optDouble("bottomOffsetPercent", 0.0).toFloat().coerceIn(0f, 1f)
+            SideWindowCustomizationState(
+                hiddenOptions = hidden,
+                topShortcuts = shortcuts,
+                shortcutLayout = layout,
+                windowHeightPercent = heightPct,
+                bottomOffsetPercent = bottomOffsetPct
+            )
         } catch (_: Exception) { SideWindowCustomizationState() }
     }
 
@@ -1246,6 +1843,8 @@ class BrowserStore(private val context: Context) {
             .put("hiddenOptions", hArr)
             .put("topShortcuts", scArr)
             .put("shortcutLayout", s.shortcutLayout.name)
+            .put("windowHeightPercent", s.windowHeightPercent.coerceIn(0f, 1f).toDouble())
+            .put("bottomOffsetPercent", s.bottomOffsetPercent.coerceIn(0f, 1f).toDouble())
         prefs.edit().putString(KEY_SIDE_WINDOW_CUSTOM, o.toString()).apply()
     }
 
@@ -1259,7 +1858,10 @@ class BrowserStore(private val context: Context) {
                 showDownloadIcon = o.optBoolean("showDownloadIcon", false),
                 showBackForwardIcons = o.optBoolean("showBackForwardIcons", false),
                 showSaveIcon = o.optBoolean("showSaveIcon", false),
-                showHistoryIcon = o.optBoolean("showHistoryIcon", false)
+                showHistoryIcon = o.optBoolean("showHistoryIcon", false),
+                showNewTabIcon = o.optBoolean("showNewTabIcon", false),
+                showReloadIcon = o.optBoolean("showReloadIcon", false),
+                showFavoriteIcon = o.optBoolean("showFavoriteIcon", false)
             )
         } catch (_: Exception) { ToolbarCustomizationState() }
     }
@@ -1272,6 +1874,9 @@ class BrowserStore(private val context: Context) {
             .put("showBackForwardIcons", s.showBackForwardIcons)
             .put("showSaveIcon", s.showSaveIcon)
             .put("showHistoryIcon", s.showHistoryIcon)
+            .put("showNewTabIcon", s.showNewTabIcon)
+            .put("showReloadIcon", s.showReloadIcon)
+            .put("showFavoriteIcon", s.showFavoriteIcon)
         prefs.edit().putString(KEY_TOOLBAR_CUSTOM, o.toString()).apply()
     }
 
@@ -1349,15 +1954,24 @@ class BrowserStore(private val context: Context) {
         const val KEY_OPEN_TABS = "open_tabs"
         const val KEY_ACTIVE_TAB_ID = "active_tab_id"
         const val KEY_SITE_PERMISSIONS = "site_permissions"
+        const val KEY_SITE_PERMISSION_RECORDS = "site_permission_records_v3"
+        const val KEY_SITE_SETTINGS_POLICY = "site_settings_policy_v3"
         const val KEY_TOOLBAR_STYLE = "toolbar_style"
         const val KEY_SEARCH_ENGINE = "search_engine"
         const val KEY_THEME_MODE = "theme_mode"
         const val KEY_USE_DYNAMIC_COLOR = "use_dynamic_color"
+        const val KEY_DYNAMIC_BG_TINT_ENABLED = "dynamic_bg_tint_enabled"
+        const val KEY_DYNAMIC_BG_TINT_INTENSITY = "dynamic_bg_tint_intensity"
         const val KEY_COLOR_PALETTE = "color_palette"
         const val KEY_FORCE_DARK_WEB = "force_dark_web"
         const val KEY_HTTPS_ONLY = "https_only_mode"
         const val KEY_JS_ENABLED = "javascript_enabled"
+        const val KEY_PRIVACY_CONFIG = "privacy_settings_config"
         const val KEY_ADBLOCK_ENABLED = "adblock_enabled"
+        const val KEY_ADBLOCK_PRESET = "adblock_preset"
+        const val KEY_PREVIOUS_ADBLOCK_PRESET = "previous_adblock_preset"
+        const val KEY_ADBLOCK_CUSTOM_CONFIG = "adblock_custom_config"
+        const val KEY_ADBLOCK_REMOTE_SUBS = "adblock_remote_subscriptions"
         const val KEY_BLOCKED_ADS_COUNT = "blocked_ads_count"
         const val KEY_DOWNLOAD_SETTINGS = "download_settings"
         const val KEY_EXTRA_SETTINGS = "extra_settings"
@@ -1368,6 +1982,8 @@ class BrowserStore(private val context: Context) {
         const val KEY_BLOCKED_SITES = "blocked_open_sites"
         const val KEY_DATASAVER_DISABLED_SITES = "datasaver_disabled_sites"
         const val KEY_CREDENTIALS = "saved_credentials"
+        const val KEY_CREDENTIALS_ENC = "saved_credentials_v2_enc"
+        const val KEY_LAST_CLEANUP_MS = "last_privacy_cleanup_ms"
         const val KEY_USER_SCRIPTS = "user_scripts"
         const val KEY_CUSTOM_FILTERS = "custom_filter_domains"
         const val KEY_SITE_CONFIGS = "site_configs"

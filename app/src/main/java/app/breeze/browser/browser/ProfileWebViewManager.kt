@@ -21,63 +21,94 @@ import org.json.JSONObject
 object ProfileWebViewManager {
 
     private const val FALLBACK_COOKIE_PREFS = "breeze_profile_cookies_fallback"
+    const val PRIVATE_PROFILE_ID = "breeze_private_session"
+    private const val PRIVATE_WEBKIT_NAME = "breeze_profile_private_session"
 
     fun isMultiProfileSupported(): Boolean {
         return try {
             WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         }
     }
 
-    private fun webkitProfileName(profileId: String): String {
+    private fun webkitProfileName(profileId: String, isIncognito: Boolean = false): String {
+        if (isIncognito || profileId == PRIVATE_PROFILE_ID) return PRIVATE_WEBKIT_NAME
         val sanitized = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "default" }
         return if (sanitized == "personal") Profile.DEFAULT_PROFILE_NAME else "breeze_profile_$sanitized"
     }
 
-    fun getOrCreateProfile(profileId: String): Profile? {
+    fun getOrCreateProfile(profileId: String, isIncognito: Boolean = false): Profile? {
         if (!isMultiProfileSupported()) return null
         return try {
-            ProfileStore.getInstance().getOrCreateProfile(webkitProfileName(profileId))
-        } catch (_: Exception) {
+            ProfileStore.getInstance().getOrCreateProfile(webkitProfileName(profileId, isIncognito))
+        } catch (_: Throwable) {
             null
         }
     }
 
-    fun attachProfile(webView: WebView, profileId: String) {
+    fun attachProfile(webView: WebView, profileId: String, isIncognito: Boolean = false) {
         if (!isMultiProfileSupported()) return
         try {
-            val targetName = webkitProfileName(profileId)
+            val targetName = webkitProfileName(profileId, isIncognito)
             WebViewCompat.setProfile(webView, targetName)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             // Fall back silently if system WebView rejected profile assignment.
         }
     }
 
-    fun cookieManagerFor(profileId: String): CookieManager {
-        return getOrCreateProfile(profileId)?.let {
+    fun cookieManagerFor(profileId: String, isIncognito: Boolean = false): CookieManager {
+        return getOrCreateProfile(profileId, isIncognito)?.let {
             try {
                 it.cookieManager
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 CookieManager.getInstance()
             }
         } ?: CookieManager.getInstance()
     }
 
-    fun webStorageFor(profileId: String): WebStorage {
-        return getOrCreateProfile(profileId)?.let {
+    fun webStorageFor(profileId: String, isIncognito: Boolean = false): WebStorage {
+        return getOrCreateProfile(profileId, isIncognito)?.let {
             try {
                 it.webStorage
-            } catch (_: Exception) {
+            } catch (_: Throwable) {
                 WebStorage.getInstance()
             }
         } ?: WebStorage.getInstance()
     }
 
+    /**
+     * Tears down the isolated private-session Chromium Profile when MULTI_PROFILE is supported.
+     * Returns true if isolated profile data was deleted, false if the device WebView shares the
+     * default storage jar (caller should report this limitation honestly without wiping normal data).
+     */
+    fun deletePrivateSessionData(): Boolean {
+        if (!isMultiProfileSupported()) return false
+        return try {
+            val store = ProfileStore.getInstance()
+            if (store.allProfileNames.contains(PRIVATE_WEBKIT_NAME)) {
+                store.deleteProfile(PRIVATE_WEBKIT_NAME)
+            }
+            true
+        } catch (_: Throwable) {
+            // Fallback best-effort clear on the private profile instance itself.
+            try {
+                getOrCreateProfile(PRIVATE_PROFILE_ID, isIncognito = true)?.let { p ->
+                    p.cookieManager.removeAllCookies(null)
+                    p.cookieManager.flush()
+                    p.webStorage.deleteAllData()
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
     fun deleteProfileData(context: Context, profileId: String) {
         if (isMultiProfileSupported()) {
             try {
-                val name = webkitProfileName(profileId)
+                val name = webkitProfileName(profileId, isIncognito = false)
                 if (name != Profile.DEFAULT_PROFILE_NAME) {
                     ProfileStore.getInstance().deleteProfile(name)
                 } else {

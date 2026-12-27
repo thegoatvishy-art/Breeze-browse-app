@@ -19,3 +19,6 @@
 -keep class app.breeze.browser.browser.**$PasswordJsBridge {
     <methods>;
 }
+-keep class app.breeze.browser.browser.**$BreezeAdBlockBridge {
+    <methods>;
+}

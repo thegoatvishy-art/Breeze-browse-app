@@ -19,6 +19,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -78,7 +79,11 @@ fun SiteAvatar(
 
     val label = UrlUtils.monogram(title, url)
     val accent = favoriteAccentColor(title, url)
-    val bgColor = if (colored) accent.copy(alpha = 0.22f) else MaterialTheme.colorScheme.secondaryContainer
+    val bgColor = if (colored) {
+        lerp(MaterialTheme.colorScheme.surfaceContainerHigh, accent, 0.20f)
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
     val textColor = if (colored) accent else MaterialTheme.colorScheme.onSecondaryContainer
 
     Box(

@@ -1,7 +1,13 @@
 package app.breeze.browser.ui.components
 
 import android.content.res.Configuration
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -44,18 +50,28 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.RadioButton
+import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -85,6 +101,7 @@ fun ChromeStyleOverflowMenu(
     isBookmarked: Boolean,
     desktopMode: Boolean,
     isFullScreen: Boolean,
+    isReaderModeActive: Boolean = false,
     builtInVideoPlayerEnabled: Boolean = true,
     dataSaverEnabled: Boolean,
     adBlockerEnabled: Boolean,
@@ -110,26 +127,73 @@ fun ChromeStyleOverflowMenu(
     onOpenProfileSwitcher: () -> Unit,
     anchorAtBottom: Boolean = false
 ) {
-    if (!expanded) return
-
     val shortcuts = customization.topShortcuts.take(8)
     val visibleOptions = SideWindowOption.entries.filter { it !in customization.hiddenOptions }
 
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val density = LocalDensity.current
     val scrimInteraction = remember { MutableInteractionSource() }
     val cardInteraction = remember { MutableInteractionSource() }
+    val progress = remember { Animatable(0f) }
+    var keepInTree by remember { mutableStateOf(expanded) }
+    var allowScrimDismiss by remember { mutableStateOf(false) }
+    var openedAtMs by remember { mutableLongStateOf(0L) }
 
-    BackHandler(onBack = onDismiss)
+    LaunchedEffect(expanded) {
+        if (expanded) {
+            keepInTree = true
+            allowScrimDismiss = false
+            openedAtMs = SystemClock.elapsedRealtime()
+            progress.animateTo(
+                targetValue = 1f,
+                animationSpec = spring(
+                    dampingRatio = 0.82f,
+                    stiffness = 380f
+                )
+            )
+            allowScrimDismiss = true
+        } else {
+            allowScrimDismiss = false
+            progress.animateTo(
+                targetValue = 0f,
+                animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)
+            )
+            keepInTree = false
+        }
+    }
+
+    BackHandler(enabled = expanded, onBack = onDismiss)
+
+    if (!expanded && !keepInTree) return
+
+    val heightFraction = customization.windowHeightPercent.coerceIn(0f, 1f)
+    val bottomOffsetFraction = customization.bottomOffsetPercent.coerceIn(0f, 1f)
+    // Anchor open/close strictly to the actual three-dot button corner (TopEnd for top bar, BottomEnd for bottom/split bar).
+    val originY = if (anchorAtBottom) {
+        (1f - bottomOffsetFraction * 0.35f).coerceIn(0.65f, 1f)
+    } else {
+        (bottomOffsetFraction * 0.35f).coerceIn(0f, 0.35f)
+    }
+    val slideShiftXPx = with(density) { 26.dp.toPx() }
+    val slideShiftYPx = with(density) { (if (anchorAtBottom) 24.dp else -24.dp).toPx() }
+
+    val animValue = progress.value.coerceIn(0f, 1.06f)
+    val clampedAlpha = (animValue * 1.35f).coerceIn(0f, 1f)
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.30f))
+            .background(Color.Black.copy(alpha = 0.30f * animValue.coerceIn(0f, 1f)))
             .clickable(
                 interactionSource = scrimInteraction,
                 indication = null,
-                onClick = onDismiss
+                onClick = {
+                    val elapsed = SystemClock.elapsedRealtime() - openedAtMs
+                    if (expanded && allowScrimDismiss && progress.value >= 0.7f && elapsed >= 350L) {
+                        onDismiss()
+                    }
+                }
             )
     ) {
         BoxWithConstraints(
@@ -137,31 +201,25 @@ fun ChromeStyleOverflowMenu(
                 .fillMaxSize()
                 .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
         ) {
-            val topPad = when {
-                isLandscape -> 4.dp
-                anchorAtBottom -> 12.dp
-                else -> 52.dp
-            }
-            val bottomPad = when {
-                isLandscape -> 4.dp
-                anchorAtBottom -> 52.dp
-                else -> 12.dp
-            }
-            val maxCardHeight = (maxHeight - topPad - bottomPad)
-                .coerceAtLeast(180.dp)
-                .coerceAtMost(580.dp)
+            val edgePad = if (isLandscape) 6.dp else 8.dp
+            val usableHeight = (maxHeight - edgePad * 2).coerceAtLeast(220.dp)
+            val halfHeight = (usableHeight * 0.5f).coerceAtLeast(180.dp)
+            val cardHeight = (halfHeight + (usableHeight - halfHeight) * heightFraction)
+                .coerceIn(180.dp, usableHeight)
+            val maxTravel = (usableHeight - cardHeight).coerceAtLeast(0.dp)
+            val edgeOffset = edgePad + maxTravel * bottomOffsetFraction
             val cardWidth = minOf(316.dp, (maxWidth - 16.dp).coerceAtLeast(240.dp))
-            val alignment = when {
-                isLandscape -> Alignment.TopEnd
-                anchorAtBottom -> Alignment.BottomEnd
-                else -> Alignment.TopEnd
-            }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(start = 8.dp, end = 8.dp, top = topPad, bottom = bottomPad),
-                contentAlignment = alignment
+                    .padding(
+                        start = 8.dp,
+                        end = 8.dp,
+                        top = if (anchorAtBottom) 0.dp else edgeOffset,
+                        bottom = if (anchorAtBottom) edgeOffset else 0.dp
+                    ),
+                contentAlignment = if (anchorAtBottom) Alignment.BottomEnd else Alignment.TopEnd
             ) {
                 Surface(
                     shape = RoundedCornerShape(28.dp),
@@ -169,15 +227,25 @@ fun ChromeStyleOverflowMenu(
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     shadowElevation = 10.dp,
                     modifier = Modifier
+                        .graphicsLayer {
+                            val s = 0.30f + (0.70f * animValue)
+                            val inv = (1f - animValue).coerceIn(0f, 1f)
+                            scaleX = s
+                            scaleY = s
+                            alpha = clampedAlpha
+                            translationX = inv * slideShiftXPx
+                            translationY = inv * slideShiftYPx
+                            transformOrigin = TransformOrigin(0.94f, originY)
+                        }
                         .width(cardWidth)
-                        .heightIn(max = maxCardHeight)
+                        .height(cardHeight)
                         .clickable(
                             interactionSource = cardInteraction,
                             indication = null,
                             onClick = {}
                         )
                 ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.fillMaxSize()) {
                     // Header with active profile badge + close
                     Row(
                         modifier = Modifier
@@ -283,8 +351,21 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.SHARE -> !isHome
                                     else -> true
                                 }
+                                val isToggleOption = when (option) {
+                                    SideWindowOption.DESKTOP_MODE,
+                                    SideWindowOption.DARK_LIGHT_MODE,
+                                    SideWindowOption.READER_MODE,
+                                    SideWindowOption.FULL_SCREEN,
+                                    SideWindowOption.BUILT_IN_VIDEO_PLAYER,
+                                    SideWindowOption.DATA_SAVER,
+                                    SideWindowOption.AD_BLOCKER,
+                                    SideWindowOption.BLOCK_SITE_OPENING,
+                                    SideWindowOption.DISABLE_DATA_SAVER_SITE -> true
+                                    else -> false
+                                }
                                 val isChecked = when (option) {
                                     SideWindowOption.FULL_SCREEN -> isFullScreen
+                                    SideWindowOption.READER_MODE -> isReaderModeActive
                                     SideWindowOption.BUILT_IN_VIDEO_PLAYER -> builtInVideoPlayerEnabled
                                     SideWindowOption.DATA_SAVER -> dataSaverEnabled
                                     SideWindowOption.AD_BLOCKER -> adBlockerEnabled
@@ -296,7 +377,6 @@ fun ChromeStyleOverflowMenu(
                                 }
                                 val trailingBadge = when (option) {
                                     SideWindowOption.TEXT_SIZE -> "$textZoomPercent%"
-                                    SideWindowOption.BUILT_IN_VIDEO_PLAYER -> if (builtInVideoPlayerEnabled) "On" else "Off"
                                     SideWindowOption.AD_BLOCKER -> if (blockedAdsCount > 0L) "$blockedAdsCount" else null
                                     SideWindowOption.DARK_LIGHT_MODE -> if (isDarkTheme) "Dark" else "Light"
                                     else -> null
@@ -305,6 +385,7 @@ fun ChromeStyleOverflowMenu(
                                 SideWindowOptionRow(
                                     option = option,
                                     enabled = enabled,
+                                    isToggleOption = isToggleOption,
                                     checked = isChecked,
                                     trailingBadge = trailingBadge,
                                     onClick = {
@@ -409,10 +490,10 @@ fun ChromeStyleOverflowMenu(
                         }
                     }
                 }
-                }
             }
         }
     }
+}
 }
 
 private fun shortcutTileShape(layout: SideWindowShortcutLayout): Shape = when (layout) {
@@ -576,6 +657,7 @@ private fun SideWindowShortcutTile(
 private fun SideWindowOptionRow(
     option: SideWindowOption,
     enabled: Boolean,
+    isToggleOption: Boolean = false,
     checked: Boolean,
     trailingBadge: String?,
     onClick: () -> Unit
@@ -586,7 +668,7 @@ private fun SideWindowOptionRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
@@ -606,7 +688,19 @@ private fun SideWindowOptionRow(
                 color = MaterialTheme.colorScheme.primary
             )
         }
-        if (checked) {
+        if (isToggleOption) {
+            RadioButton(
+                selected = checked,
+                onClick = null,
+                enabled = enabled,
+                colors = RadioButtonDefaults.colors(
+                    selectedColor = MaterialTheme.colorScheme.primary,
+                    unselectedColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                    disabledSelectedColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.38f),
+                    disabledUnselectedColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.28f)
+                )
+            )
+        } else if (checked) {
             Icon(
                 imageVector = Icons.Rounded.Check,
                 contentDescription = "Enabled",

@@ -23,8 +23,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -124,10 +130,11 @@ fun ProfileAvatarBadge(
                 .background(accent.copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center
         ) {
+            val avatarBitmap = customBitmap
             when {
-                customBitmap != null -> {
+                avatarBitmap != null -> {
                     Image(
-                        bitmap = customBitmap!!.asImageBitmap(),
+                        bitmap = avatarBitmap.asImageBitmap(),
                         contentDescription = "${profile.label} profile picture",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
@@ -378,14 +385,33 @@ fun ProfileEditorDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(28.dp),
-            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        androidx.compose.foundation.layout.BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 24.dp)
-                .heightIn(max = 680.dp)
+                .fillMaxSize()
+                .windowInsetsPadding(
+                    androidx.compose.foundation.layout.WindowInsets.systemBars
+                        .union(androidx.compose.foundation.layout.WindowInsets.displayCutout)
+                ),
+            contentAlignment = Alignment.Center
         ) {
+            val isLandscape = maxWidth > maxHeight
+            val dialogModifier = if (isLandscape) {
+                Modifier
+                    .widthIn(max = 380.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 12.dp)
+                    .heightIn(max = (maxHeight - 24.dp).coerceAtLeast(220.dp))
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 24.dp)
+                    .heightIn(max = 680.dp)
+            }
+            Surface(
+                shape = RoundedCornerShape(if (isLandscape) 24.dp else 28.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = dialogModifier
+            ) {
             Column(modifier = Modifier.fillMaxWidth()) {
                 // Header
                 Row(
@@ -433,9 +459,9 @@ fun ProfileEditorDialog(
                             ),
                         contentAlignment = Alignment.Center
                     ) {
-                        if (previewBgBitmap != null) {
+                        previewBgBitmap?.let { bgBmp ->
                             Image(
-                                bitmap = previewBgBitmap!!.asImageBitmap(),
+                                bitmap = bgBmp.asImageBitmap(),
                                 contentDescription = "Wallpaper preview",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
@@ -737,6 +763,7 @@ fun ProfileEditorDialog(
                     }
                 }
             }
+        }
         }
     }
 

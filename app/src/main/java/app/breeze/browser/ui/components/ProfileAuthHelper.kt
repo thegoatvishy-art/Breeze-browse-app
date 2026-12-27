@@ -27,9 +27,59 @@ object ProfileAuthHelper {
         return null
     }
 
+    private fun resolveKeyguardManager(context: Context): KeyguardManager? {
+        val candidates = listOfNotNull(
+            findActivity(context),
+            context,
+            context.applicationContext
+        )
+        for (c in candidates) {
+            val km = try {
+                c.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+            } catch (_: Throwable) {
+                null
+            }
+            if (km != null) return km
+        }
+        return null
+    }
+
     fun isDeviceSecure(context: Context): Boolean {
-        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager ?: return false
-        return km.isDeviceSecure
+        val km = resolveKeyguardManager(context)
+        if (km != null) {
+            try {
+                if (km.isDeviceSecure) return true
+            } catch (_: Throwable) {
+            }
+            try {
+                if (km.isKeyguardSecure) return true
+            } catch (_: Throwable) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bm = try {
+                (findActivity(context) ?: context.applicationContext ?: context)
+                    .getSystemService(Context.BIOMETRIC_SERVICE) as? BiometricManager
+            } catch (_: Throwable) {
+                null
+            }
+            if (bm != null) {
+                try {
+                    val result = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        bm.canAuthenticate(
+                            BiometricManager.Authenticators.BIOMETRIC_WEAK or
+                                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                        )
+                    } else {
+                        @Suppress("DEPRECATION")
+                        bm.canAuthenticate()
+                    }
+                    if (result == BiometricManager.BIOMETRIC_SUCCESS) return true
+                } catch (_: Throwable) {
+                }
+            }
+        }
+        return false
     }
 
     fun authenticate(
@@ -40,7 +90,20 @@ object ProfileAuthHelper {
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
-        if (!isDeviceSecure(context)) {
+        val secureDetected = isDeviceSecure(context)
+        if (!secureDetected) {
+            // Double-check whether a Keyguard confirmation intent is actually available on quirky OEM ROMs
+            val km = resolveKeyguardManager(context)
+            @Suppress("DEPRECATION")
+            val probeIntent = try {
+                km?.createConfirmDeviceCredentialIntent(title, subtitle)
+            } catch (_: Throwable) {
+                null
+            }
+            if (probeIntent != null) {
+                onLaunchLegacyIntent(probeIntent)
+                return
+            }
             onError("No phone PIN, pattern, or fingerprint is set up on this device.")
             return
         }
@@ -48,7 +111,7 @@ object ProfileAuthHelper {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             val activity = findActivity(context)
             if (activity == null) {
-                onError("Unable to show unlock prompt.")
+                launchKeyguardConfirm(context, title, subtitle, onLaunchLegacyIntent, onError)
                 return
             }
             try {
@@ -58,7 +121,7 @@ object ProfileAuthHelper {
 
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     builder.setAllowedAuthenticators(
-                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                        BiometricManager.Authenticators.BIOMETRIC_WEAK or
                             BiometricManager.Authenticators.DEVICE_CREDENTIAL
                     )
                 } else {
@@ -79,6 +142,13 @@ object ProfileAuthHelper {
 
                         override fun onAuthenticationError(errorCode: Int, errString: CharSequence?) {
                             val msg = errString?.toString().orEmpty()
+                            if (errorCode == BiometricPrompt.BIOMETRIC_ERROR_NO_BIOMETRICS ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_NOT_PRESENT ||
+                                errorCode == BiometricPrompt.BIOMETRIC_ERROR_HW_UNAVAILABLE
+                            ) {
+                                launchKeyguardConfirm(context, title, subtitle, onLaunchLegacyIntent, onError)
+                                return
+                            }
                             if (errorCode != BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED &&
                                 errorCode != BiometricPrompt.BIOMETRIC_ERROR_CANCELED
                             ) {
@@ -91,7 +161,7 @@ object ProfileAuthHelper {
                         }
                     }
                 )
-            } catch (e: Exception) {
+            } catch (_: Throwable) {
                 // Fallback to Keyguard intent if BiometricPrompt fails on a specific OEM build
                 launchKeyguardConfirm(context, title, subtitle, onLaunchLegacyIntent, onError)
             }
@@ -108,8 +178,12 @@ object ProfileAuthHelper {
         onLaunchLegacyIntent: (Intent) -> Unit,
         onError: (String) -> Unit
     ) {
-        val km = context.getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
-        val intent = km?.createConfirmDeviceCredentialIntent(title, subtitle)
+        val km = resolveKeyguardManager(context)
+        val intent = try {
+            km?.createConfirmDeviceCredentialIntent(title, subtitle)
+        } catch (_: Throwable) {
+            null
+        }
         if (intent != null) {
             onLaunchLegacyIntent(intent)
         } else {

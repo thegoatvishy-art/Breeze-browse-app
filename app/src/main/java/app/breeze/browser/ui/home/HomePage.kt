@@ -4,6 +4,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.text.format.DateFormat
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -74,12 +75,15 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -88,10 +92,13 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import app.breeze.browser.R
 import app.breeze.browser.browser.UrlUtils
+import app.breeze.browser.data.BreezeSoundEffects
+import app.breeze.browser.data.BreezeSoundEvent
 import app.breeze.browser.data.FavoriteIconStyle
 import app.breeze.browser.data.FavoriteSite
 import app.breeze.browser.data.HistoryItem
@@ -102,8 +109,10 @@ import app.breeze.browser.data.ProfileMediaHelper
 import app.breeze.browser.data.SearchEngine
 import app.breeze.browser.data.TileLayoutStyle
 import app.breeze.browser.ui.components.BreezeIcons
+import app.breeze.browser.ui.components.BreezeLogoMark
 import app.breeze.browser.ui.components.SearchEngineSelectorButton
 import app.breeze.browser.ui.components.SiteAvatar
+import androidx.compose.foundation.BorderStroke
 
 /**
  * Custom Breeze Browser Home Page:
@@ -153,6 +162,7 @@ fun HomePage(
     onSeeAllHistoryClick: () -> Unit,
     availableUpdateVersion: String? = null,
     onUpdatePillClick: () -> Unit = {},
+    onOpenSearchOverlay: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val configuration = LocalConfiguration.current
@@ -170,21 +180,28 @@ fun HomePage(
     }
 
     val listState = rememberLazyListState()
+    val context = LocalContext.current
+    val density = LocalDensity.current
+    val haptics = LocalHapticFeedback.current
+    val triggerPx = with(density) { 84.dp.toPx() }
+    val maxPullPx = with(density) { 148.dp.toPx() }
     var rawPullDown by remember { mutableFloatStateOf(0f) }
+    var thresholdLatched by remember { mutableStateOf(false) }
     val animatedPullOffset by animateFloatAsState(
-        targetValue = rawPullDown.coerceIn(0f, 150f),
+        targetValue = rawPullDown.coerceIn(0f, maxPullPx),
         animationSpec = spring(
-            dampingRatio = Spring.DampingRatioMediumBouncy,
+            dampingRatio = 0.72f,
             stiffness = Spring.StiffnessMediumLow
         ),
         label = "home_pull_down"
     )
-    val swipeDownConnection = remember(listState, swipeDownToSearchEnabled) {
+    val swipeDownConnection = remember(listState, swipeDownToSearchEnabled, triggerPx, maxPullPx) {
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (available.y < 0f && rawPullDown > 0f && source == NestedScrollSource.UserInput) {
                     val consume = minOf(rawPullDown, -available.y)
                     rawPullDown = (rawPullDown - consume).coerceAtLeast(0f)
+                    if (rawPullDown < triggerPx) thresholdLatched = false
                     return Offset(0f, -consume)
                 }
                 return Offset.Zero
@@ -198,19 +215,45 @@ fun HomePage(
                 if (!swipeDownToSearchEnabled) return Offset.Zero
                 val atTop = listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset == 0
                 if (atTop && available.y > 0f && source == NestedScrollSource.UserInput) {
-                    rawPullDown = (rawPullDown + available.y * 0.72f).coerceAtMost(150f)
-                    if (rawPullDown >= 110f) {
-                        rawPullDown = 0f
-                        onSwipeDownToSearch()
+                    val resistance = 0.56f * (1f - (rawPullDown / maxPullPx).coerceIn(0f, 0.85f))
+                    val nextPull = (rawPullDown + available.y * resistance).coerceAtMost(maxPullPx)
+                    rawPullDown = nextPull
+                    if (nextPull >= triggerPx && !thresholdLatched) {
+                        thresholdLatched = true
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    } else if (nextPull < triggerPx && thresholdLatched) {
+                        thresholdLatched = false
                     }
                     return Offset(0f, available.y)
                 }
                 return Offset.Zero
             }
 
-            override suspend fun onPostFling(consumed: androidx.compose.ui.unit.Velocity, available: androidx.compose.ui.unit.Velocity): androidx.compose.ui.unit.Velocity {
-                rawPullDown = 0f
-                return androidx.compose.ui.unit.Velocity.Zero
+            override suspend fun onPreFling(available: Velocity): Velocity {
+                if (rawPullDown > 0f) {
+                    val shouldTrigger = rawPullDown >= triggerPx
+                    rawPullDown = 0f
+                    thresholdLatched = false
+                    if (shouldTrigger) {
+                        BreezeSoundEffects.play(context, BreezeSoundEvent.HOME_SWIPE_SEARCH)
+                        onSwipeDownToSearch()
+                    }
+                    return available
+                }
+                return Velocity.Zero
+            }
+
+            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
+                if (rawPullDown > 0f) {
+                    val shouldTrigger = rawPullDown >= triggerPx
+                    rawPullDown = 0f
+                    thresholdLatched = false
+                    if (shouldTrigger) {
+                        BreezeSoundEffects.play(context, BreezeSoundEvent.HOME_SWIPE_SEARCH)
+                        onSwipeDownToSearch()
+                    }
+                }
+                return Velocity.Zero
             }
         }
     }
@@ -218,7 +261,7 @@ fun HomePage(
     val isShortcutsColored = homeCustomization.shortcutsColored || homeCustomization.shortcutsLayout == TileLayoutStyle.COLORED
     val isFavoritesColored = homeCustomization.favoritesColored || homeCustomization.favoritesLayout == TileLayoutStyle.COLORED
     val bgTarget = remember(isIncognito, profileKey, wallpaperPath, wallpaperPreset) {
-        Triple(if (isIncognito) "incognito" else profileKey, wallpaperPath, wallpaperPreset)
+        listOf(if (isIncognito) "incognito" else profileKey, wallpaperPath, wallpaperPreset)
     }
 
     Box(
@@ -230,10 +273,14 @@ fun HomePage(
     ) {
         Crossfade(
             targetState = bgTarget,
-            animationSpec = tween(durationMillis = 260),
+            animationSpec = tween(durationMillis = 220),
             label = "profile_bg_crossfade",
             modifier = Modifier.fillMaxSize()
-        ) { (key, path, preset) ->
+        ) { target ->
+            val key = target[0]
+            val path = target[1]
+            val preset = target[2]
+            val darkSurface = isDarkTheme
             val incognitoBg = key == "incognito"
             val decodedBitmap by produceState<Bitmap?>(initialValue = null, path, incognitoBg) {
                 value = null
@@ -245,69 +292,155 @@ fun HomePage(
                 if (incognitoBg) emptyList()
                 else PROFILE_WALLPAPER_PRESETS.firstOrNull { it.id == preset }?.colors.orEmpty()
             }
+            val bgColor = MaterialTheme.colorScheme.background
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .then(
-                        if (presetColors.size >= 2 && decodedBitmap == null) {
-                            Modifier.background(Brush.verticalGradient(presetColors.map { Color(it) }))
-                        } else {
-                            Modifier.background(MaterialTheme.colorScheme.background)
+                        when {
+                            preset == "monochrome" && decodedBitmap == null && !darkSurface -> {
+                                Modifier.background(
+                                    Brush.verticalGradient(
+                                        0f to Color(0xFFFFFFFF),
+                                        0.5f to Color(0xFFF3F4F6),
+                                        1f to Color(0xFFE5E7EB)
+                                    )
+                                )
+                            }
+                            preset == "monochrome" && decodedBitmap == null && darkSurface -> {
+                                Modifier.background(
+                                    Brush.verticalGradient(
+                                        0f to Color(0xFF0A0A0A),
+                                        0.5f to Color(0xFF1C1C1E),
+                                        1f to Color(0xFF050505)
+                                    )
+                                )
+                            }
+                            presetColors.size >= 2 && decodedBitmap == null && !darkSurface -> {
+                                // Light theme: blend smoothly from pure white top through a very airy tint back to pure white bottom
+                                val midTint = androidx.compose.ui.graphics.lerp(
+                                    Color.White,
+                                    Color(presetColors[1]),
+                                    0.07f
+                                )
+                                Modifier.background(
+                                    Brush.verticalGradient(
+                                        0f to bgColor,
+                                        0.28f to androidx.compose.ui.graphics.lerp(bgColor, midTint, 0.7f),
+                                        0.55f to midTint,
+                                        0.85f to androidx.compose.ui.graphics.lerp(bgColor, midTint, 0.55f),
+                                        1f to bgColor
+                                    )
+                                )
+                            }
+                            presetColors.size >= 2 && decodedBitmap == null -> {
+                                Modifier.background(Brush.verticalGradient(presetColors.map { Color(it) }))
+                            }
+                            else -> Modifier.background(bgColor)
                         }
                     )
             ) {
-                if (decodedBitmap != null) {
+                decodedBitmap?.let { bmp ->
                     Image(
-                        bitmap = decodedBitmap!!.asImageBitmap(),
+                        bitmap = bmp.asImageBitmap(),
                         contentDescription = "Profile background wallpaper",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                if (decodedBitmap != null || presetColors.size >= 2) {
+                if (decodedBitmap != null) {
+                    if (!darkSurface) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(
+                                    Brush.verticalGradient(
+                                        0f to bgColor,
+                                        0.2f to bgColor.copy(alpha = 0.72f),
+                                        0.55f to bgColor.copy(alpha = 0.58f),
+                                        0.85f to bgColor.copy(alpha = 0.78f),
+                                        1f to bgColor
+                                    )
+                                )
+                        )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(bgColor.copy(alpha = 0.36f))
+                        )
+                    }
+                } else if (presetColors.size >= 2 && darkSurface) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
-                            .background(
-                                MaterialTheme.colorScheme.background.copy(
-                                    alpha = if (decodedBitmap != null) 0.36f else 0.18f
-                                )
-                            )
+                            .background(bgColor.copy(alpha = 0.18f))
                     )
                 }
             }
         }
         // Animated pull-down search pill peeking down from the top edge
-        if (animatedPullOffset > 6f) {
-            val fraction = (animatedPullOffset / 110f).coerceIn(0f, 1f)
+        val pullFraction = (animatedPullOffset / triggerPx).coerceIn(0f, 1.25f)
+        val clampedPullFraction = pullFraction.coerceIn(0f, 1f)
+        val isReadyToSearch = pullFraction >= 1f
+        val pullPillContainerColor by animateColorAsState(
+            targetValue = if (isReadyToSearch) {
+                MaterialTheme.colorScheme.primaryContainer
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerHigh
+            },
+            animationSpec = tween(160),
+            label = "pull_pill_bg"
+        )
+        val pullPillContentColor by animateColorAsState(
+            targetValue = if (isReadyToSearch) {
+                MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            animationSpec = tween(160),
+            label = "pull_pill_fg"
+        )
+        val readyScaleBoost by animateFloatAsState(
+            targetValue = if (isReadyToSearch) 1.04f else 1f,
+            animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
+            label = "pull_pill_pop"
+        )
+        if (animatedPullOffset > 2f) {
+            val topRevealPx = with(density) { 18.dp.toPx() }
             Surface(
                 shape = CircleShape,
-                color = MaterialTheme.colorScheme.primaryContainer,
-                shadowElevation = 4.dp,
+                color = pullPillContainerColor,
+                shadowElevation = if (isReadyToSearch) 8.dp else 3.dp,
                 modifier = Modifier
-                    .padding(top = 12.dp)
+                    .padding(top = 8.dp)
                     .graphicsLayer {
-                        translationY = (animatedPullOffset * 0.5f) - 24f
-                        alpha = fraction
-                        scaleX = 0.8f + (0.2f * fraction)
-                        scaleY = 0.8f + (0.2f * fraction)
+                        translationY = (animatedPullOffset * 0.44f) - topRevealPx
+                        alpha = clampedPullFraction
+                        val scale = (0.76f + (0.24f * clampedPullFraction)) * readyScaleBoost
+                        scaleX = scale
+                        scaleY = scale
                     }
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.Search,
                         contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                        modifier = Modifier.size(18.dp)
+                        tint = pullPillContentColor,
+                        modifier = Modifier
+                            .size(18.dp)
+                            .graphicsLayer {
+                                rotationZ = -22f + (22f * clampedPullFraction)
+                            }
                     )
                     Text(
-                        text = if (fraction >= 0.9f) "Release to search" else "Pull to search",
+                        text = if (isReadyToSearch) "Release to search" else "Pull down to search",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                        color = pullPillContentColor
                     )
                 }
             }
@@ -322,14 +455,16 @@ fun HomePage(
                         .padding(start = 18.dp, top = 14.dp)
                 )
             }
-            HomeTopActionIcons(
-                isDarkTheme = isDarkTheme,
-                onToggleTheme = onToggleTheme,
-                onOpenCustomization = onOpenHomeCustomization,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(end = 14.dp, top = 10.dp)
-            )
+            if (homeCustomization.showThemeAndEditPill) {
+                HomeTopActionIcons(
+                    isDarkTheme = isDarkTheme,
+                    onToggleTheme = onToggleTheme,
+                    onOpenCustomization = onOpenHomeCustomization,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = 14.dp, top = 10.dp)
+                )
+            }
         }
 
         LazyColumn(
@@ -346,7 +481,10 @@ fun HomePage(
                         .widthIn(max = maxContentWidth)
                 }
                 ).graphicsLayer {
-                    translationY = animatedPullOffset * 0.85f
+                    translationY = animatedPullOffset * 0.78f
+                    val pageScale = 1f - (clampedPullFraction * 0.014f)
+                    scaleX = pageScale
+                    scaleY = pageScale
                 },
             contentPadding = if (isLandscape) {
                 PaddingValues(horizontal = 16.dp, vertical = 12.dp)
@@ -356,7 +494,7 @@ fun HomePage(
             verticalArrangement = Arrangement.spacedBy(if (isLandscape) 16.dp else 24.dp)
         ) {
             // Portrait top bar row: Date & Time (left) and Theme + Customization icons (right)
-            if (!isLandscape) {
+            if (!isLandscape && (homeCustomization.showDateTime || homeCustomization.showThemeAndEditPill)) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -368,11 +506,13 @@ fun HomePage(
                         } else {
                             Spacer(modifier = Modifier.width(1.dp))
                         }
-                        HomeTopActionIcons(
-                            isDarkTheme = isDarkTheme,
-                            onToggleTheme = onToggleTheme,
-                            onOpenCustomization = onOpenHomeCustomization
-                        )
+                        if (homeCustomization.showThemeAndEditPill) {
+                            HomeTopActionIcons(
+                                isDarkTheme = isDarkTheme,
+                                onToggleTheme = onToggleTheme,
+                                onOpenCustomization = onOpenHomeCustomization
+                            )
+                        }
                     }
                 }
             }
@@ -392,27 +532,20 @@ fun HomePage(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     if (isIncognito) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_incognito),
-                            contentDescription = "Incognito",
-                            tint = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(36.dp)
+                        BreezeLogoMark(
+                            size = 54.dp,
+                            isIncognito = true,
+                            animated = false,
+                            withBadge = false
                         )
-                        Spacer(modifier = Modifier.height(6.dp))
+                        Spacer(modifier = Modifier.height(8.dp))
                     } else if (!homeCustomization.hideAppIcon) {
-                        Box(
-                            modifier = Modifier
-                                .size(44.dp)
-                                .clip(RoundedCornerShape(14.dp))
-                                .background(MaterialTheme.colorScheme.primaryContainer),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = "B",
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                        }
+                        BreezeLogoMark(
+                            size = 54.dp,
+                            isIncognito = false,
+                            animated = false,
+                            withBadge = false
+                        )
                         Spacer(modifier = Modifier.height(8.dp))
                     }
                     if (!homeCustomization.hideAppName || isIncognito) {
@@ -440,13 +573,15 @@ fun HomePage(
                             selectedEngine = selectedEngine,
                             customSearchName = customSearchName,
                             isIncognito = isIncognito,
+                            isDarkTheme = isDarkTheme,
                             showMicIcon = homeCustomization.showMicIcon,
                             showLensIcon = homeCustomization.showLensIcon,
                             focusToken = focusSearchToken,
                             onSelectEngine = onSelectEngine,
                             onSubmitSearch = onSubmitSearch,
                             onMicClick = onMicClick,
-                            onLensClick = onLensClick
+                            onLensClick = onLensClick,
+                            onOpenSearchOverlay = onOpenSearchOverlay
                         )
                     }
                 }
@@ -461,6 +596,8 @@ fun HomePage(
                         shortcuts = homeCustomization.enabledShortcuts,
                         layoutStyle = homeCustomization.shortcutsLayout,
                         colored = isShortcutsColored,
+                        isIncognito = isIncognito,
+                        isDarkTheme = isDarkTheme,
                         onShortcutClick = { id ->
                             when (id) {
                                 HomeShortcutId.DOWNLOADS -> onDownloadsClick()
@@ -495,6 +632,7 @@ fun HomePage(
                         columns = favoriteColumns,
                         layoutStyle = homeCustomization.favoritesLayout,
                         colored = isFavoritesColored,
+                        isDarkTheme = isDarkTheme,
                         showFavicon = homeCustomization.favoriteIconStyle == FavoriteIconStyle.WEBSITE_ICON,
                         onFavoriteClick = onFavoriteClick,
                         onAddClick = onAddFavoriteClick,
@@ -657,13 +795,15 @@ private fun HomeSearchBar(
     selectedEngine: SearchEngine,
     customSearchName: String = "",
     isIncognito: Boolean,
+    isDarkTheme: Boolean = true,
     showMicIcon: Boolean,
     showLensIcon: Boolean,
     focusToken: Int,
     onSelectEngine: (SearchEngine) -> Unit,
     onSubmitSearch: (String) -> Unit,
     onMicClick: () -> Unit,
-    onLensClick: () -> Unit
+    onLensClick: () -> Unit,
+    onOpenSearchOverlay: (() -> Unit)? = null
 ) {
     var query by remember { mutableStateOf("") }
     val focusRequester = remember { FocusRequester() }
@@ -671,21 +811,42 @@ private fun HomeSearchBar(
 
     LaunchedEffect(focusToken) {
         if (focusToken > 0) {
-            focusRequester.requestFocus()
-            keyboardController?.show()
+            if (onOpenSearchOverlay != null) {
+                onOpenSearchOverlay()
+            } else {
+                runCatching { focusRequester.requestFocus() }
+                keyboardController?.show()
+            }
         }
+    }
+
+    val barColor = if (isDarkTheme) {
+        MaterialTheme.colorScheme.surfaceContainerHigh
+    } else {
+        Color.White
+    }
+    val barBorder = if (isDarkTheme) {
+        BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+    } else {
+        BorderStroke(1.dp, Color.Black.copy(alpha = 0.08f))
     }
 
     Surface(
         shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        color = barColor,
+        shadowElevation = if (isDarkTheme) 4.dp else 8.dp,
+        border = barBorder,
         modifier = Modifier
             .fillMaxWidth()
             .height(54.dp)
             .clip(CircleShape)
             .clickable {
-                focusRequester.requestFocus()
-                keyboardController?.show()
+                if (onOpenSearchOverlay != null) {
+                    onOpenSearchOverlay()
+                } else {
+                    runCatching { focusRequester.requestFocus() }
+                    keyboardController?.show()
+                }
             }
     ) {
         Row(
@@ -704,45 +865,59 @@ private fun HomeSearchBar(
                 modifier = Modifier.weight(1f),
                 contentAlignment = Alignment.CenterStart
             ) {
-                BasicTextField(
-                    value = query,
-                    onValueChange = { query = it },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = MaterialTheme.colorScheme.onSurface,
-                        fontSize = 16.sp
-                    ),
-                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Go
-                    ),
-                    keyboardActions = KeyboardActions(
-                        onGo = {
-                            if (query.isNotBlank()) {
-                                onSubmitSearch(query.trim())
-                                query = ""
+                if (onOpenSearchOverlay != null) {
+                    Text(
+                        text = if (isIncognito) {
+                            "Search privately with ${selectedEngine.label}"
+                        } else {
+                            "Search or type URL"
+                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                } else {
+                    BasicTextField(
+                        value = query,
+                        onValueChange = { query = it },
+                        singleLine = true,
+                        textStyle = TextStyle(
+                            color = MaterialTheme.colorScheme.onSurface,
+                            fontSize = 16.sp
+                        ),
+                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Go
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onGo = {
+                                if (query.isNotBlank()) {
+                                    onSubmitSearch(query.trim())
+                                    query = ""
+                                }
                             }
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focusRequester),
+                        decorationBox = { inner ->
+                            if (query.isEmpty()) {
+                                Text(
+                                    text = if (isIncognito) {
+                                        "Search privately with ${selectedEngine.label}"
+                                    } else {
+                                        "Search or type URL"
+                                    },
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    style = MaterialTheme.typography.bodyLarge
+                                )
+                            }
+                            inner()
                         }
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .focusRequester(focusRequester),
-                    decorationBox = { inner ->
-                        if (query.isEmpty()) {
-                            Text(
-                                text = if (isIncognito) {
-                                    "Search privately with ${selectedEngine.label}"
-                                } else {
-                                    "Search or type URL"
-                                },
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                style = MaterialTheme.typography.bodyLarge
-                            )
-                        }
-                        inner()
-                    }
-                )
+                    )
+                }
             }
             if (showMicIcon) {
                 Box(
@@ -785,7 +960,7 @@ private fun HomeSearchBar(
                             onSubmitSearch(query.trim())
                             query = ""
                         } else {
-                            focusRequester.requestFocus()
+                            runCatching { focusRequester.requestFocus() }
                             keyboardController?.show()
                         }
                     },
@@ -824,6 +999,8 @@ private fun ShortcutsRow(
     shortcuts: List<HomeShortcutId>,
     layoutStyle: TileLayoutStyle,
     colored: Boolean,
+    isIncognito: Boolean,
+    isDarkTheme: Boolean = true,
     onShortcutClick: (HomeShortcutId) -> Unit
 ) {
     val rows = shortcuts.chunked(5)
@@ -841,6 +1018,8 @@ private fun ShortcutsRow(
                         id = id,
                         layoutStyle = layoutStyle,
                         colored = colored,
+                        isIncognito = isIncognito,
+                        isDarkTheme = isDarkTheme,
                         onClick = { onShortcutClick(id) },
                         modifier = Modifier.weight(1f)
                     )
@@ -860,16 +1039,29 @@ private fun ShortcutItem(
     id: HomeShortcutId,
     layoutStyle: TileLayoutStyle,
     colored: Boolean,
+    isIncognito: Boolean,
+    isDarkTheme: Boolean = true,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val isNormalSwitch = id == HomeShortcutId.INCOGNITO && isIncognito
+    val displayLabel = if (isNormalSwitch) "Normal" else id.label
+    val accent = if (isNormalSwitch) Color(0xFF4285F4) else shortcutAccentColor(id)
     val containerColor = when {
         layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
-        colored -> shortcutAccentColor(id).copy(alpha = 0.22f)
+        colored && !isDarkTheme -> Color.White
+        colored -> MaterialTheme.colorScheme.surfaceContainerHigh
+        !isDarkTheme -> Color.White
         else -> MaterialTheme.colorScheme.secondaryContainer
     }
+    val badgeBorder = when {
+        layoutStyle == TileLayoutStyle.NONE -> null
+        colored -> BorderStroke(1.dp, accent.copy(alpha = if (isDarkTheme) 0.55f else 0.35f))
+        !isDarkTheme -> BorderStroke(0.75.dp, Color.Black.copy(alpha = 0.08f))
+        else -> BorderStroke(0.5.dp, Color.White.copy(alpha = 0.12f))
+    }
     val iconTint = when {
-        colored -> shortcutAccentColor(id)
+        colored -> accent
         else -> MaterialTheme.colorScheme.onSecondaryContainer
     }
     val shape = tileShapeForStyle(layoutStyle)
@@ -882,74 +1074,80 @@ private fun ShortcutItem(
             .padding(vertical = 8.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
+        Surface(
+            shape = shape,
+            color = containerColor,
+            shadowElevation = if (layoutStyle == TileLayoutStyle.NONE) 0.dp else if (isDarkTheme) 2.dp else 5.dp,
+            border = badgeBorder,
             modifier = Modifier
                 .width(badgeWidth)
                 .height(44.dp)
-                .clip(shape)
-                .background(containerColor),
-            contentAlignment = Alignment.Center
         ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
             when (id) {
                 HomeShortcutId.DOWNLOADS -> Icon(
                     painter = painterResource(R.drawable.ic_download),
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
                 HomeShortcutId.VIDEO_PLAYER -> Icon(
                     imageVector = BreezeIcons.Video,
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(21.dp)
                 )
                 HomeShortcutId.SETTINGS -> Icon(
                     imageVector = Icons.Rounded.Settings,
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
                 HomeShortcutId.BOOKMARKS -> Icon(
                     painter = painterResource(R.drawable.ic_bookmark_border),
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
                 HomeShortcutId.HISTORY -> Icon(
                     painter = painterResource(R.drawable.ic_history),
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
                 HomeShortcutId.INCOGNITO -> Icon(
-                    painter = painterResource(R.drawable.ic_incognito),
-                    contentDescription = id.label,
+                    painter = painterResource(if (isNormalSwitch) R.drawable.ic_globe else R.drawable.ic_incognito),
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
                 HomeShortcutId.SAVED_PAGES -> Icon(
                     imageVector = BreezeIcons.SaveOffline,
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(21.dp)
                 )
                 HomeShortcutId.AD_BLOCKER -> Icon(
                     imageVector = BreezeIcons.Shield,
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(21.dp)
                 )
                 HomeShortcutId.NEW_TAB -> Icon(
                     imageVector = Icons.Rounded.Add,
-                    contentDescription = id.label,
+                    contentDescription = displayLabel,
                     tint = iconTint,
                     modifier = Modifier.size(22.dp)
                 )
             }
+            }
         }
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = id.label,
+            text = displayLabel,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurface,
             maxLines = 1,
@@ -971,6 +1169,7 @@ private fun FavoritesGrid(
     columns: Int,
     layoutStyle: TileLayoutStyle,
     colored: Boolean,
+    isDarkTheme: Boolean = true,
     showFavicon: Boolean,
     onFavoriteClick: (FavoriteSite) -> Unit,
     onAddClick: () -> Unit,
@@ -983,11 +1182,22 @@ private fun FavoritesGrid(
         add(GridEntry.AddButton)
     }
     val rows = entries.chunked(columns)
-    val cardBg = if (layoutStyle == TileLayoutStyle.NONE) Color.Transparent else MaterialTheme.colorScheme.surfaceContainer
+    val cardBg = when {
+        layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
+        !isDarkTheme -> Color.White
+        else -> MaterialTheme.colorScheme.surfaceContainer
+    }
+    val cardBorder = when {
+        layoutStyle == TileLayoutStyle.NONE -> null
+        !isDarkTheme -> BorderStroke(0.8.dp, Color.Black.copy(alpha = 0.10f))
+        else -> BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    }
 
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = cardBg,
+        shadowElevation = if (layoutStyle == TileLayoutStyle.NONE) 0.dp else if (isDarkTheme) 3.dp else 7.dp,
+        border = cardBorder,
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(
@@ -1223,42 +1433,54 @@ private fun HomeTopActionIcons(
     onOpenCustomization: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
+    Surface(
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        border = androidx.compose.foundation.BorderStroke(
+            0.75.dp,
+            MaterialTheme.colorScheme.outlineVariant
+        ),
+        shadowElevation = 2.dp,
+        modifier = modifier
     ) {
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
+        Row(
             modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onToggleTheme)
+                .height(32.dp)
+                .padding(horizontal = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .size(width = 32.dp, height = 32.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onToggleTheme),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
                     imageVector = BreezeIcons.DarkMode,
                     contentDescription = if (isDarkTheme) "Switch to light theme" else "Switch to dark theme",
-                    tint = if (isDarkTheme) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(21.dp)
+                    tint = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.size(16.dp)
                 )
             }
-        }
-        Surface(
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.72f),
-            modifier = Modifier
-                .size(48.dp)
-                .clip(CircleShape)
-                .clickable(onClick = onOpenCustomization)
-        ) {
-            Box(contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .width(0.75.dp)
+                    .height(14.dp)
+                    .background(MaterialTheme.colorScheme.outlineVariant)
+            )
+            Box(
+                modifier = Modifier
+                    .size(width = 32.dp, height = 32.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onOpenCustomization),
+                contentAlignment = Alignment.Center
+            ) {
                 Icon(
                     imageVector = BreezeIcons.Palette,
                     contentDescription = "Homepage customization",
                     tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(21.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
         }

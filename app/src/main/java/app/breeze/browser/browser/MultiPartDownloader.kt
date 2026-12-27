@@ -87,29 +87,41 @@ object MultiPartDownloader {
     private class RangeNotSupportedException : RuntimeException("Server ignored Range header")
 
     fun isOnWifi(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return true
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        } catch (_: Throwable) {
+            true
+        }
     }
 
     fun isOnline(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Throwable) {
+            true
+        }
     }
 
     /**
      * Returns true when the active connection is mobile data or a Wi-Fi network flagged as metered.
      */
     fun isActiveNetworkMetered(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return true
-        return cm.isActiveNetworkMetered
+        return try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
+            val network = cm.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(network) ?: return false
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return true
+            cm.isActiveNetworkMetered
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     fun playCompleteChime() {
@@ -916,24 +928,81 @@ object MultiPartDownloader {
     }
 
     fun extractExt(nameOrUrl: String): String {
-        val clean = nameOrUrl.substringBefore('?').substringBefore('#')
-        val last = clean.substringAfterLast('/')
+        val clean = nameOrUrl.substringBefore('?').substringBefore('#').trim()
+        val decoded = runCatching { URLDecoder.decode(clean, "UTF-8") }.getOrDefault(clean)
+        val last = decoded.substringAfterLast('/').trim()
         val idx = last.lastIndexOf('.')
         if (idx <= 0 || idx == last.length - 1) return ""
-        return last.substring(idx + 1).uppercase(Locale.ROOT).take(5)
+        val candidate = last.substring(idx + 1).trim()
+        if (candidate.length > 6 || !candidate.all { it.isLetterOrDigit() }) return ""
+        return candidate.lowercase(Locale.ROOT)
     }
 
-    private fun extFromMime(mime: String): String = when {
-        mime.contains("matroska") -> "MKV"
-        mime.contains("mp4") -> "MP4"
-        mime.contains("webm") -> "WEBM"
-        mime.contains("mpegurl") -> "M3U8"
-        mime.contains("mpeg") -> "MP3"
-        mime.contains("pdf") -> "PDF"
-        mime.contains("zip") -> "ZIP"
-        mime.contains("png") -> "PNG"
-        mime.contains("jpeg") -> "JPG"
-        mime.contains("android.package-archive") -> "APK"
-        else -> ""
+    /**
+     * Splits a filename/URL into editable `(baseName, extensionWithoutDot)` pair.
+     * Example: `"abc.mp3"` -> `("abc", "mp3")`, URL without ext + `image/png` -> `("download", "png")`.
+     */
+    fun splitFileNameAndExt(
+        rawName: String,
+        url: String = "",
+        mimeType: String = ""
+    ): Pair<String, String> {
+        val candidateName = rawName.trim().ifBlank {
+            if (url.isNotBlank()) guessFileName(url, null, mimeType) else ""
+        }
+        val decoded = runCatching { URLDecoder.decode(candidateName, "UTF-8") }.getOrDefault(candidateName)
+            .substringBefore('?').substringBefore('#').substringAfterLast('/').trim()
+        val dotIdx = decoded.lastIndexOf('.')
+        val nameHasExt = dotIdx > 0 && dotIdx < decoded.length - 1 &&
+            decoded.substring(dotIdx + 1).let { it.length in 1..6 && it.all(Char::isLetterOrDigit) }
+
+        val extFromName = if (nameHasExt) decoded.substring(dotIdx + 1).lowercase(Locale.ROOT) else ""
+        val baseName = if (nameHasExt) decoded.substring(0, dotIdx).trim() else decoded
+        val resolvedExt = extFromName
+            .ifBlank { extractExt(url) }
+            .ifBlank { extFromMime(mimeType.lowercase(Locale.ROOT)).lowercase(Locale.ROOT) }
+        val resolvedBase = baseName.ifBlank {
+            if (url.isNotBlank()) "download" else ""
+        }
+        return resolvedBase to resolvedExt
+    }
+
+    private fun extFromMime(mime: String): String {
+        val m = mime.lowercase(Locale.ROOT)
+        return when {
+            m.contains("matroska") || m.contains("x-mkv") -> "mkv"
+            m.contains("video/mp4") || m.contains("mp4") && m.startsWith("video/") -> "mp4"
+            m.contains("audio/mp4") || m.contains("x-m4a") || m.contains("m4a") -> "m4a"
+            m.contains("webm") -> "webm"
+            m.contains("quicktime") -> "mov"
+            m.contains("x-msvideo") || m.contains("avi") -> "avi"
+            m.contains("x-flv") -> "flv"
+            m.contains("3gpp") -> "3gp"
+            m.contains("mpegurl") || m.contains("x-mpegurl") -> "m3u8"
+            m.contains("audio/mpeg") || m.contains("audio/mp3") || m.contains("mpeg") -> "mp3"
+            m.contains("audio/flac") -> "flac"
+            m.contains("audio/wav") || m.contains("audio/x-wav") -> "wav"
+            m.contains("audio/ogg") || m.contains("application/ogg") -> "ogg"
+            m.contains("audio/aac") -> "aac"
+            m.contains("audio/opus") -> "opus"
+            m.contains("image/png") || m.contains("png") -> "png"
+            m.contains("image/jpeg") || m.contains("jpeg") -> "jpg"
+            m.contains("image/webp") || m.contains("webp") -> "webp"
+            m.contains("image/gif") -> "gif"
+            m.contains("image/avif") -> "avif"
+            m.contains("image/svg") -> "svg"
+            m.contains("image/bmp") -> "bmp"
+            m.contains("pdf") -> "pdf"
+            m.contains("zip") -> "zip"
+            m.contains("rar") -> "rar"
+            m.contains("7z") -> "7z"
+            m.contains("gzip") -> "gz"
+            m.contains("x-tar") -> "tar"
+            m.contains("android.package-archive") -> "apk"
+            m.contains("application/json") -> "json"
+            m.contains("text/plain") -> "txt"
+            m.contains("text/csv") -> "csv"
+            else -> ""
+        }
     }
 }
