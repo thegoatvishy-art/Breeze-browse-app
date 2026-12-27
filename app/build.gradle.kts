@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Base64
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -59,13 +62,40 @@ android {
     }
 
     val releaseKeystorePath = System.getenv("BREEZE_KEYSTORE_PATH").orEmpty().trim()
+    val releaseKeystoreBase64 = System.getenv("BREEZE_KEYSTORE_BASE64").orEmpty().trim()
     val releaseKeystorePassword = System.getenv("BREEZE_KEYSTORE_PASSWORD").orEmpty()
     val releaseKeyAlias = System.getenv("BREEZE_KEY_ALIAS").orEmpty().trim()
     val releaseKeyPassword = System.getenv("BREEZE_KEY_PASSWORD").orEmpty()
     val requireReleaseSigning = System.getenv("BREEZE_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true)
 
-    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
-        file(releaseKeystorePath).isFile &&
+    val resolvedReleaseKeystoreFile = when {
+        releaseKeystorePath.isNotEmpty() -> file(releaseKeystorePath).takeIf { it.isFile }
+        releaseKeystoreBase64.isNotEmpty() -> {
+            val decodedBytes = try {
+                Base64.getDecoder().decode(releaseKeystoreBase64.filterNot { it.isWhitespace() })
+            } catch (_: IllegalArgumentException) {
+                throw GradleException(
+                    "Invalid BREEZE_KEYSTORE_BASE64 value: unable to decode Base64 keystore content."
+                )
+            }
+            if (decodedBytes.isEmpty()) {
+                throw GradleException("BREEZE_KEYSTORE_BASE64 decoded to an empty keystore file.")
+            }
+            val tempKeystore = File(System.getProperty("java.io.tmpdir"), "breeze-release-local.jks")
+            tempKeystore.writeBytes(decodedBytes)
+            tempKeystore.setReadable(false, false)
+            tempKeystore.setWritable(false, false)
+            tempKeystore.setExecutable(false, false)
+            tempKeystore.setReadable(true, true)
+            tempKeystore.setWritable(true, true)
+            tempKeystore.deleteOnExit()
+            tempKeystore
+        }
+        else -> null
+    }
+
+    val hasReleaseSigning = resolvedReleaseKeystoreFile != null &&
+        resolvedReleaseKeystoreFile.isFile &&
         releaseKeystorePassword.isNotEmpty() &&
         releaseKeyAlias.isNotEmpty() &&
         releaseKeyPassword.isNotEmpty()
@@ -73,7 +103,8 @@ android {
     if (requireReleaseSigning && !hasReleaseSigning) {
         throw GradleException(
             "Release signing is required (BREEZE_REQUIRE_RELEASE_SIGNING=true), " +
-                "but one or more required environment variables are missing or the keystore file does not exist."
+                "but one or more required secrets (BREEZE_KEYSTORE_BASE64/PATH, BREEZE_KEYSTORE_PASSWORD, " +
+                "BREEZE_KEY_ALIAS, BREEZE_KEY_PASSWORD) are missing or invalid."
         )
     }
 
@@ -91,7 +122,7 @@ android {
         }
         if (hasReleaseSigning) {
             create("release") {
-                storeFile = file(releaseKeystorePath)
+                storeFile = resolvedReleaseKeystoreFile
                 storePassword = releaseKeystorePassword
                 keyAlias = releaseKeyAlias
                 keyPassword = releaseKeyPassword

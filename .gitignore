@@ -39,6 +39,8 @@ breeze-signing.env
 *.base64
 *.b64
 .breeze-signing/
+TEMP_SECRETS_EXPORT_DELETE_AFTER_DOWNLOAD/
+Breeze-GitHub-Secrets.txt
 !debug.keystore
 !debug.keystore.base64
 

@@ -225,13 +225,20 @@ jobs:
           BREEZE_KEYSTORE_BASE64: ${{ secrets.BREEZE_KEYSTORE_BASE64 }}
           BREEZE_KEYSTORE_PASSWORD: ${{ secrets.BREEZE_KEYSTORE_PASSWORD }}
           BREEZE_KEY_ALIAS: ${{ secrets.BREEZE_KEY_ALIAS }}
+          BREEZE_KEY_PASSWORD: ${{ secrets.BREEZE_KEY_PASSWORD }}
+          EXPECTED_CERT_ALIAS: "breeze-release"
+          EXPECTED_CERT_SHA256: "DB:2C:88:56:20:8D:29:6F:B8:2A:0B:E3:A4:DC:34:34:AA:0E:2C:29:C9:8A:05:B0:88:CB:0D:3D:26:ED:C8:36"
         run: |
           set -euo pipefail
           KEYSTORE_PATH="$RUNNER_TEMP/breeze-release.jks"
           printf '%s' "$BREEZE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
           test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
-          ALIAS_INFO=$(keytool -list \
+          if [ "$BREEZE_KEY_ALIAS" != "$EXPECTED_CERT_ALIAS" ]; then
+            echo "ERROR: BREEZE_KEY_ALIAS does not match expected production alias '$EXPECTED_CERT_ALIAS'."
+            exit 1
+          fi
+          ALIAS_INFO=$(keytool -list -v \
             -keystore "$KEYSTORE_PATH" \
             -alias "$BREEZE_KEY_ALIAS" \
             -storepass:env BREEZE_KEYSTORE_PASSWORD 2>&1)
@@ -239,7 +246,23 @@ jobs:
             echo "ERROR: Key alias '$BREEZE_KEY_ALIAS' is not a PrivateKeyEntry in the decoded keystore."
             exit 1
           fi
-          echo "Release keystore decoded and PrivateKeyEntry verified."
+          if ! keytool -certreq \
+            -keystore "$KEYSTORE_PATH" \
+            -alias "$BREEZE_KEY_ALIAS" \
+            -storepass:env BREEZE_KEYSTORE_PASSWORD \
+            -keypass:env BREEZE_KEY_PASSWORD \
+            -file /dev/null >/dev/null 2>&1; then
+            echo "ERROR: BREEZE_KEY_PASSWORD cannot unlock alias '$BREEZE_KEY_ALIAS'."
+            exit 1
+          fi
+          ACTUAL_SHA=$(echo "$ALIAS_INFO" | grep -m 1 "SHA256:" | awk '{print $2}' | tr -d ':' | tr '[:lower:]' '[:upper:]')
+          EXPECTED_SHA=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')
+          if [ -z "$ACTUAL_SHA" ] || [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Decoded keystore certificate SHA-256 fingerprint does not match expected production certificate!"
+            echo "  Expected: $EXPECTED_CERT_SHA256"
+            exit 1
+          fi
+          echo "Release keystore decoded, PrivateKeyEntry verified, key password validated, and SHA-256 fingerprint matched."
 
       - name: Run unit tests and build signed release APK
         env:
@@ -262,6 +285,7 @@ jobs:
           APK_NAME: ${{ steps.version.outputs.apk_name }}
           EXPECTED_VERSION_NAME: ${{ steps.version.outputs.version_name }}
           EXPECTED_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          EXPECTED_CERT_SHA256: "DB:2C:88:56:20:8D:29:6F:B8:2A:0B:E3:A4:DC:34:34:AA:0E:2C:29:C9:8A:05:B0:88:CB:0D:3D:26:ED:C8:36"
         run: |
           set -euo pipefail
           BUILD_TOOLS_DIR=$(find "$ANDROID_SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
@@ -307,6 +331,16 @@ jobs:
             echo "ERROR: Release APK is signed with a debug certificate! Aborting release."
             exit 1
           fi
+
+          APK_CERT_SHA=$(echo "$VERIFY_OUT" | grep -i "certificate SHA-256 digest:" | head -n 1 | awk '{print toupper($NF)}' | tr -d ':')
+          EXPECTED_SHA=$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d ':' | tr '[:lower:]' '[:upper:]')
+          if [ -z "$APK_CERT_SHA" ] || [ "$APK_CERT_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: APK signing certificate SHA-256 digest does not match expected production certificate!"
+            echo "  Expected: $EXPECTED_SHA"
+            echo "  Actual:   ${APK_CERT_SHA:-UNKNOWN}"
+            exit 1
+          fi
+          echo "Verified APK certificate SHA-256 matches production keystore: $EXPECTED_CERT_SHA256" | tee -a release-logs/apk-verification.log
 
           mkdir -p release-dist
           cp "$SRC_APK" "release-dist/${APK_NAME}"
