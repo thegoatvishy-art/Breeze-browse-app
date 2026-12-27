@@ -532,4 +532,87 @@ class MultiPartDownloaderTest {
         )
         assertEquals("a=1; b=2; c=3; d=4=5", merged)
     }
+
+    @Test
+    fun duplicateFileNameHelpers_buildAndIncrementCleanly() {
+        assertEquals("movie.mp4", MultiPartDownloader.buildDiskFileName("movie", "mp4"))
+        assertEquals("movie.mp4", MultiPartDownloader.buildDiskFileName("movie.mp4", "mp4"))
+
+        val dup1 = MultiPartDownloader.suggestDuplicateBaseName(
+            baseName = "movie",
+            fileExt = "mp4",
+            existingDiskNames = setOf("movie.mp4"),
+            existingRecordDiskNames = setOf("movie (1).mp4")
+        )
+        assertEquals("movie (2)", dup1)
+
+        val dupFromExistingCopy = MultiPartDownloader.suggestDuplicateBaseName(
+            baseName = "movie (1)",
+            fileExt = "mp4",
+            existingDiskNames = setOf("movie.mp4", "movie (1).mp4"),
+            existingRecordDiskNames = emptySet()
+        )
+        assertEquals("movie (2)", dupFromExistingCopy)
+    }
+
+    @Test
+    fun overwriteExisting_replacesTargetFileAndLeavesNoDuplicateCopy() = runBlocking {
+        val oldPayload = "old-content".toByteArray()
+        val newPayload = makePayload(24 * 1024)
+        val existingFile = File(tempDir, "clip.bin").apply { writeBytes(oldPayload) }
+        File(tempDir, "clip.bin.part0").writeText("stale-part")
+
+        server.route("/clip.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to newPayload.size.toString(),
+                        "Accept-Ranges" to "bytes"
+                    )
+                )
+            }
+            val rangeHdr = req.header("Range").orEmpty()
+            if (rangeHdr.startsWith("bytes=")) {
+                val parts = rangeHdr.removePrefix("bytes=").split("-")
+                val start = parts[0].toInt()
+                val end = parts[1].toInt().coerceAtMost(newPayload.lastIndex)
+                val slice = newPayload.copyOfRange(start, end + 1)
+                MiniResponse(
+                    206, "Partial Content", slice,
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Range" to "bytes $start-$end/${newPayload.size}",
+                        "Accept-Ranges" to "bytes"
+                    )
+                )
+            } else {
+                MiniResponse(
+                    200, "OK", newPayload,
+                    listOf("Content-Type" to "application/octet-stream", "Accept-Ranges" to "bytes")
+                )
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/clip.bin"),
+            fileName = "clip.bin",
+            partsRequested = 2,
+            retryLimit = 2,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            overwriteExisting = true,
+            onProgress = {}
+        )
+
+        assertTrue("Expected overwrite download to succeed: ${result.exceptionOrNull()}", result.isSuccess)
+        val out = result.getOrThrow()
+        assertEquals(existingFile.absolutePath, out.absolutePath)
+        assertArrayEquals(newPayload, out.readBytes())
+        assertFalse(File(tempDir, "clip (1).bin").exists())
+        assertFalse(File(tempDir, "clip.bin.part0").exists())
+    }
 }
+

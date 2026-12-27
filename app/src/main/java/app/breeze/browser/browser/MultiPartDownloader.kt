@@ -654,6 +654,7 @@ object MultiPartDownloader {
         referer: String? = null,
         cookies: String? = null,
         existingFilePath: String? = null,
+        overwriteExisting: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = downloadFileToDir(
         url = url,
@@ -667,6 +668,7 @@ object MultiPartDownloader {
         referer = referer,
         cookies = cookies,
         existingFilePath = existingFilePath,
+        overwriteExisting = overwriteExisting,
         onProgress = onProgress
     )
 
@@ -682,11 +684,18 @@ object MultiPartDownloader {
         referer: String? = null,
         cookies: String? = null,
         existingFilePath: String? = null,
+        overwriteExisting: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!outputDir.exists()) outputDir.mkdirs()
 
-        val destFile = resolveDestinationFile(outputDir, fileName, existingFilePath)
+        val destFile = resolveDestinationFile(outputDir, fileName, existingFilePath, overwriteExisting)
+        if (overwriteExisting && existingFilePath.isNullOrBlank()) {
+            try {
+                if (destFile.exists()) destFile.delete()
+                cleanPartFiles(destFile, 32)
+            } catch (_: Exception) {}
+        }
         val probed = probeLinkInternal(url, userAgent = userAgent, referer = referer, cookies = cookies)
         val probe = probed.publicResult
         val winningProfile = probed.headerProfile
@@ -791,14 +800,23 @@ object MultiPartDownloader {
         Result.failure(lastError ?: IllegalStateException("Download failed"))
     }
 
-    private fun resolveDestinationFile(dir: File, desiredName: String, existingFilePath: String?): File {
+    private fun resolveDestinationFile(
+        dir: File,
+        desiredName: String,
+        existingFilePath: String?,
+        overwriteExisting: Boolean = false
+    ): File {
         if (!existingFilePath.isNullOrBlank()) {
             val existing = File(existingFilePath)
             if (existing.parentFile?.canonicalPath == dir.canonicalPath && existing.name.isNotBlank()) {
                 return existing
             }
         }
-        return resolveOutputFile(dir, desiredName)
+        val safeName = sanitizeFileName(desiredName)
+        if (overwriteExisting) {
+            return File(dir, safeName)
+        }
+        return resolveOutputFile(dir, safeName)
     }
 
     private fun cleanPartFiles(destFile: File, parts: Int) {
@@ -1187,15 +1205,57 @@ object MultiPartDownloader {
         return File(ext ?: context.filesDir, "Breeze").apply { if (!exists()) mkdirs() }
     }
 
+    fun sanitizeFileName(rawName: String): String =
+        rawName.replace(Regex("""[\\/:*?"<>|]"""), "_").trim().ifBlank { "download" }
+
+    fun buildDiskFileName(baseName: String, fileExt: String): String {
+        val cleanBase = sanitizeFileName(baseName)
+        val cleanExt = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
+        return if (cleanExt.isNotBlank() && !cleanBase.lowercase(Locale.ROOT).endsWith(".$cleanExt")) {
+            "$cleanBase.$cleanExt"
+        } else {
+            cleanBase
+        }
+    }
+
+    fun suggestDuplicateBaseName(
+        baseName: String,
+        fileExt: String,
+        existingDiskNames: Set<String>,
+        existingRecordDiskNames: Set<String>
+    ): String {
+        val cleanBase = sanitizeFileName(baseName).let { base ->
+            val cleanExt = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
+            if (cleanExt.isNotBlank() && base.lowercase(Locale.ROOT).endsWith(".$cleanExt")) {
+                base.dropLast(cleanExt.length + 1).ifBlank { base }
+            } else base
+        }.replace(Regex("""\s*\(\d+\)$"""), "").ifBlank { "download" }
+
+        val takenLower = (existingDiskNames + existingRecordDiskNames)
+            .map { it.lowercase(Locale.ROOT) }
+            .toSet()
+
+        var index = 1
+        while (index < 500) {
+            val candidateBase = "$cleanBase ($index)"
+            val candidateDisk = buildDiskFileName(candidateBase, fileExt).lowercase(Locale.ROOT)
+            if (candidateDisk !in takenLower) {
+                return candidateBase
+            }
+            index++
+        }
+        return "${cleanBase}_${System.currentTimeMillis()}"
+    }
+
     private fun resolveOutputFile(dir: File, desiredName: String): File {
-        val safeName = desiredName.replace(Regex("""[\\/:*?"<>|]"""), "_").ifBlank { "download" }
+        val safeName = sanitizeFileName(desiredName)
         var f = File(dir, safeName)
         if (!f.exists()) return f
         val base = safeName.substringBeforeLast('.', safeName)
         val ext = safeName.substringAfterLast('.', "")
         var i = 1
         while (f.exists() && i < 200) {
-            f = File(dir, if (ext.isNotEmpty()) "${base}_$i.$ext" else "${base}_$i")
+            f = File(dir, if (ext.isNotEmpty()) "$base ($i).$ext" else "$base ($i)")
             i++
         }
         return f

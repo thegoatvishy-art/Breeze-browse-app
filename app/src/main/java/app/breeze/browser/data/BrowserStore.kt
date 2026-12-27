@@ -384,7 +384,7 @@ class BrowserStore(private val context: Context) {
     fun saveDynamicBgTintEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, enabled).apply() }
 
     fun loadDynamicBgTintIntensity(): Float =
-        prefs.getFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, 0.28f).coerceIn(0f, 1f)
+        prefs.getFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, 1.0f).coerceIn(0f, 1f)
     fun saveDynamicBgTintIntensity(intensity: Float) {
         prefs.edit().putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, intensity.coerceIn(0f, 1f)).apply()
     }
@@ -405,13 +405,14 @@ class BrowserStore(private val context: Context) {
     fun saveJavaScriptEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_JS_ENABLED, enabled).apply() }
 
     fun loadPrivacyConfig(): PrivacySettingsConfig {
-        val raw = prefs.getString(KEY_PRIVACY_CONFIG, null) ?: return PrivacySettingsConfig()
+        val raw = prefs.getString(KEY_PRIVACY_CONFIG, null)
+            ?: return PrivacySettingsConfig().withPreset(PrivacyPreset.STRICT)
         return try {
             val o = JSONObject(raw)
             val preset = PrivacyPreset.entries.firstOrNull { it.name == o.optString("preset") }
-                ?: PrivacyPreset.BALANCED
+                ?: PrivacyPreset.STRICT
             val mixed = MixedContentPolicy.entries.firstOrNull { it.name == o.optString("mixedContentPolicy") }
-                ?: MixedContentPolicy.COMPATIBILITY_ONLY
+                ?: MixedContentPolicy.BLOCK_ALL
             val refPolicy = ReferrerPolicyMode.entries.firstOrNull { it.name == o.optString("referrerPolicy") }
                 ?: ReferrerPolicyMode.STRICT_ORIGIN_WHEN_CROSS_ORIGIN
             val exArr = o.optJSONArray("urlCleanerExceptions")
@@ -450,18 +451,18 @@ class BrowserStore(private val context: Context) {
                 preset = preset,
                 urlCleanerEnabled = o.optBoolean("urlCleanerEnabled", true),
                 urlCleanerExceptions = exceptions,
-                sendDntSignal = o.optBoolean("sendDntSignal", false),
+                sendDntSignal = o.optBoolean("sendDntSignal", true),
                 sendGpcSignal = o.optBoolean("sendGpcSignal", true),
-                blockThirdPartyCookies = o.optBoolean("blockThirdPartyCookies", false),
+                blockThirdPartyCookies = o.optBoolean("blockThirdPartyCookies", true),
                 mixedContentPolicy = mixed,
                 referrerPolicy = refPolicy,
                 safeBrowsingEnabled = o.optBoolean("safeBrowsingEnabled", true),
-                blockWebViewPermissions = o.optBoolean("blockWebViewPermissions", false),
+                blockWebViewPermissions = o.optBoolean("blockWebViewPermissions", true),
                 strictSslWarnings = true,
                 perSiteOverrides = overrides
             )
         } catch (_: Exception) {
-            PrivacySettingsConfig()
+            PrivacySettingsConfig().withPreset(PrivacyPreset.STRICT)
         }
     }
 
@@ -498,8 +499,8 @@ class BrowserStore(private val context: Context) {
     fun saveAdBlockEnabled(enabled: Boolean) { prefs.edit().putBoolean(KEY_ADBLOCK_ENABLED, enabled).apply() }
 
     fun loadAdBlockPreset(): AdBlockPreset {
-        val raw = prefs.getString(KEY_ADBLOCK_PRESET, AdBlockPreset.NORMAL.name)
-        return AdBlockPreset.entries.firstOrNull { it.name == raw } ?: AdBlockPreset.NORMAL
+        val raw = prefs.getString(KEY_ADBLOCK_PRESET, AdBlockPreset.AGGRESSIVE.name)
+        return AdBlockPreset.entries.firstOrNull { it.name == raw } ?: AdBlockPreset.AGGRESSIVE
     }
 
     fun saveAdBlockPreset(preset: AdBlockPreset) {
@@ -711,7 +712,7 @@ class BrowserStore(private val context: Context) {
 
     fun resetAdBlockConfiguration() {
         saveAdBlockEnabled(true)
-        saveAdBlockPreset(AdBlockPreset.NORMAL)
+        saveAdBlockPreset(AdBlockPreset.AGGRESSIVE)
         savePreviousAdBlockPreset(null)
         saveAdBlockCustomConfig(AdBlockCustomConfig())
         saveCustomFilterDomains(emptyList())
@@ -731,7 +732,7 @@ class BrowserStore(private val context: Context) {
         return try {
             val o = JSONObject(raw)
             val dup = DuplicatePolicy.entries.firstOrNull { it.name == o.optString("duplicatePolicy") }
-                ?: DuplicatePolicy.ADD_DUPLICATE
+                ?: DuplicatePolicy.ALWAYS_ASK
             val sort = GrabberSortOrder.entries.firstOrNull { it.name == o.optString("grabberSortOrder") }
                 ?: GrabberSortOrder.QUALITY
             DownloadSettingsState(
@@ -749,10 +750,10 @@ class BrowserStore(private val context: Context) {
                 showProgressNotification = o.optBoolean("showProgressNotification", true),
                 showLiveSpeedAndEta = o.optBoolean("showLiveSpeedAndEta", true),
                 completeSoundEnabled = o.optBoolean("completeSoundEnabled", true),
-                grabberDisableImages = o.optBoolean("grabberDisableImages", false),
-                grabberDisableFiles = o.optBoolean("grabberDisableFiles", false),
-                grabberDisableAudio = o.optBoolean("grabberDisableAudio", false),
-                grabberDisableDocuments = o.optBoolean("grabberDisableDocuments", false),
+                grabberDisableImages = o.optBoolean("grabberDisableImages", true),
+                grabberDisableFiles = o.optBoolean("grabberDisableFiles", true),
+                grabberDisableAudio = o.optBoolean("grabberDisableAudio", true),
+                grabberDisableDocuments = o.optBoolean("grabberDisableDocuments", true),
                 grabberSortOrder = sort,
                 grabberAutoScanOnOpen = o.optBoolean("grabberAutoScanOnOpen", true),
                 grabberAutoShowSnifferBadge = o.optBoolean("grabberAutoShowSnifferBadge", true)
@@ -1220,7 +1221,7 @@ class BrowserStore(private val context: Context) {
                 root.optString("themeMode").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_THEME_MODE, it) }
                 if (root.has("useDynamicColor")) editor.putBoolean(KEY_USE_DYNAMIC_COLOR, root.getBoolean("useDynamicColor"))
                 if (root.has("dynamicBgTintEnabled")) editor.putBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, root.getBoolean("dynamicBgTintEnabled"))
-                if (root.has("dynamicBgTintIntensity")) editor.putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, root.optDouble("dynamicBgTintIntensity", 0.28).toFloat().coerceIn(0f, 1f))
+                if (root.has("dynamicBgTintIntensity")) editor.putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, root.optDouble("dynamicBgTintIntensity", 1.0).toFloat().coerceIn(0f, 1f))
                 root.optString("colorPalette").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_COLOR_PALETTE, it) }
                 if (root.has("forceDarkWeb")) editor.putBoolean(KEY_FORCE_DARK_WEB, root.getBoolean("forceDarkWeb"))
                 if (root.has("httpsOnlyMode")) editor.putBoolean(KEY_HTTPS_ONLY, root.getBoolean("httpsOnlyMode"))
@@ -1748,15 +1749,15 @@ class BrowserStore(private val context: Context) {
                 hideSearchBar = o.optBoolean("hideSearchBar", false),
                 hideFavorites = o.optBoolean("hideFavorites", false),
                 showDateTime = o.optBoolean("showDateTime", true),
-                showMicIcon = o.optBoolean("showMicIcon", true),
-                showLensIcon = o.optBoolean("showLensIcon", true),
+                showMicIcon = o.optBoolean("showMicIcon", false),
+                showLensIcon = o.optBoolean("showLensIcon", false),
                 enabledShortcuts = shortcuts,
-                shortcutsLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("shortcutsLayout") } ?: TileLayoutStyle.ROUND,
-                shortcutsColored = o.optBoolean("shortcutsColored", false),
+                shortcutsLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("shortcutsLayout") } ?: TileLayoutStyle.PILL,
+                shortcutsColored = o.optBoolean("shortcutsColored", true),
                 favoritesLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("favoritesLayout") } ?: TileLayoutStyle.ROUND,
                 favoritesColored = o.optBoolean("favoritesColored", false),
                 favoriteIconStyle = FavoriteIconStyle.entries.firstOrNull { it.name == o.optString("favoriteIconStyle") } ?: FavoriteIconStyle.GENERIC_TEXT,
-                showRecentActivity = o.optBoolean("showRecentActivity", true),
+                showRecentActivity = o.optBoolean("showRecentActivity", false),
                 showThemeAndEditPill = o.optBoolean("showThemeAndEditPill", true)
             )
         } catch (_: Exception) { HomeCustomizationState() }
@@ -1938,12 +1939,9 @@ class BrowserStore(private val context: Context) {
     }
 
     private fun defaultFavorites(): List<FavoriteSite> = listOf(
-        FavoriteSite(id = 1L, title = "Google", url = "https://www.google.com"),
-        FavoriteSite(id = 2L, title = "YouTube", url = "https://m.youtube.com"),
-        FavoriteSite(id = 3L, title = "Wikipedia", url = "https://en.m.wikipedia.org"),
-        FavoriteSite(id = 4L, title = "GitHub", url = "https://github.com"),
-        FavoriteSite(id = 5L, title = "Reddit", url = "https://www.reddit.com"),
-        FavoriteSite(id = 6L, title = "News", url = "https://news.google.com")
+        FavoriteSite(id = 1L, title = "YouTube", url = "https://m.youtube.com"),
+        FavoriteSite(id = 2L, title = "My GitHub", url = "https://github.com/thegoatvishy-art"),
+        FavoriteSite(id = 3L, title = "News", url = "https://news.google.com")
     )
 
     private companion object {

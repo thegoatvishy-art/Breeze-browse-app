@@ -20,6 +20,7 @@ import android.os.Build
 import android.annotation.SuppressLint
 import android.os.Handler
 import android.os.Looper
+import android.speech.RecognizerIntent
 import android.view.MotionEvent
 import android.webkit.GeolocationPermissions
 import android.webkit.PermissionRequest
@@ -189,6 +190,7 @@ import app.breeze.browser.data.ContextMenuOption
 import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.CustomizationSubSection
 import app.breeze.browser.data.DownloadItem
+import app.breeze.browser.data.DuplicatePolicy
 import app.breeze.browser.data.ElementPickerState
 import app.breeze.browser.data.FavoriteSite
 import app.breeze.browser.data.HistoryItem
@@ -258,6 +260,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.Locale
 
 @Composable
 fun BreezeBrowserApp(
@@ -471,6 +474,8 @@ fun BreezeBrowserApp(
     // Shared New Download dialog (used by '+' in Downloads AND 'Download' in Media Grabber!)
     var showNewDownloadDialog by remember { mutableStateOf(false) }
     var newDownloadDraft by remember { mutableStateOf<NewDownloadDraft?>(null) }
+    var pendingDuplicatePrompt by remember { mutableStateOf<PendingDownloadRequest?>(null) }
+    val overwriteOnStartIds = remember { mutableStateMapOf<Long, Boolean>() }
     val suppressedDownloadUrls = remember { mutableMapOf<String, Long>() }
 
     // Full-screen built-in player session, website fullscreen fallback view, and Home shortcut popup
@@ -1256,10 +1261,12 @@ fun BreezeBrowserApp(
                 ?: cookiesForDownload(item.url, hdr?.first.orEmpty().ifBlank { item.referer })
             val existingPath = item.filePath.takeIf { it.startsWith("/") && File(it).parentFile?.name == "Breeze" }
             val outDir = MultiPartDownloader.defaultOutputDir(context)
+            val diskFileName = MultiPartDownloader.buildDiskFileName(item.fileName, item.fileExt)
+            val shouldOverwrite = overwriteOnStartIds.remove(item.id) == true
             val result = MultiPartDownloader.downloadFile(
                 context = context,
                 url = item.url,
-                fileName = item.fileName,
+                fileName = diskFileName,
                 partsRequested = item.customParts.coerceIn(1, 32),
                 retryLimit = item.retryLimit,
                 retryIntervalSec = downloadSettings.retryIntervalSec,
@@ -1269,6 +1276,7 @@ fun BreezeBrowserApp(
                 referer = hdr?.first?.takeIf { it.isNotBlank() },
                 cookies = effectiveCookies.takeIf { it.isNotBlank() },
                 existingFilePath = existingPath,
+                overwriteExisting = shouldOverwrite,
                 onProgress = { progress ->
                     // Marshal progress updates onto the main thread so Compose snapshots update live.
                     mainHandler.post {
@@ -1361,6 +1369,107 @@ fun BreezeBrowserApp(
         }
     }
 
+    fun commitDownloadSubmission(
+        req: PendingDownloadRequest,
+        overrideBaseName: String? = null,
+        overwriteExisting: Boolean = false
+    ) {
+        val finalBaseName = overrideBaseName ?: req.cleanBaseName
+        val fullDiskName = MultiPartDownloader.buildDiskFileName(finalBaseName, req.safeExt)
+        val outDir = MultiPartDownloader.defaultOutputDir(context)
+
+        if (overwriteExisting) {
+            // Cancel/remove matching existing download records and delete stale files on disk
+            val matching = downloads.filter {
+                it.status != DownloadItem.STATUS_CANCELLED &&
+                    MultiPartDownloader.buildDiskFileName(it.fileName, it.fileExt)
+                        .equals(fullDiskName, ignoreCase = true)
+            }
+            matching.forEach { old ->
+                downloadJobs.remove(old.id)?.cancel()
+                lastNotifMs.remove(old.id)
+                downloadHeaders.remove(old.id)
+                downloadCookies.remove(old.id)
+                DownloadNotificationManager.cancel(context, old.id)
+                if (old.filePath.startsWith("/")) {
+                    runCatching {
+                        val f = File(old.filePath)
+                        if (f.isFile) f.delete()
+                        for (idx in 0 until 32) {
+                            File(f.parentFile, "${f.name}.part$idx").takeIf { it.exists() }?.delete()
+                        }
+                    }
+                }
+            }
+            if (matching.isNotEmpty()) {
+                downloads.removeAll { item -> matching.any { it.id == item.id } }
+            }
+            runCatching {
+                val target = File(outDir, fullDiskName)
+                if (target.isFile) target.delete()
+                for (idx in 0 until 32) {
+                    File(outDir, "$fullDiskName.part$idx").takeIf { it.exists() }?.delete()
+                }
+            }
+        }
+
+        val newId = store.nextId()
+        if (overwriteExisting) {
+            overwriteOnStartIds[newId] = true
+        }
+        if (req.referer.isNotBlank() || req.userAgent.isNotBlank()) {
+            downloadHeaders[newId] = req.referer to req.userAgent
+        }
+        val resolvedCookies = req.cookies.ifBlank { cookiesForDownload(req.url, req.referer) }
+        if (resolvedCookies.isNotBlank()) {
+            downloadCookies[newId] = resolvedCookies
+        }
+        val record = DownloadItem(
+            id = newId,
+            fileName = finalBaseName.ifBlank { "download" },
+            url = req.url,
+            systemDownloadId = -1L,
+            createdAt = System.currentTimeMillis(),
+            mimeType = req.mimeType,
+            status = when {
+                req.scheduleHHMM != null -> DownloadItem.STATUS_SCHEDULED
+                req.startImmediately -> DownloadItem.STATUS_DOWNLOADING
+                else -> DownloadItem.STATUS_PAUSED
+            },
+            totalBytes = req.estBytes.coerceAtLeast(0L),
+            filePath = req.storagePath,
+            scheduledAtMs = if (req.scheduleHHMM != null) System.currentTimeMillis() else 0L,
+            scheduleTime = req.scheduleHHMM.orEmpty(),
+            customParts = req.parts.coerceIn(1, 32),
+            retryLimit = req.retryLimit.coerceIn(0, 20),
+            speedLimitKBps = req.speedLimitKBps.coerceAtLeast(0),
+            fileExt = req.safeExt,
+            referer = req.referer
+        )
+        downloads.add(0, record)
+        store.saveDownloads(downloads)
+        if (req.scheduleHHMM != null) {
+            showMessage("Scheduled for ${formatTime12h(req.scheduleHHMM)}")
+        } else if (req.startImmediately) {
+            launchMultiPartDownload(record)
+        }
+    }
+
+    fun buildDuplicateBaseNameFor(cleanBaseName: String, safeExt: String): String {
+        val outDir = MultiPartDownloader.defaultOutputDir(context)
+        val diskNames = outDir.listFiles()?.filter { it.isFile }?.map { it.name }?.toSet().orEmpty()
+        val recordNames = downloads
+            .filter { it.status != DownloadItem.STATUS_CANCELLED }
+            .map { MultiPartDownloader.buildDiskFileName(it.fileName, it.fileExt) }
+            .toSet()
+        return MultiPartDownloader.suggestDuplicateBaseName(
+            baseName = cleanBaseName,
+            fileExt = safeExt,
+            existingDiskNames = diskNames,
+            existingRecordDiskNames = recordNames
+        )
+    }
+
     fun submitNewDownload(
         url: String,
         fileName: String,
@@ -1377,54 +1486,63 @@ fun BreezeBrowserApp(
         userAgent: String = "",
         cookies: String = ""
     ) {
-        val rawExt = fileExt.trim().removePrefix(".").lowercase(java.util.Locale.ROOT)
+        val rawExt = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
         val split = MultiPartDownloader.splitFileNameAndExt(fileName, url, mimeType)
         val safeExt = rawExt.ifBlank { split.second }
         val rawName = fileName.trim()
         val cleanBaseName = when {
             rawName.isBlank() -> split.first.ifBlank { "download" }
-            safeExt.isNotBlank() && rawName.lowercase(java.util.Locale.ROOT).endsWith(".$safeExt") -> {
+            safeExt.isNotBlank() && rawName.lowercase(Locale.ROOT).endsWith(".$safeExt") -> {
                 rawName.dropLast(safeExt.length + 1).ifBlank { rawName }
             }
             else -> rawName
         }
-        val newId = store.nextId()
-        if (referer.isNotBlank() || userAgent.isNotBlank()) {
-            downloadHeaders[newId] = referer to userAgent
+        val fullDiskName = MultiPartDownloader.buildDiskFileName(cleanBaseName, safeExt)
+        val outDir = MultiPartDownloader.defaultOutputDir(context)
+        val existsInRecords = downloads.any {
+            it.status != DownloadItem.STATUS_CANCELLED &&
+                MultiPartDownloader.buildDiskFileName(it.fileName, it.fileExt)
+                    .equals(fullDiskName, ignoreCase = true)
         }
-        val resolvedCookies = cookies.ifBlank { cookiesForDownload(url, referer) }
-        if (resolvedCookies.isNotBlank()) {
-            downloadCookies[newId] = resolvedCookies
-        }
-        val record = DownloadItem(
-            id = newId,
-            fileName = cleanBaseName.ifBlank { "download" },
+        val existsOnDisk = File(outDir, fullDiskName).exists() ||
+            (storagePath.startsWith("/") && File(storagePath, fullDiskName).exists())
+
+        val request = PendingDownloadRequest(
             url = url,
-            systemDownloadId = -1L,
-            createdAt = System.currentTimeMillis(),
+            cleanBaseName = cleanBaseName.ifBlank { "download" },
+            safeExt = safeExt,
             mimeType = mimeType,
-            status = when {
-                scheduleHHMM != null -> DownloadItem.STATUS_SCHEDULED
-                startImmediately -> DownloadItem.STATUS_DOWNLOADING
-                else -> DownloadItem.STATUS_PAUSED
-            },
-            totalBytes = estBytes.coerceAtLeast(0L),
-            filePath = storagePath,
-            scheduledAtMs = if (scheduleHHMM != null) System.currentTimeMillis() else 0L,
-            scheduleTime = scheduleHHMM.orEmpty(),
-            customParts = parts.coerceIn(1, 32),
-            retryLimit = retryLimit.coerceIn(0, 20),
-            speedLimitKBps = speedLimitKBps.coerceAtLeast(0),
-            fileExt = safeExt,
-            referer = referer
+            estBytes = estBytes,
+            storagePath = storagePath,
+            parts = parts,
+            retryLimit = retryLimit,
+            speedLimitKBps = speedLimitKBps,
+            scheduleHHMM = scheduleHHMM,
+            startImmediately = startImmediately,
+            referer = referer,
+            userAgent = userAgent,
+            cookies = cookies,
+            fullDiskName = fullDiskName
         )
-        downloads.add(0, record)
-        store.saveDownloads(downloads)
-        if (scheduleHHMM != null) {
-            showMessage("Scheduled for ${formatTime12h(scheduleHHMM)}")
-        } else if (startImmediately) {
-            launchMultiPartDownload(record)
+
+        if (existsInRecords || existsOnDisk) {
+            when (downloadSettings.duplicatePolicy) {
+                DuplicatePolicy.ALWAYS_ASK -> {
+                    pendingDuplicatePrompt = request
+                    return
+                }
+                DuplicatePolicy.OVERWRITE -> {
+                    commitDownloadSubmission(request, overwriteExisting = true)
+                    return
+                }
+                DuplicatePolicy.ADD_DUPLICATE -> {
+                    val uniqueBase = buildDuplicateBaseNameFor(request.cleanBaseName, request.safeExt)
+                    commitDownloadSubmission(request, overrideBaseName = uniqueBase, overwriteExisting = false)
+                    return
+                }
+            }
         }
+        commitDownloadSubmission(request)
     }
 
     fun autoScanPageMedia(webView: WebView, tabId: Long) {
@@ -1992,6 +2110,60 @@ fun BreezeBrowserApp(
             CrashDiagnosticsLogger.logError("Navigation", "openUrlInNewTab failed", err)
             showMessage("Could not open new tab")
         }
+    }
+
+    val voiceSearchLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+                .orEmpty()
+            if (spoken.isNotEmpty()) {
+                showSearchOverlay = false
+                navigateActiveTab(spoken)
+            }
+        }
+    }
+
+    fun launchVoiceSearch() {
+        val baseIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, context.packageName)
+        }
+        val pm = context.packageManager
+        val handlers = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(baseIntent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(baseIntent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val preferredPkg = listOf(
+            "com.google.android.tts",
+            "com.google.android.googlequicksearchbox"
+        ).firstOrNull { targetPkg ->
+            handlers.any { it.activityInfo?.packageName == targetPkg }
+        }
+
+        val launchedPreferred = if (preferredPkg != null) {
+            runCatching {
+                voiceSearchLauncher.launch(Intent(baseIntent).setPackage(preferredPkg))
+            }.isSuccess
+        } else false
+
+        if (launchedPreferred) return
+
+        if (runCatching { voiceSearchLauncher.launch(baseIntent) }.isSuccess) return
+
+        showMessage("Speech Recognition & Synthesis from Google is not installed")
     }
 
     fun goHome() {
@@ -2937,7 +3109,7 @@ fun BreezeBrowserApp(
                                     showSearchOverlay = true
                                 }
                             },
-                            onMicClick = { showMessage("Voice search: tap search bar to speak via keyboard mic") },
+                            onMicClick = { launchVoiceSearch() },
                             onLensClick = { navigateActiveTab("https://lens.google.com") },
                             onDownloadsClick = { activePanel = ActivePanel.DOWNLOADS },
                             onVideoPlayerClick = { showVideoLauncherDialog = true },
@@ -3662,7 +3834,7 @@ fun BreezeBrowserApp(
                                     AdBlocker.resetVerifiedStats()
                                     store.resetAdBlockConfiguration()
                                     adBlockEnabled = true
-                                    adBlockPreset = AdBlockPreset.NORMAL
+                                    adBlockPreset = AdBlockPreset.AGGRESSIVE
                                     previousAdBlockPreset = null
                                     adBlockCustomConfig = AdBlockCustomConfig()
                                     customFilterDomains.clear()
@@ -3671,7 +3843,7 @@ fun BreezeBrowserApp(
                                     blockedAdsCount = 0L
                                     syncEngineSnapshots(resetBlockedCounterTo = 0L)
                                     refreshOpenWebViewsCosmeticCss()
-                                    showMessage("Ad-blocking configuration reset to Normal defaults")
+                                    showMessage("Ad-blocking configuration reset to defaults")
                                 }
                             },
                             onAddCustomFilter = { raw ->
@@ -5409,6 +5581,51 @@ fun BreezeBrowserApp(
             )
         }
 
+        pendingDuplicatePrompt?.let { req ->
+            AlertDialog(
+                onDismissRequest = { pendingDuplicatePrompt = null },
+                shape = RoundedCornerShape(24.dp),
+                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                title = { Text("File already exists") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Text(
+                            text = "\"${req.fullDiskName}\" already exists. Do you want to override the existing file or add a duplicate?",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Button(
+                            onClick = {
+                                pendingDuplicatePrompt = null
+                                commitDownloadSubmission(req, overwriteExisting = true)
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Override")
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                pendingDuplicatePrompt = null
+                                val uniqueBase = buildDuplicateBaseNameFor(req.cleanBaseName, req.safeExt)
+                                commitDownloadSubmission(req, overrideBaseName = uniqueBase, overwriteExisting = false)
+                            },
+                            shape = CircleShape,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("Add Duplicate")
+                        }
+                    }
+                },
+                confirmButton = {},
+                dismissButton = {
+                    TextButton(onClick = { pendingDuplicatePrompt = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        }
+
         // Redirect / New-Window popup confirmation alert
         pendingRedirectPrompt?.let { (sourceUrl, targetUrl) ->
             AlertDialog(
@@ -5544,3 +5761,21 @@ private fun matchesShortcut(event: KeyEvent, comboRaw: String): Boolean {
     }
     return event.key == expectedKey
 }
+
+private data class PendingDownloadRequest(
+    val url: String,
+    val cleanBaseName: String,
+    val safeExt: String,
+    val mimeType: String,
+    val estBytes: Long,
+    val storagePath: String,
+    val parts: Int,
+    val retryLimit: Int,
+    val speedLimitKBps: Int,
+    val scheduleHHMM: String?,
+    val startImmediately: Boolean,
+    val referer: String,
+    val userAgent: String,
+    val cookies: String,
+    val fullDiskName: String
+)

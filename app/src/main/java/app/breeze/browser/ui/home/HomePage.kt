@@ -54,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -922,6 +923,7 @@ private fun HomeSearchBar(
             if (showMicIcon) {
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(34.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onMicClick),
@@ -938,6 +940,7 @@ private fun HomeSearchBar(
             if (showLensIcon) {
                 Box(
                     modifier = Modifier
+                        .minimumInteractiveComponentSize()
                         .size(34.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onLensClick),

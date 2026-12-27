@@ -377,7 +377,7 @@ data class DownloadSettingsState(
     val maxConcurrent: Int = 3,
     val retryCount: Int = 3,
     val retryIntervalSec: Int = 5,
-    val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.ADD_DUPLICATE,
+    val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.ALWAYS_ASK,
     val defaultScheduleHHMM: String = "02:00",
     val speedLimitKBps: Int = 0, // 0 = infinite
     val wifiOnly: Boolean = false,
@@ -387,10 +387,10 @@ data class DownloadSettingsState(
     val showProgressNotification: Boolean = true,
     val showLiveSpeedAndEta: Boolean = true,
     val completeSoundEnabled: Boolean = true,
-    val grabberDisableImages: Boolean = false,
-    val grabberDisableFiles: Boolean = false,
-    val grabberDisableAudio: Boolean = false,
-    val grabberDisableDocuments: Boolean = false,
+    val grabberDisableImages: Boolean = true,
+    val grabberDisableFiles: Boolean = true,
+    val grabberDisableAudio: Boolean = true,
+    val grabberDisableDocuments: Boolean = true,
     val grabberSortOrder: GrabberSortOrder = GrabberSortOrder.QUALITY,
     val grabberAutoScanOnOpen: Boolean = true,
     val grabberAutoShowSnifferBadge: Boolean = true
@@ -759,22 +759,21 @@ data class HomeCustomizationState(
     val hideSearchBar: Boolean = false,
     val hideFavorites: Boolean = false,
     val showDateTime: Boolean = true,
-    val showMicIcon: Boolean = true,
-    val showLensIcon: Boolean = true,
+    val showMicIcon: Boolean = false,
+    val showLensIcon: Boolean = false,
     val enabledShortcuts: List<HomeShortcutId> = listOf(
         HomeShortcutId.DOWNLOADS,
-        HomeShortcutId.VIDEO_PLAYER,
         HomeShortcutId.SETTINGS,
-        HomeShortcutId.BOOKMARKS,
-        HomeShortcutId.HISTORY,
-        HomeShortcutId.INCOGNITO
+        HomeShortcutId.INCOGNITO,
+        HomeShortcutId.VIDEO_PLAYER,
+        HomeShortcutId.BOOKMARKS
     ),
-    val shortcutsLayout: TileLayoutStyle = TileLayoutStyle.ROUND,
-    val shortcutsColored: Boolean = false,
+    val shortcutsLayout: TileLayoutStyle = TileLayoutStyle.PILL,
+    val shortcutsColored: Boolean = true,
     val favoritesLayout: TileLayoutStyle = TileLayoutStyle.ROUND,
     val favoritesColored: Boolean = false,
     val favoriteIconStyle: FavoriteIconStyle = FavoriteIconStyle.GENERIC_TEXT,
-    val showRecentActivity: Boolean = true,
+    val showRecentActivity: Boolean = false,
     val showThemeAndEditPill: Boolean = true
 )
 

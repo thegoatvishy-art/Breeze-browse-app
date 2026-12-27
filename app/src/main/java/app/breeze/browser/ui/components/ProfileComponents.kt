@@ -338,36 +338,101 @@ fun ProfileEditorDialog(
         )
     }
     var showDeleteConfirm by remember(existingProfile?.id) { mutableStateOf(false) }
+    var mediaError by remember(existingProfile?.id) { mutableStateOf<String?>(null) }
 
-    val dpPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val saved = ProfileMediaHelper.saveProfileDp(context, stableId, uri)
-                if (saved != null) {
-                    customDpPath = saved
-                } else {
-                    onNotify("Couldn't load selected image")
-                }
+    fun handlePickedDp(uri: Uri?) {
+        if (uri == null) return
+        mediaError = null
+        scope.launch {
+            val saved = ProfileMediaHelper.saveProfileDp(context, stableId, uri)
+            if (saved != null) {
+                customDpPath = saved
+            } else {
+                val msg = "Couldn't load selected image"
+                mediaError = msg
+                onNotify(msg)
             }
         }
     }
 
-    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? ->
-        if (uri != null) {
-            scope.launch {
-                val saved = ProfileMediaHelper.saveProfileWallpaper(context, stableId, uri)
-                if (saved != null) {
-                    wallpaperPath = saved
-                    wallpaperPreset = "custom"
-                } else {
-                    onNotify("Couldn't load selected wallpaper")
-                }
+    fun handlePickedWallpaper(uri: Uri?) {
+        if (uri == null) return
+        mediaError = null
+        scope.launch {
+            val saved = ProfileMediaHelper.saveProfileWallpaper(context, stableId, uri)
+            if (saved != null) {
+                wallpaperPath = saved
+                wallpaperPreset = "custom"
+            } else {
+                val msg = "Couldn't load selected wallpaper"
+                mediaError = msg
+                onNotify(msg)
             }
         }
+    }
+
+    val dpPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? -> handlePickedDp(uri) }
+
+    val dpGetContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? -> handlePickedDp(uri) }
+
+    val dpOpenDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? -> handlePickedDp(uri) }
+
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri: Uri? -> handlePickedWallpaper(uri) }
+
+    val wallpaperGetContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri: Uri? -> handlePickedWallpaper(uri) }
+
+    val wallpaperOpenDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? -> handlePickedWallpaper(uri) }
+
+    fun launchDpImagePicker() {
+        mediaError = null
+        val photoPickerReady = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
+        }.getOrDefault(false)
+        if (photoPickerReady) {
+            val launched = runCatching {
+                dpPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.isSuccess
+            if (launched) return
+        }
+        if (runCatching { dpGetContentLauncher.launch("image/*") }.isSuccess) return
+        if (runCatching { dpOpenDocLauncher.launch(arrayOf("image/*")) }.isSuccess) return
+        val msg = "No photo picker available on this device"
+        mediaError = msg
+        onNotify(msg)
+    }
+
+    fun launchWallpaperImagePicker() {
+        mediaError = null
+        val photoPickerReady = runCatching {
+            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
+        }.getOrDefault(false)
+        if (photoPickerReady) {
+            val launched = runCatching {
+                wallpaperPickerLauncher.launch(
+                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                )
+            }.isSuccess
+            if (launched) return
+        }
+        if (runCatching { wallpaperGetContentLauncher.launch("image/*") }.isSuccess) return
+        if (runCatching { wallpaperOpenDocLauncher.launch(arrayOf("image/*")) }.isSuccess) return
+        val msg = "No photo picker available on this device"
+        mediaError = msg
+        onNotify(msg)
     }
 
     val previewProfile = BrowserProfile(
@@ -537,14 +602,17 @@ fun ProfileEditorDialog(
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                             )
                             TextButton(
-                                onClick = {
-                                    dpPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                }
+                                onClick = { launchDpImagePicker() }
                             ) {
                                 Text("Choose photo")
                             }
+                        }
+                        mediaError?.let { errText ->
+                            Text(
+                                text = errText,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
 
                         // 10 Avatars in 2 rows of 5
@@ -656,11 +724,7 @@ fun ProfileEditorDialog(
                                 style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                             )
                             TextButton(
-                                onClick = {
-                                    wallpaperPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                    )
-                                }
+                                onClick = { launchWallpaperImagePicker() }
                             ) {
                                 Text("Pick image")
                             }

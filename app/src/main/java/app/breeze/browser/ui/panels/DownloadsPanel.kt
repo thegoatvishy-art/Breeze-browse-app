@@ -1365,40 +1365,60 @@ private fun ActiveDownloadCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Pause/Resume pill + Resume Supported/Not Supported badge (removed Schedule & Delete icons)
+            // Pause/Resume pill + Resume Supported/Not Supported badge (equal height & pill styling)
             if (!selectMode) {
+                val actionPillHeight = 30.dp
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
+                    horizontalArrangement = if (compact) Arrangement.spacedBy(6.dp) else Arrangement.SpaceBetween
                 ) {
-                    Surface(
-                        shape = CircleShape,
-                        color = accent.copy(alpha = 0.16f),
-                        modifier = Modifier
+                    Box(
+                        modifier = (if (compact) Modifier.weight(1f) else Modifier)
+                            .minimumInteractiveComponentSize()
                             .clip(CircleShape)
-                            .clickable(onClick = if (item.isRunning) onPause else onResume)
+                            .clickable(onClick = if (item.isRunning) onPause else onResume),
+                        contentAlignment = if (compact) Alignment.Center else Alignment.CenterStart
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        Surface(
+                            shape = CircleShape,
+                            color = accent.copy(alpha = 0.16f),
+                            border = BorderStroke(0.75.dp, accent.copy(alpha = 0.38f)),
+                            modifier = (if (compact) Modifier.fillMaxWidth() else Modifier)
+                                .height(actionPillHeight)
                         ) {
-                            Icon(
-                                imageVector = if (item.isRunning) BreezeIcons.Pause else BreezeIcons.Play,
-                                contentDescription = if (item.isRunning) "Pause" else "Resume",
-                                modifier = Modifier.size(15.dp),
-                                tint = accent
-                            )
-                            Text(
-                                text = if (item.isRunning) "Pause" else "Resume",
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = accent
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = if (compact) 8.dp else 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (item.isRunning) BreezeIcons.Pause else BreezeIcons.Play,
+                                    contentDescription = if (item.isRunning) "Pause" else "Resume",
+                                    modifier = Modifier.size(14.dp),
+                                    tint = accent
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = if (item.isRunning) "Pause" else "Resume",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontWeight = FontWeight.SemiBold,
+                                        fontSize = 11.sp
+                                    ),
+                                    color = accent,
+                                    maxLines = 1,
+                                    softWrap = false
+                                )
+                            }
                         }
                     }
 
-                    ResumeSupportBadge(resumable = item.resumable)
+                    ResumeSupportBadge(
+                        resumable = item.resumable,
+                        compact = compact,
+                        pillHeight = actionPillHeight,
+                        modifier = if (compact) Modifier.weight(1f) else Modifier
+                    )
                 }
             }
         }
@@ -1766,20 +1786,40 @@ private fun LibraryDownloadsTab(
 }
 
 @Composable
-private fun ResumeSupportBadge(resumable: Boolean) {
+private fun ResumeSupportBadge(
+    resumable: Boolean,
+    compact: Boolean = false,
+    pillHeight: androidx.compose.ui.unit.Dp = 30.dp,
+    modifier: Modifier = Modifier
+) {
     val badgeColor = if (resumable) Color(0xFF16A34A) else Color(0xFFDC2626)
     Surface(
         shape = CircleShape,
         color = badgeColor.copy(alpha = 0.14f),
-        border = BorderStroke(0.6.dp, badgeColor.copy(alpha = 0.45f))
+        border = BorderStroke(0.75.dp, badgeColor.copy(alpha = 0.45f)),
+        modifier = modifier.height(pillHeight)
     ) {
-        Text(
-            text = if (resumable) "Resume Supported" else "Resume Not Supported",
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold, fontSize = 10.sp),
-            color = badgeColor,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-        )
+        Box(
+            modifier = Modifier.padding(horizontal = if (compact) 8.dp else 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = when {
+                    compact && resumable -> "Resumable"
+                    compact -> "No Resume"
+                    resumable -> "Resume Supported"
+                    else -> "Resume Not Supported"
+                },
+                style = MaterialTheme.typography.labelSmall.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 11.sp
+                ),
+                color = badgeColor,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 

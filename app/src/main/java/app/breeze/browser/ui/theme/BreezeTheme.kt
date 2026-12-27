@@ -27,7 +27,7 @@ private val PureWhite = Color(0xFFFFFFFF)
  * Keeps light surfaces airy (<= 11% accent blend) and dark surfaces rich/legible (<= 14% blend).
  */
 object ThemeTintMath {
-    const val DEFAULT_INTENSITY = 0.28f
+    const val DEFAULT_INTENSITY = 1.0f
 
     fun backgroundTintAlpha(intensity: Float, useDark: Boolean, isAmoled: Boolean): Float {
         val clamped = intensity.coerceIn(0f, 1f)

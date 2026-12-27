@@ -150,5 +150,50 @@ class BreezeUpgradesTest {
         assertEquals("song", base5)
         assertEquals("mp3", ext5)
     }
+
+    @Test
+    fun configuredDefaultsMatchRequestedBreezeDefaults() {
+        val downloadDefaults = app.breeze.browser.data.DownloadSettingsState()
+        assertEquals(app.breeze.browser.data.DuplicatePolicy.ALWAYS_ASK, downloadDefaults.duplicatePolicy)
+        assertTrue(downloadDefaults.grabberDisableImages)
+        assertTrue(downloadDefaults.grabberDisableAudio)
+        assertTrue(downloadDefaults.grabberDisableDocuments)
+        assertTrue(downloadDefaults.grabberDisableFiles)
+
+        val homeDefaults = app.breeze.browser.data.HomeCustomizationState()
+        assertFalse(homeDefaults.showMicIcon)
+        assertFalse(homeDefaults.showLensIcon)
+        assertFalse(homeDefaults.showRecentActivity)
+        assertEquals(app.breeze.browser.data.TileLayoutStyle.PILL, homeDefaults.shortcutsLayout)
+        assertTrue(homeDefaults.shortcutsColored)
+        assertEquals(
+            listOf(
+                app.breeze.browser.data.HomeShortcutId.DOWNLOADS,
+                app.breeze.browser.data.HomeShortcutId.SETTINGS,
+                app.breeze.browser.data.HomeShortcutId.INCOGNITO,
+                app.breeze.browser.data.HomeShortcutId.VIDEO_PLAYER,
+                app.breeze.browser.data.HomeShortcutId.BOOKMARKS
+            ),
+            homeDefaults.enabledShortcuts
+        )
+
+        assertEquals(1.0f, app.breeze.browser.ui.theme.ThemeTintMath.DEFAULT_INTENSITY, 0.0001f)
+    }
+
+    @Test
+    fun mediaGrabberDefaultSettingsKeepOnlyVideoItems() {
+        val items = listOfNotNull(
+            MultiPartDownloader.buildMediaItem("https://cdn.example.com/clip.mp4", "clip.mp4", 2048L),
+            MultiPartDownloader.buildMediaItem("https://cdn.example.com/track.mp3", "track.mp3", 1024L),
+            MultiPartDownloader.buildMediaItem("https://cdn.example.com/photo.jpg", "photo.jpg", 512L),
+            MultiPartDownloader.buildMediaItem("https://cdn.example.com/doc.pdf", "doc.pdf", 4096L),
+            MultiPartDownloader.buildMediaItem("https://cdn.example.com/archive.zip", "archive.zip", 8192L)
+        )
+        val filtered = MultiPartDownloader.filterItems(items, app.breeze.browser.data.DownloadSettingsState())
+        assertEquals(1, filtered.size)
+        assertEquals(app.breeze.browser.data.GrabberCategory.VIDEO, filtered.first().category)
+        assertEquals(".mp4", filtered.first().extension)
+    }
 }
+
 
