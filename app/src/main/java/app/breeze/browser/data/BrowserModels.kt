@@ -644,7 +644,8 @@ data class NewDownloadDraft(
     val estBytes: Long = 0L,
     val mimeType: String = "",
     val referer: String = "",
-    val userAgent: String = ""
+    val userAgent: String = "",
+    val cookies: String = ""
 )
 
 @Immutable

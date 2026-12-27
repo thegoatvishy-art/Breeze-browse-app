@@ -2,6 +2,7 @@ package app.breeze.browser.ui.components
 
 import android.graphics.Bitmap
 import android.net.Uri
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -10,6 +11,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -800,15 +807,45 @@ fun ProfileLockGateOverlay(
     onUnlockClick: () -> Unit,
     onSwitchFallback: (BrowserProfile) -> Unit
 ) {
+    // Consume hardware/gesture Back presses while locked so users cannot dismiss or interact behind the gate.
+    BackHandler(enabled = true) { /* Intentionally blocked while profile is locked */ }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
+            .background(MaterialTheme.colorScheme.background)
+            .testTag("profile_lock_gate_overlay"),
         contentAlignment = Alignment.Center
     ) {
+        // Full-screen input barrier positioned behind the lock controls so no taps, swipes, or drags
+        // can ever pass through to the browser, HomePage swipe-to-search, toolbars, or Media Grabber.
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {}
+                )
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures { change, _ -> change.consume() }
+                }
+                .pointerInput(Unit) {
+                    detectHorizontalDragGestures { change, _ -> change.consume() }
+                }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+                        }
+                    }
+                }
+        )
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
                 .padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -829,7 +866,9 @@ fun ProfileLockGateOverlay(
             Button(
                 onClick = onUnlockClick,
                 shape = CircleShape,
-                modifier = Modifier.fillMaxWidth(0.75f)
+                modifier = Modifier
+                    .fillMaxWidth(0.75f)
+                    .testTag("profile_lock_unlock_button")
             ) {
                 Icon(Icons.Rounded.Lock, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))

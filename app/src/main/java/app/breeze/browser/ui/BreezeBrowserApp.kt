@@ -424,7 +424,26 @@ fun BreezeBrowserApp(
     val webViews = remember { mutableStateMapOf<Long, WebView>() }
     val downloadJobs = remember { mutableMapOf<Long, Job>() }
     val downloadHeaders = remember { mutableStateMapOf<Long, Pair<String, String>>() }
+    val downloadCookies = remember { mutableStateMapOf<Long, String>() }
     val lastNotifMs = remember { mutableMapOf<Long, Long>() }
+
+    fun cookiesForDownload(targetUrl: String, pageUrl: String = ""): String {
+        val cm = ProfileWebViewManager.cookieManagerFor(activeProfile.id)
+        val targetHost = runCatching { java.net.URI(targetUrl).host.orEmpty().lowercase(java.util.Locale.ROOT) }.getOrDefault("")
+        val pageHost = runCatching { java.net.URI(pageUrl).host.orEmpty().lowercase(java.util.Locale.ROOT) }.getOrDefault("")
+        fun rootDomain(h: String): String {
+            val parts = h.split('.').filter { it.isNotBlank() }
+            return if (parts.size >= 2) parts.takeLast(2).joinToString(".") else h
+        }
+        val targetCookie = runCatching { cm.getCookie(targetUrl) }.getOrNull()
+        val sameSitePageCookie = if (
+            pageUrl.isNotBlank() && targetHost.isNotEmpty() && pageHost.isNotEmpty() &&
+            rootDomain(targetHost) == rootDomain(pageHost)
+        ) {
+            runCatching { cm.getCookie(pageUrl) }.getOrNull()
+        } else null
+        return MultiPartDownloader.mergeCookieStrings(targetCookie, sameSitePageCookie).orEmpty()
+    }
 
     // UI overlay state
     var activePanel by remember { mutableStateOf(ActivePanel.NONE) }
@@ -1232,6 +1251,9 @@ fun BreezeBrowserApp(
             }
 
             val hdr = downloadHeaders[item.id]
+            val effectiveCookies = downloadCookies[item.id]
+                ?.takeIf { it.isNotBlank() }
+                ?: cookiesForDownload(item.url, hdr?.first.orEmpty().ifBlank { item.referer })
             val existingPath = item.filePath.takeIf { it.startsWith("/") && File(it).parentFile?.name == "Breeze" }
             val outDir = MultiPartDownloader.defaultOutputDir(context)
             val result = MultiPartDownloader.downloadFile(
@@ -1245,6 +1267,7 @@ fun BreezeBrowserApp(
                 outputDir = outDir,
                 userAgent = hdr?.second?.takeIf { it.isNotBlank() },
                 referer = hdr?.first?.takeIf { it.isNotBlank() },
+                cookies = effectiveCookies.takeIf { it.isNotBlank() },
                 existingFilePath = existingPath,
                 onProgress = { progress ->
                     // Marshal progress updates onto the main thread so Compose snapshots update live.
@@ -1290,6 +1313,7 @@ fun BreezeBrowserApp(
                     )
                     downloads[finalIdx] = done
                     downloadHeaders.remove(item.id)
+                    downloadCookies.remove(item.id)
                     store.saveDownloads(downloads)
                     if (downloadSettings.showProgressNotification) {
                         DownloadNotificationManager.showCompleted(context, done)
@@ -1350,7 +1374,8 @@ fun BreezeBrowserApp(
         scheduleHHMM: String?,
         startImmediately: Boolean,
         referer: String = "",
-        userAgent: String = ""
+        userAgent: String = "",
+        cookies: String = ""
     ) {
         val rawExt = fileExt.trim().removePrefix(".").lowercase(java.util.Locale.ROOT)
         val split = MultiPartDownloader.splitFileNameAndExt(fileName, url, mimeType)
@@ -1366,6 +1391,10 @@ fun BreezeBrowserApp(
         val newId = store.nextId()
         if (referer.isNotBlank() || userAgent.isNotBlank()) {
             downloadHeaders[newId] = referer to userAgent
+        }
+        val resolvedCookies = cookies.ifBlank { cookiesForDownload(url, referer) }
+        if (resolvedCookies.isNotBlank()) {
+            downloadCookies[newId] = resolvedCookies
         }
         val record = DownloadItem(
             id = newId,
@@ -1412,6 +1441,7 @@ fun BreezeBrowserApp(
     }
 
     fun openMediaGrabberPopup() {
+        if (isProfileLockGateVisible) return
         showMediaSheet = true
         if (activeTab.isHome) {
             grabberItems = pageDetectedMedia
@@ -1577,6 +1607,9 @@ fun BreezeBrowserApp(
                             updateTab(tab.id) { it.copy(title = title) }
                         },
                         onDownloadRequested = { url, name, mime, referer, ua ->
+                            if (isProfileLockGateVisible) {
+                                return@WebViewCallbacks
+                            }
                             val normalizedUrl = url.trim()
                             val nowMs = System.currentTimeMillis()
                             suppressedDownloadUrls.entries.removeAll { it.value <= nowMs }
@@ -1606,7 +1639,8 @@ fun BreezeBrowserApp(
                                     fileExt = splitExt,
                                     mimeType = mime.orEmpty(),
                                     referer = referer,
-                                    userAgent = ua
+                                    userAgent = ua,
+                                    cookies = cookiesForDownload(normalizedUrl, referer.ifBlank { activeTab.url })
                                 )
                                 val assessment = SiteSecurityValidator.assessDownload(normalizedUrl, name, mime)
                                 if (!pendingAutoDownloadPopup && sitePolicy.warnSuspiciousDownloads && (assessment.isSuspicious || assessment.isBlockedScheme)) {
@@ -2210,6 +2244,7 @@ fun BreezeBrowserApp(
     }
 
     fun runToolbarLongPressAction() {
+        if (isProfileLockGateVisible) return
         when (extraSettings.longPressToolbarAction) {
             "Tab manager" -> {
                 if (!activeTab.isHome) TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
@@ -2264,7 +2299,23 @@ fun BreezeBrowserApp(
         }
     }
 
-    BackHandler(enabled = !showSearchOverlay && (isFullScreen || previewPageUrl != null || contextMenuTarget != null || (!showTabManager && !showElementPicker && readerArticle == null && (showFindBar || activePanel != ActivePanel.NONE || !activeTab.isHome)))) {
+    LaunchedEffect(isProfileLockGateVisible) {
+        if (isProfileLockGateVisible) {
+            showSearchOverlay = false
+            searchOverlayInitialQuery = ""
+            showMediaSheet = false
+            showNewDownloadDialog = false
+            showVideoLauncherDialog = false
+            showProfileSwitcher = false
+            showTabManager = false
+            contextMenuTarget = null
+            previewPageUrl = null
+            overflowExpanded = false
+            pendingSuspiciousDownload = null
+        }
+    }
+
+    BackHandler(enabled = !isProfileLockGateVisible && !showSearchOverlay && (isFullScreen || previewPageUrl != null || contextMenuTarget != null || (!showTabManager && !showElementPicker && readerArticle == null && (showFindBar || activePanel != ActivePanel.NONE || !activeTab.isHome)))) {
         when {
             previewPageUrl != null -> previewPageUrl = null
             contextMenuTarget != null -> contextMenuTarget = null
@@ -2295,7 +2346,7 @@ fun BreezeBrowserApp(
     }
 
     // Double-back to exit on Home when no panels, overlays, or history stack are open
-    val atRootHome = !showSearchOverlay && !showTabManager && !showElementPicker && readerArticle == null &&
+    val atRootHome = !isProfileLockGateVisible && !showSearchOverlay && !showTabManager && !showElementPicker && readerArticle == null &&
         !isFullScreen && previewPageUrl == null && contextMenuTarget == null &&
         !showFindBar && activePanel == ActivePanel.NONE && activeTab.isHome &&
         !showMediaSheet && !showNewDownloadDialog && !showProfileSwitcher &&
@@ -2596,6 +2647,7 @@ fun BreezeBrowserApp(
                                             if (activeTab.isHome) navigateActiveTab(query) else openUrlInNewTab(query)
                                         },
                                         onOpenSearchOverlay = {
+                                            if (isProfileLockGateVisible) return@BreezeCombinedToolbar
                                             BreezeSoundEffects.play(context, BreezeSoundEvent.TAP)
                                             searchOverlayInitialQuery = if (activeTab.isHome) "" else activeTab.url
                                             showSearchOverlay = true
@@ -2669,6 +2721,7 @@ fun BreezeBrowserApp(
                                             if (activeTab.isHome) navigateActiveTab(query) else openUrlInNewTab(query)
                                         },
                                         onOpenSearchOverlay = {
+                                            if (isProfileLockGateVisible) return@BreezeSplitTopToolbar
                                             BreezeSoundEffects.play(context, BreezeSoundEvent.TAP)
                                             searchOverlayInitialQuery = if (activeTab.isHome) "" else activeTab.url
                                             showSearchOverlay = true
@@ -2763,6 +2816,7 @@ fun BreezeBrowserApp(
                                         if (activeTab.isHome) navigateActiveTab(query) else openUrlInNewTab(query)
                                     },
                                     onOpenSearchOverlay = {
+                                        if (isProfileLockGateVisible) return@BreezeCombinedToolbar
                                         BreezeSoundEffects.play(context, BreezeSoundEvent.TAP)
                                         searchOverlayInitialQuery = if (activeTab.isHome) "" else activeTab.url
                                         showSearchOverlay = true
@@ -2852,7 +2906,7 @@ fun BreezeBrowserApp(
                             favorites = favorites,
                             recentActivity = if (activeTab.isIncognito) emptyList() else history,
                             homeCustomization = homeCustomization,
-                            swipeDownToSearchEnabled = extraSettings.swipeDownToSearchHome,
+                            swipeDownToSearchEnabled = !isProfileLockGateVisible && extraSettings.swipeDownToSearchHome,
                             focusSearchToken = homeFocusSearchToken,
                             profileKey = activeProfile.id,
                             wallpaperPath = activeProfile.wallpaperPath,
@@ -2872,12 +2926,13 @@ fun BreezeBrowserApp(
                             onSelectEngine = { e -> searchEngine = e; store.saveSearchEngine(e) },
                             onSubmitSearch = { navigateActiveTab(it) },
                             onOpenSearchOverlay = {
+                                if (isProfileLockGateVisible) return@HomePage
                                 BreezeSoundEffects.play(context, BreezeSoundEvent.TAP)
                                 searchOverlayInitialQuery = ""
                                 showSearchOverlay = true
                             },
                             onSwipeDownToSearch = {
-                                if (activeTab.isHome) {
+                                if (!isProfileLockGateVisible && activeTab.isHome) {
                                     searchOverlayInitialQuery = ""
                                     showSearchOverlay = true
                                 }
@@ -3996,6 +4051,7 @@ fun BreezeBrowserApp(
                                 idSet.forEach {
                                     downloadJobs.remove(it)?.cancel()
                                     downloadHeaders.remove(it)
+                                    downloadCookies.remove(it)
                                     lastNotifMs.remove(it)
                                     DownloadNotificationManager.cancel(context, it)
                                 }
@@ -4358,27 +4414,8 @@ fun BreezeBrowserApp(
             )
         }
 
-        // Lock gate on cold start if the active profile is locked
-        if (isProfileLockGateVisible) {
-            ProfileLockGateOverlay(
-                profile = activeProfile,
-                fallbackProfiles = profiles.filter { it.id != activeProfile.id && !it.isLocked },
-                onUnlockClick = {
-                    runWithAuth(
-                        title = "Unlock ${activeProfile.label}",
-                        subtitle = "Confirm your phone PIN or fingerprint to continue"
-                    ) {
-                        isProfileLockGateVisible = false
-                    }
-                },
-                onSwitchFallback = { alt ->
-                    performProfileSwitch(alt)
-                }
-            )
-        }
-
         // Webpage Long-Press Context Menu honoring all 12 ContextMenuOption toggles
-        contextMenuTarget?.let { target ->
+        if (!isProfileLockGateVisible) contextMenuTarget?.let { target ->
             WebContextMenuDialog(
                 target = target,
                 hiddenOptions = hiddenContextOptions,
@@ -4456,7 +4493,10 @@ fun BreezeBrowserApp(
                                     url = target.imageUrl,
                                     fileName = guessed,
                                     fileExt = MultiPartDownloader.extractExt(guessed).ifBlank { "jpg" },
-                                    mimeType = "image/*"
+                                    mimeType = "image/*",
+                                    referer = activeTab.url,
+                                    userAgent = webViews[activeTab.id]?.settings?.userAgentString.orEmpty(),
+                                    cookies = cookiesForDownload(target.imageUrl, activeTab.url)
                                 )
                                 showNewDownloadDialog = true
                             }
@@ -4553,7 +4593,7 @@ fun BreezeBrowserApp(
         }
 
         // Media Grabber rounded popup window
-        if (showMediaSheet) {
+        if (showMediaSheet && !isProfileLockGateVisible) {
             MediaGrabberSheet(
                 items = grabberItems,
                 isScanning = isScanningMedia,
@@ -4566,8 +4606,17 @@ fun BreezeBrowserApp(
                 },
                 onScanUrl = { targetUrl ->
                     isScanningMedia = true
+                    val scanUa = webViews[activeTab.id]?.settings?.userAgentString
+                    val scanRef = activeTab.url.takeIf { it.isNotBlank() && !activeTab.isHome }
+                    val scanCookies = cookiesForDownload(targetUrl, scanRef.orEmpty()).takeIf { it.isNotBlank() }
                     scope.launch {
-                        val found = MultiPartDownloader.scanRemoteUrl(targetUrl, downloadSettings)
+                        val found = MultiPartDownloader.scanRemoteUrl(
+                            rawUrl = targetUrl,
+                            settings = downloadSettings,
+                            userAgent = scanUa,
+                            referer = scanRef,
+                            cookies = scanCookies
+                        )
                         grabberItems = found
                         isScanningMedia = false
                         if (found.isEmpty()) showMessage("No downloadable media found at that URL")
@@ -4601,13 +4650,17 @@ fun BreezeBrowserApp(
                 onDownloadItem = { media ->
                     // Opens Breeze's existing round-and-pill NewDownloadDialog directly!
                     showMediaSheet = false
+                    val pageUrl = if (activeTab.isHome) "" else activeTab.url
                     newDownloadDraft = NewDownloadDraft(
                         url = media.url,
                         fileName = media.label.let {
                             if (media.extension.isNotBlank() && !it.endsWith(media.extension, true)) "$it${media.extension}" else it
                         },
                         fileExt = media.extension.removePrefix("."),
-                        estBytes = media.sizeBytes
+                        estBytes = media.sizeBytes,
+                        referer = pageUrl,
+                        userAgent = webViews[activeTab.id]?.settings?.userAgentString.orEmpty(),
+                        cookies = cookiesForDownload(media.url, pageUrl)
                     )
                     showNewDownloadDialog = true
                 },
@@ -4616,7 +4669,7 @@ fun BreezeBrowserApp(
         }
 
         // Shared round-and-pill New Download popup window (recreated from screenshot!)
-        if (showNewDownloadDialog) {
+        if (showNewDownloadDialog && !isProfileLockGateVisible) {
             NewDownloadDialog(
                 defaults = downloadSettings,
                 draft = newDownloadDraft,
@@ -4649,6 +4702,9 @@ fun BreezeBrowserApp(
                         referer = draft?.referer.orEmpty().ifBlank { activeTab.url },
                         userAgent = draft?.userAgent.orEmpty().ifBlank {
                             webViews[activeTab.id]?.settings?.userAgentString.orEmpty()
+                        },
+                        cookies = draft?.cookies.orEmpty().ifBlank {
+                            cookiesForDownload(url, draft?.referer.orEmpty().ifBlank { activeTab.url })
                         }
                     )
                     showNewDownloadDialog = false
@@ -4658,7 +4714,7 @@ fun BreezeBrowserApp(
         }
 
         // Compact Home shortcut Video Player popup (Close on left, Settings icon on right)
-        if (showVideoLauncherDialog) {
+        if (showVideoLauncherDialog && !isProfileLockGateVisible) {
             VideoPlayerLauncherDialog(
                 onDismiss = { showVideoLauncherDialog = false },
                 onOpenSettings = {
@@ -5402,7 +5458,7 @@ fun BreezeBrowserApp(
 
         // Chrome-style full-screen Search Overlay (suggestions, favorites, history, trending)
         SearchOverlayPage(
-            visible = showSearchOverlay,
+            visible = showSearchOverlay && !isProfileLockGateVisible,
             initialQuery = searchOverlayInitialQuery,
             isIncognito = activeTab.isIncognito,
             selectedEngine = searchEngine,
@@ -5426,6 +5482,25 @@ fun BreezeBrowserApp(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Lock gate sits above every screen, sheet, menu, and search overlay so nothing leaks behind it.
+        if (isProfileLockGateVisible) {
+            ProfileLockGateOverlay(
+                profile = activeProfile,
+                fallbackProfiles = profiles.filter { it.id != activeProfile.id && !it.isLocked },
+                onUnlockClick = {
+                    runWithAuth(
+                        title = "Unlock ${activeProfile.label}",
+                        subtitle = "Confirm your phone PIN or fingerprint to continue"
+                    ) {
+                        isProfileLockGateVisible = false
+                    }
+                },
+                onSwitchFallback = { alt ->
+                    performProfileSwitch(alt)
+                }
+            )
+        }
 
         if (showLaunchSplash) {
             BreezeLaunchSplashOverlay(

@@ -65,9 +65,13 @@ object MultiPartDownloader {
     private const val CONNECT_TIMEOUT_MS = 15_000
     private const val READ_TIMEOUT_MS = 30_000
     private const val MAX_REDIRECTS = 10
+    private const val IO_BUFFER_BYTES = 256 * 1024
 
     const val DEFAULT_USER_AGENT =
-        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
+
+    private const val FALLBACK_GENERIC_UA =
+        "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
 
     private val BINARY_EXTENSIONS = setOf(
         "MKV", "MP4", "WEBM", "MOV", "AVI", "FLV", "M4V", "WMV", "TS",
@@ -78,13 +82,24 @@ object MultiPartDownloader {
         "PNG", "JPG", "JPEG", "WEBP", "GIF", "AVIF", "BMP"
     )
 
+    private enum class HeaderProfile {
+        BROWSER_WITH_REFERER,
+        BROWSER_NO_REFERER,
+        MINIMAL_BROWSER,
+        GENERIC_UA_NO_REFERER
+    }
+
     private data class OpenConnectionResult(
         val connection: HttpURLConnection,
         val finalUrl: String,
-        val responseCode: Int
+        val responseCode: Int,
+        val headerProfile: HeaderProfile,
+        val cookies: String? = null
     )
 
-    private class RangeNotSupportedException : RuntimeException("Server ignored Range header")
+    private class RangeNotSupportedException(reason: String = "Server ignored Range header") : RuntimeException(reason)
+
+    private class HttpStatusException(val code: Int, message: String) : IllegalStateException(message)
 
     fun isOnWifi(context: Context): Boolean {
         return try {
@@ -134,12 +149,40 @@ object MultiPartDownloader {
         }
     }
 
-    private fun safeGetCookie(url: String): String? {
-        return try {
+    fun mergeCookieStrings(vararg rawCookies: String?): String? {
+        val merged = LinkedHashMap<String, String>()
+        for (raw in rawCookies) {
+            if (raw.isNullOrBlank()) continue
+            for (part in raw.split(";")) {
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq > 0) {
+                    val name = trimmed.substring(0, eq).trim()
+                    val value = trimmed.substring(eq + 1).trim()
+                    if (name.isNotEmpty() && !merged.containsKey(name)) {
+                        merged[name] = value
+                    }
+                }
+            }
+        }
+        return if (merged.isEmpty()) null else merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    private fun safeGetCookie(url: String, extraCookies: String? = null, referer: String? = null): String? {
+        val urlCookie = try {
             CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null
         }
+        val refCookie = if (!referer.isNullOrBlank() && sameRegistrableHost(url, referer)) {
+            try {
+                CookieManager.getInstance().getCookie(referer)?.takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        // Never leak another domain's WebView cookies cross-origin; explicit caller cookies apply only on target.
+        return mergeCookieStrings(urlCookie, extraCookies, refCookie)
     }
 
     private fun safeSaveCookies(url: String, conn: HttpURLConnection) {
@@ -165,16 +208,57 @@ object MultiPartDownloader {
         }
     }
 
-    private fun originOf(url: String): String? {
+    private fun hostOf(url: String): String = try {
+        URI(url).host.orEmpty().lowercase(Locale.ROOT)
+    } catch (_: Exception) {
+        ""
+    }
+
+    private fun registrableDomain(host: String): String {
+        val parts = host.split('.').filter { it.isNotBlank() }
+        return if (parts.size >= 2) parts.takeLast(2).joinToString(".") else host
+    }
+
+    private fun sameRegistrableHost(urlA: String, urlB: String): Boolean {
+        val hA = hostOf(urlA)
+        val hB = hostOf(urlB)
+        return hA.isNotEmpty() && hB.isNotEmpty() && registrableDomain(hA) == registrableDomain(hB)
+    }
+
+    private fun secFetchSite(targetUrl: String, refererUrl: String?): String {
+        if (refererUrl.isNullOrBlank()) return "none"
         return try {
-            val u = URI(url)
-            val scheme = u.scheme ?: return null
-            val host = u.host ?: return null
-            val port = if (u.port > 0) ":${u.port}" else ""
-            "$scheme://$host$port"
+            val t = URI(targetUrl)
+            val r = URI(refererUrl)
+            val tHost = t.host.orEmpty().lowercase(Locale.ROOT)
+            val rHost = r.host.orEmpty().lowercase(Locale.ROOT)
+            when {
+                tHost.isEmpty() || rHost.isEmpty() -> "none"
+                t.scheme.equals(r.scheme, true) && tHost == rHost && t.port == r.port -> "same-origin"
+                registrableDomain(tHost) == registrableDomain(rHost) -> "same-site"
+                else -> "cross-site"
+            }
         } catch (_: Exception) {
-            null
+            "cross-site"
         }
+    }
+
+    private fun buildHeaderProfiles(referer: String?): List<HeaderProfile> {
+        return buildList {
+            if (!referer.isNullOrBlank()) add(HeaderProfile.BROWSER_WITH_REFERER)
+            add(HeaderProfile.BROWSER_NO_REFERER)
+            add(HeaderProfile.MINIMAL_BROWSER)
+            add(HeaderProfile.GENERIC_UA_NO_REFERER)
+        }
+    }
+
+    private fun formatHttpError(code: Int, fileName: String): String = when (code) {
+        401 -> "HTTP 401: Login required to download $fileName."
+        403 -> "HTTP 403: Server blocked direct download. Open the link in browser to pass site check and retry."
+        404 -> "HTTP 404: File not found on server."
+        410 -> "HTTP 410: Download link has expired."
+        429 -> "HTTP 429: Too many requests from server. Try again in a moment."
+        else -> "HTTP $code"
     }
 
     private fun openWithRedirects(
@@ -182,35 +266,63 @@ object MultiPartDownloader {
         method: String = "GET",
         userAgent: String? = null,
         referer: String? = null,
+        cookies: String? = null,
         rangeHeader: String? = null,
-        timeoutMs: Int = READ_TIMEOUT_MS
+        timeoutMs: Int = READ_TIMEOUT_MS,
+        profile: HeaderProfile = if (!referer.isNullOrBlank()) HeaderProfile.BROWSER_WITH_REFERER else HeaderProfile.BROWSER_NO_REFERER
     ): OpenConnectionResult {
         var currentUrl = initialUrl
-        val effectiveUa = userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
         val effectiveReferer = referer?.takeIf { it.isNotBlank() }
+        val effectiveUa = when (profile) {
+            HeaderProfile.GENERIC_UA_NO_REFERER -> FALLBACK_GENERIC_UA
+            else -> userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT
+        }
+        val includeReferer = profile == HeaderProfile.BROWSER_WITH_REFERER && effectiveReferer != null
+        val includeSecFetch = profile == HeaderProfile.BROWSER_WITH_REFERER || profile == HeaderProfile.BROWSER_NO_REFERER
 
+        var redirectCookies: String? = cookies
         for (hop in 0..MAX_REDIRECTS) {
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = method
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = timeoutMs
+                // Never send Origin on GET/HEAD downloads — many CDNs/Cloudflare/S3 mirrors return HTTP 403.
                 setRequestProperty("User-Agent", effectiveUa)
                 setRequestProperty("Accept", "*/*")
                 setRequestProperty("Accept-Language", "en-US,en;q=0.9")
                 setRequestProperty("Accept-Encoding", "identity")
                 setRequestProperty("Connection", "keep-alive")
-                if (effectiveReferer != null) {
-                    setRequestProperty("Referer", effectiveReferer)
-                    originOf(effectiveReferer)?.let { setRequestProperty("Origin", it) }
+                if (includeSecFetch) {
+                    setRequestProperty("Sec-Fetch-Dest", "document")
+                    setRequestProperty("Sec-Fetch-Mode", "navigate")
+                    setRequestProperty("Sec-Fetch-Site", secFetchSite(currentUrl, if (includeReferer) effectiveReferer else null))
+                    setRequestProperty("Upgrade-Insecure-Requests", "1")
                 }
-                safeGetCookie(currentUrl)?.let { setRequestProperty("Cookie", it) }
+                if (includeReferer) {
+                    setRequestProperty("Referer", effectiveReferer)
+                }
+                val hopCookies = if (hop == 0 || sameRegistrableHost(initialUrl, currentUrl)) {
+                    safeGetCookie(currentUrl, redirectCookies, if (includeReferer) effectiveReferer else null)
+                } else {
+                    // On cross-domain redirects send only cookies stored for the new host.
+                    safeGetCookie(currentUrl, null, null)
+                }
+                hopCookies?.let { setRequestProperty("Cookie", it) }
                 if (rangeHeader != null) {
                     setRequestProperty("Range", rangeHeader)
                 }
             }
             val code = conn.responseCode
             safeSaveCookies(currentUrl, conn)
+            val setCookies = conn.headerFields
+                ?.filterKeys { it != null && it.equals("Set-Cookie", ignoreCase = true) }
+                ?.values?.flatten()
+                ?.mapNotNull { it.substringBefore(';').trim().takeIf { p -> p.contains('=') } }
+                ?.joinToString("; ")
+            if (!setCookies.isNullOrBlank()) {
+                redirectCookies = mergeCookieStrings(setCookies, redirectCookies)
+            }
 
             if (code in listOf(301, 302, 303, 307, 308)) {
                 val loc = conn.getHeaderField("Location")
@@ -221,9 +333,19 @@ object MultiPartDownloader {
                 currentUrl = resolveRedirectUrl(currentUrl, loc)
                 continue
             }
-            return OpenConnectionResult(conn, currentUrl, code)
+            return OpenConnectionResult(conn, currentUrl, code, profile, redirectCookies)
         }
         throw IllegalStateException("Too many redirects")
+    }
+
+    /**
+     * Parses Content-Range header like "bytes 0-99/500" -> (start=0, total=500).
+     */
+    private fun parseContentRangeStart(contentRange: String?): Long {
+        if (contentRange.isNullOrBlank()) return -1L
+        val match = Regex("""bytes\s+(\d+)-\d+/(\d+|\*)""", RegexOption.IGNORE_CASE).find(contentRange.trim())
+            ?: return -1L
+        return match.groupValues[1].toLongOrNull() ?: -1L
     }
 
     private fun parseContentRangeTotal(contentRange: String?): Long {
@@ -243,114 +365,166 @@ object MultiPartDownloader {
         return ext in BINARY_EXTENSIONS
     }
 
+    private data class InternalProbeResult(
+        val publicResult: LinkProbeResult,
+        val headerProfile: HeaderProfile,
+        val cookies: String? = null
+    )
+
     suspend fun probeLink(
         rawUrl: String,
         userAgent: String? = null,
-        referer: String? = null
-    ): LinkProbeResult = withContext(Dispatchers.IO) {
+        referer: String? = null,
+        cookies: String? = null
+    ): LinkProbeResult = probeLinkInternal(rawUrl, userAgent, referer, cookies).publicResult
+
+    private suspend fun probeLinkInternal(
+        rawUrl: String,
+        userAgent: String? = null,
+        referer: String? = null,
+        cookies: String? = null
+    ): InternalProbeResult = withContext(Dispatchers.IO) {
         val normalized = rawUrl.trim()
+        val profiles = buildHeaderProfiles(referer)
+        val defaultProfile = profiles.first()
         if (!normalized.startsWith("http://", true) && !normalized.startsWith("https://", true)) {
-            return@withContext LinkProbeResult(
-                url = normalized,
-                fileName = guessFileName(normalized, null, ""),
-                extension = extractExt(normalized),
-                mimeType = "",
-                contentLength = -1L,
-                supportsRange = false,
-                ok = false,
-                error = "Invalid URL scheme"
+            return@withContext InternalProbeResult(
+                LinkProbeResult(
+                    url = normalized,
+                    fileName = guessFileName(normalized, null, ""),
+                    extension = extractExt(normalized),
+                    mimeType = "",
+                    contentLength = -1L,
+                    supportsRange = false,
+                    ok = false,
+                    error = "Invalid URL scheme"
+                ),
+                defaultProfile
             )
         }
 
-        // 1) Try HEAD first
         var finalUrl = normalized
         var contentType = ""
         var length = -1L
         var supportsRange = false
         var contentDisp: String? = null
-        var headOk = false
-        var headError = ""
+        var ok = false
+        var lastError = ""
+        var winningProfile = defaultProfile
+        var winningCookies: String? = cookies
 
-        var opened: OpenConnectionResult? = null
+        // 1) Try HEAD quickly with primary profile first; if blocked (403/405/501) move immediately to GET probes.
+        var headOpened: OpenConnectionResult? = null
         try {
-            opened = openWithRedirects(
+            headOpened = openWithRedirects(
                 initialUrl = normalized,
                 method = "HEAD",
                 userAgent = userAgent,
                 referer = referer,
-                timeoutMs = CONNECT_TIMEOUT_MS
+                cookies = cookies,
+                timeoutMs = CONNECT_TIMEOUT_MS,
+                profile = defaultProfile
             )
-            finalUrl = opened.finalUrl
-            val code = opened.responseCode
-            contentType = opened.connection.contentType.orEmpty().substringBefore(';').trim()
-            length = opened.connection.contentLengthLong
-            val acceptRanges = opened.connection.getHeaderField("Accept-Ranges").orEmpty()
-            supportsRange = acceptRanges.contains("bytes", ignoreCase = true) && length > 0L
-            contentDisp = opened.connection.getHeaderField("Content-Disposition")
-            headOk = code in 200..299
-            if (!headOk) headError = "HTTP $code"
+            finalUrl = headOpened.finalUrl
+            val code = headOpened.responseCode
+            if (code in 200..299) {
+                contentType = headOpened.connection.contentType.orEmpty().substringBefore(';').trim()
+                length = headOpened.connection.contentLengthLong
+                val acceptRanges = headOpened.connection.getHeaderField("Accept-Ranges").orEmpty()
+                supportsRange = acceptRanges.contains("bytes", ignoreCase = true) && length > 0L
+                contentDisp = headOpened.connection.getHeaderField("Content-Disposition")
+                ok = true
+                winningProfile = defaultProfile
+                winningCookies = headOpened.cookies ?: winningCookies
+            } else {
+                lastError = "HTTP $code"
+            }
         } catch (e: Exception) {
-            headError = e.message ?: "HEAD failed"
+            lastError = e.message ?: "HEAD failed"
         } finally {
-            opened?.connection?.disconnect()
+            headOpened?.connection?.disconnect()
         }
 
-        // 2) Fallback to GET with Range: bytes=0-0 if HEAD failed, returned unknown size, or didn't report ranges
-        if (!headOk || length <= 0L || !supportsRange || isHtmlResponse(contentType)) {
-            var getOpened: OpenConnectionResult? = null
-            try {
-                getOpened = openWithRedirects(
-                    initialUrl = finalUrl,
-                    method = "GET",
-                    userAgent = userAgent,
-                    referer = referer,
-                    rangeHeader = "bytes=0-0",
-                    timeoutMs = CONNECT_TIMEOUT_MS
-                )
-                val code = getOpened.responseCode
-                finalUrl = getOpened.finalUrl
-                val getType = getOpened.connection.contentType.orEmpty().substringBefore(';').trim()
-                val getDisp = getOpened.connection.getHeaderField("Content-Disposition")
-                val acceptRanges = getOpened.connection.getHeaderField("Accept-Ranges").orEmpty()
-                val contentRange = getOpened.connection.getHeaderField("Content-Range")
-                val rangeTotal = parseContentRangeTotal(contentRange)
+        // 2) If HEAD failed, returned 403/405, unknown size, HTML, or didn't report ranges,
+        // probe with GET across header profiles (first with Range: bytes=0-, then plain GET if 403/416).
+        if (!ok || length <= 0L || !supportsRange || isHtmlResponse(contentType)) {
+            outer@ for (profile in profiles) {
+                val attempts = listOf("bytes=0-", null)
+                for (rangeHdr in attempts) {
+                    var getOpened: OpenConnectionResult? = null
+                    try {
+                        getOpened = openWithRedirects(
+                            initialUrl = if (ok) finalUrl else normalized,
+                            method = "GET",
+                            userAgent = userAgent,
+                            referer = referer,
+                            cookies = cookies,
+                            rangeHeader = rangeHdr,
+                            timeoutMs = CONNECT_TIMEOUT_MS,
+                            profile = profile
+                        )
+                        val code = getOpened.responseCode
+                        val getType = getOpened.connection.contentType.orEmpty().substringBefore(';').trim()
+                        val getDisp = getOpened.connection.getHeaderField("Content-Disposition")
+                        val acceptRanges = getOpened.connection.getHeaderField("Accept-Ranges").orEmpty()
+                        val contentRange = getOpened.connection.getHeaderField("Content-Range")
+                        val rangeTotal = parseContentRangeTotal(contentRange)
 
-                if (code == HttpURLConnection.HTTP_PARTIAL || code in 200..299) {
-                    if (getType.isNotBlank()) contentType = getType
-                    if (!getDisp.isNullOrBlank()) contentDisp = getDisp
-                    if (code == HttpURLConnection.HTTP_PARTIAL) {
-                        supportsRange = true
-                        if (rangeTotal > 0L) length = rangeTotal
-                    } else {
-                        val cl = getOpened.connection.contentLengthLong
-                        if (cl > 0L) length = cl
-                        if (acceptRanges.contains("bytes", ignoreCase = true) && length > 0L) {
-                            supportsRange = true
+                        if (code == HttpURLConnection.HTTP_PARTIAL || code in 200..299) {
+                            finalUrl = getOpened.finalUrl
+                            if (getType.isNotBlank()) contentType = getType
+                            if (!getDisp.isNullOrBlank()) contentDisp = getDisp
+                            if (code == HttpURLConnection.HTTP_PARTIAL) {
+                                supportsRange = true
+                                if (rangeTotal > 0L) length = rangeTotal
+                            } else {
+                                val cl = getOpened.connection.contentLengthLong
+                                if (cl > 0L) length = cl
+                                if (acceptRanges.contains("bytes", ignoreCase = true) && length > 0L) {
+                                    supportsRange = true
+                                }
+                            }
+                            ok = true
+                            lastError = ""
+                            winningProfile = profile
+                            winningCookies = getOpened.cookies ?: winningCookies
+                            break@outer
+                        } else if (rangeHdr != null && (code == 416 || code == 403 || code == 400)) {
+                            // Server rejected Range probe; retry same profile without Range header.
+                            lastError = "HTTP $code"
+                            continue
+                        } else if (!ok) {
+                            lastError = "HTTP $code"
+                            if (code != 403 && code != 406 && code != 400) {
+                                // Only continue header fallback on header-sensitive errors.
+                                break@outer
+                            }
                         }
+                    } catch (e: Exception) {
+                        if (!ok) lastError = e.message ?: lastError
+                        break
+                    } finally {
+                        getOpened?.connection?.disconnect()
                     }
-                    headOk = true
-                    headError = ""
-                } else if (!headOk) {
-                    headError = "HTTP $code"
                 }
-            } catch (e: Exception) {
-                if (!headOk) headError = e.message ?: headError
-            } finally {
-                getOpened?.connection?.disconnect()
             }
         }
 
         val name = guessFileName(finalUrl, contentDisp, contentType)
         val ext = extractExt(name).ifBlank { extFromMime(contentType) }
-        LinkProbeResult(
-            url = finalUrl,
-            fileName = name,
-            extension = ext,
-            mimeType = contentType,
-            contentLength = length,
-            supportsRange = supportsRange && length > 0L,
-            ok = headOk,
-            error = headError
+        InternalProbeResult(
+            LinkProbeResult(
+                url = finalUrl,
+                fileName = name,
+                extension = ext,
+                mimeType = contentType,
+                contentLength = length,
+                supportsRange = supportsRange && length > 0L,
+                ok = ok,
+                error = lastError
+            ),
+            winningProfile,
+            winningCookies
         )
     }
 
@@ -361,7 +535,8 @@ object MultiPartDownloader {
         rawUrl: String,
         settings: DownloadSettingsState,
         userAgent: String? = null,
-        referer: String? = null
+        referer: String? = null,
+        cookies: String? = null
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val target = rawUrl.trim()
         if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
@@ -374,6 +549,7 @@ object MultiPartDownloader {
                 method = "GET",
                 userAgent = userAgent,
                 referer = referer,
+                cookies = cookies,
                 timeoutMs = READ_TIMEOUT_MS
             )
             val finalUrl = opened.finalUrl
@@ -476,14 +652,50 @@ object MultiPartDownloader {
         outputDir: File,
         userAgent: String? = null,
         referer: String? = null,
+        cookies: String? = null,
+        existingFilePath: String? = null,
+        onProgress: (DownloadProgressUpdate) -> Unit
+    ): Result<File> = downloadFileToDir(
+        url = url,
+        fileName = fileName,
+        partsRequested = partsRequested,
+        retryLimit = retryLimit,
+        retryIntervalSec = retryIntervalSec,
+        speedLimitKBps = speedLimitKBps,
+        outputDir = outputDir,
+        userAgent = userAgent,
+        referer = referer,
+        cookies = cookies,
+        existingFilePath = existingFilePath,
+        onProgress = onProgress
+    )
+
+    internal suspend fun downloadFileToDir(
+        url: String,
+        fileName: String,
+        partsRequested: Int,
+        retryLimit: Int,
+        retryIntervalSec: Int,
+        speedLimitKBps: Int,
+        outputDir: File,
+        userAgent: String? = null,
+        referer: String? = null,
+        cookies: String? = null,
         existingFilePath: String? = null,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!outputDir.exists()) outputDir.mkdirs()
 
         val destFile = resolveDestinationFile(outputDir, fileName, existingFilePath)
-        val probe = probeLink(url, userAgent = userAgent, referer = referer)
+        val probed = probeLinkInternal(url, userAgent = userAgent, referer = referer, cookies = cookies)
+        val probe = probed.publicResult
+        val winningProfile = probed.headerProfile
         val targetUrl = if (probe.ok && probe.url.isNotBlank()) probe.url else url
+        val effectiveCookies = if (sameRegistrableHost(url, targetUrl)) {
+            mergeCookieStrings(probed.cookies, cookies)
+        } else {
+            cookies
+        }
 
         if (expectsBinaryFile(destFile.name, targetUrl) && probe.ok && isHtmlResponse(probe.mimeType)) {
             return@withContext Result.failure(
@@ -515,13 +727,15 @@ object MultiPartDownloader {
                             destFile = destFile,
                             userAgent = userAgent,
                             referer = referer,
+                            cookies = effectiveCookies,
+                            headerProfile = winningProfile,
                             onProgress = onProgress
                         )
                     } catch (_: RangeNotSupportedException) {
-                        // Server ignored Range header during parallel fetch; safely fall back to single stream.
+                        // Server rejected parallel Range (200/403/416/429/503); fall back immediately to single stream.
                         cleanPartFiles(destFile, effectiveParts)
                         effectiveParts = 1
-                        runSingleStream(
+                        runSingleStreamWithFallbacks(
                             url = targetUrl,
                             expectedFileName = destFile.name,
                             totalBytes = total,
@@ -529,12 +743,14 @@ object MultiPartDownloader {
                             destFile = destFile,
                             userAgent = userAgent,
                             referer = referer,
+                            cookies = effectiveCookies,
+                            preferredProfile = winningProfile,
                             allowResume = false,
                             onProgress = onProgress
                         )
                     }
                 } else {
-                    runSingleStream(
+                    runSingleStreamWithFallbacks(
                         url = targetUrl,
                         expectedFileName = destFile.name,
                         totalBytes = total,
@@ -542,6 +758,8 @@ object MultiPartDownloader {
                         destFile = destFile,
                         userAgent = userAgent,
                         referer = referer,
+                        cookies = effectiveCookies,
+                        preferredProfile = winningProfile,
                         allowResume = probe.supportsRange,
                         onProgress = onProgress
                     )
@@ -549,9 +767,18 @@ object MultiPartDownloader {
                 return@withContext Result.success(destFile)
             } catch (ce: CancellationException) {
                 throw ce
+            } catch (e: HttpStatusException) {
+                lastError = e
+                // Do not waste retry attempts on permanent HTTP rejections (401/403/404/410)
+                if (e.code in setOf(401, 403, 404, 410)) {
+                    break
+                }
+                if (!coroutineContext.isActive) break
+                if (attempt < maxAttempts) {
+                    delay(retryIntervalSec.coerceIn(1, 60) * 1000L)
+                }
             } catch (e: Exception) {
                 lastError = e
-                // Do not retry permanent HTML-instead-of-binary errors
                 if (e.message?.contains("webpage instead of", ignoreCase = true) == true) {
                     break
                 }
@@ -592,6 +819,8 @@ object MultiPartDownloader {
         destFile: File,
         userAgent: String?,
         referer: String?,
+        cookies: String?,
+        headerProfile: HeaderProfile,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) = coroutineScope {
         val partFiles = Array(parts) { idx -> File(destFile.parentFile, "${destFile.name}.part$idx") }
@@ -634,8 +863,10 @@ object MultiPartDownloader {
                         method = "GET",
                         userAgent = userAgent,
                         referer = referer,
+                        cookies = cookies,
                         rangeHeader = "bytes=$reqStart-$segEnd",
-                        timeoutMs = READ_TIMEOUT_MS
+                        timeoutMs = READ_TIMEOUT_MS,
+                        profile = headerProfile
                     )
                     val code = opened.responseCode
                     val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
@@ -643,12 +874,20 @@ object MultiPartDownloader {
                     if (expectsBinaryFile(expectedFileName, opened.finalUrl) && isHtmlResponse(ctype)) {
                         throw IllegalStateException("Server returned a webpage instead of $expectedFileName")
                     }
-                    if (code == HttpURLConnection.HTTP_OK) {
+                    // Fall back immediately to single stream when server throttles/rejects parallel Range requests.
+                    if (code == HttpURLConnection.HTTP_OK || code == 403 || code == 416 || code == 429 || code == 503) {
                         rangeRejected.set(true)
-                        throw RangeNotSupportedException()
+                        throw RangeNotSupportedException("HTTP $code on parallel range")
                     }
                     if (code != HttpURLConnection.HTTP_PARTIAL) {
-                        throw IllegalStateException("HTTP $code")
+                        throw HttpStatusException(code, formatHttpError(code, expectedFileName))
+                    }
+                    val contentRange = opened.connection.getHeaderField("Content-Range")
+                    val rangeStart = parseContentRangeStart(contentRange)
+                    val rangeTotal = parseContentRangeTotal(contentRange)
+                    if ((rangeStart >= 0L && rangeStart != reqStart) || (rangeTotal > 0L && rangeTotal != totalBytes)) {
+                        rangeRejected.set(true)
+                        throw RangeNotSupportedException("Mismatched Content-Range: $contentRange")
                     }
 
                     val append = already > 0L
@@ -713,7 +952,7 @@ object MultiPartDownloader {
 
         // Merge segments into final destination file
         FileOutputStream(destFile, false).use { out ->
-            val buf = ByteArray(32 * 1024)
+            val buf = ByteArray(IO_BUFFER_BYTES)
             partFiles.forEach { part ->
                 part.inputStream().use { input ->
                     while (true) {
@@ -738,6 +977,51 @@ object MultiPartDownloader {
         )
     }
 
+    private suspend fun runSingleStreamWithFallbacks(
+        url: String,
+        expectedFileName: String,
+        totalBytes: Long,
+        speedLimitKBps: Int,
+        destFile: File,
+        userAgent: String?,
+        referer: String?,
+        cookies: String?,
+        preferredProfile: HeaderProfile,
+        allowResume: Boolean,
+        onProgress: (DownloadProgressUpdate) -> Unit
+    ) {
+        val ordered = buildList {
+            add(preferredProfile)
+            buildHeaderProfiles(referer).forEach { if (it !in this) add(it) }
+        }
+        var lastError: Exception? = null
+        for ((index, profile) in ordered.withIndex()) {
+            try {
+                runSingleStream(
+                    url = url,
+                    expectedFileName = expectedFileName,
+                    totalBytes = totalBytes,
+                    speedLimitKBps = speedLimitKBps,
+                    destFile = destFile,
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookies = cookies,
+                    headerProfile = profile,
+                    allowResume = allowResume && index == 0,
+                    onProgress = onProgress
+                )
+                return
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: HttpStatusException) {
+                lastError = e
+                // Only cycle header profiles on header-sensitive rejections (403/406/400/416).
+                if (e.code !in setOf(403, 406, 400, 416)) throw e
+            }
+        }
+        throw lastError ?: IllegalStateException("Download failed")
+    }
+
     private suspend fun runSingleStream(
         url: String,
         expectedFileName: String,
@@ -746,10 +1030,12 @@ object MultiPartDownloader {
         destFile: File,
         userAgent: String?,
         referer: String?,
+        cookies: String?,
+        headerProfile: HeaderProfile,
         allowResume: Boolean,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) = withContext(Dispatchers.IO) {
-        val existingBytes = if (allowResume && destFile.exists()) destFile.length() else 0L
+        var existingBytes = if (allowResume && destFile.exists()) destFile.length() else 0L
         var opened: OpenConnectionResult? = null
         try {
             opened = openWithRedirects(
@@ -757,17 +1043,49 @@ object MultiPartDownloader {
                 method = "GET",
                 userAgent = userAgent,
                 referer = referer,
+                cookies = cookies,
                 rangeHeader = if (existingBytes > 0L) "bytes=$existingBytes-" else null,
-                timeoutMs = READ_TIMEOUT_MS
+                timeoutMs = READ_TIMEOUT_MS,
+                profile = headerProfile
             )
-            val code = opened.responseCode
-            val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
+            var code = opened.responseCode
+            // Handle HTTP 416 on resume cleanly like ClintBrowser: already complete or restart from byte 0.
+            if (code == 416 && existingBytes > 0L) {
+                val remoteTotal = parseContentRangeTotal(opened.connection.getHeaderField("Content-Range"))
+                if (remoteTotal > 0L && existingBytes == remoteTotal) {
+                    onProgress(
+                        DownloadProgressUpdate(
+                            downloadedBytes = existingBytes,
+                            totalBytes = remoteTotal,
+                            speedBytesPerSec = 0L,
+                            partsProgress = listOf(1f),
+                            resumable = allowResume,
+                            filePath = destFile.absolutePath
+                        )
+                    )
+                    return@withContext
+                }
+                opened.connection.disconnect()
+                existingBytes = 0L
+                opened = openWithRedirects(
+                    initialUrl = url,
+                    method = "GET",
+                    userAgent = userAgent,
+                    referer = referer,
+                    cookies = cookies,
+                    rangeHeader = null,
+                    timeoutMs = READ_TIMEOUT_MS,
+                    profile = headerProfile
+                )
+                code = opened.responseCode
+            }
 
+            val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
             if (expectsBinaryFile(expectedFileName, opened.finalUrl) && isHtmlResponse(ctype)) {
                 throw IllegalStateException("Server returned a webpage instead of $expectedFileName")
             }
             if (code !in 200..299) {
-                throw IllegalStateException("HTTP $code")
+                throw HttpStatusException(code, formatHttpError(code, expectedFileName))
             }
 
             val isResumed = code == HttpURLConnection.HTTP_PARTIAL && existingBytes > 0L
@@ -844,7 +1162,7 @@ object MultiPartDownloader {
         limitKBps: Int,
         onChunk: (Long) -> Boolean
     ) {
-        val buf = ByteArray(32 * 1024)
+        val buf = ByteArray(IO_BUFFER_BYTES)
         val windowStart = System.nanoTime()
         var bytesInWindow = 0L
         while (true) {

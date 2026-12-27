@@ -229,7 +229,8 @@ fun NewDownloadDialog(
             val res = MultiPartDownloader.probeLink(
                 rawUrl = trimmed,
                 userAgent = draft?.userAgent,
-                referer = draft?.referer
+                referer = draft?.referer,
+                cookies = draft?.cookies
             )
             isFetching = false
             isFetched = true
