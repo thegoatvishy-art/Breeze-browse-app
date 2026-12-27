@@ -31,7 +31,7 @@ jobs:
           INPUT_TAG: ${{ github.event.inputs.tag }}
           REF_NAME: ${{ github.ref_name }}
         run: |
-          TAG="${INPUT_TAG:-$REF_NAME}"
+          TAG="$(echo "${INPUT_TAG:-$REF_NAME}" | tr -d '[:space:]')"
           if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.-]+)?$ ]]; then
             echo "ERROR: Invalid release tag '$TAG'. Expected format like v1.0.0"
             exit 1
@@ -72,17 +72,37 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
-      - name: Ensure Android SDK Platform 35 is installed
+      - name: Configure Android SDK environment and licenses
         run: |
+          set -euo pipefail
+          SDK_DIR="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [ -z "$SDK_DIR" ]; then
+            echo "ERROR: ANDROID_SDK_ROOT / ANDROID_HOME is not set"
+            exit 1
+          fi
+          echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
           yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          test -d "$SDK_DIR/platform-tools"
+          test -d "$SDK_DIR/platforms/android-35"
+          test -d "$SDK_DIR/build-tools/35.0.0"
+          echo "Verified Android SDK at $SDK_DIR"
 
       - name: Set up Gradle with caching
         uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: true
 
       - name: Ensure Gradle wrapper is executable
-        run: chmod +x ./gradlew
+        run: |
+          set -euo pipefail
+          chmod +x ./gradlew
+          test -f ./gradle/wrapper/gradle-wrapper.jar
+          test -f ./gradle/wrapper/gradle-wrapper.properties
 
       - name: Decode and validate release keystore
         env:
@@ -93,13 +113,17 @@ jobs:
           set -euo pipefail
           KEYSTORE_PATH="$RUNNER_TEMP/breeze-release.jks"
           printf '%s' "$BREEZE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          test -s "$KEYSTORE_PATH"
           chmod 600 "$KEYSTORE_PATH"
-          keytool -list \
+          ALIAS_INFO=$(keytool -list \
             -keystore "$KEYSTORE_PATH" \
             -alias "$BREEZE_KEY_ALIAS" \
-            -storepass:env BREEZE_KEYSTORE_PASSWORD \
-            > /dev/null
-          echo "Release keystore decoded and verified."
+            -storepass:env BREEZE_KEYSTORE_PASSWORD 2>&1)
+          if ! echo "$ALIAS_INFO" | grep -qi "PrivateKeyEntry"; then
+            echo "ERROR: Key alias '$BREEZE_KEY_ALIAS' is not a PrivateKeyEntry in the decoded keystore."
+            exit 1
+          fi
+          echo "Release keystore decoded and PrivateKeyEntry verified."
 
       - name: Run unit tests and build signed release APK
         env:
@@ -142,6 +166,11 @@ jobs:
           VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$SRC_APK" 2>&1)
           echo "$VERIFY_OUT" | tee -a release-logs/apk-verification.log
 
+          if ! echo "$VERIFY_OUT" | grep -q "Verifies"; then
+            echo "ERROR: apksigner verification did not report 'Verifies'! Aborting release."
+            exit 1
+          fi
+
           if echo "$VERIFY_OUT" | grep -qi "CN=Android Debug"; then
             echo "ERROR: Release APK is signed with a debug certificate! Aborting release."
             exit 1
@@ -149,8 +178,10 @@ jobs:
 
           mkdir -p release-dist
           cp "$SRC_APK" "release-dist/${APK_NAME}"
+          test -s "release-dist/${APK_NAME}"
           (cd release-dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           APK_SHA256=$(awk '{print $1}' "release-dist/${APK_NAME}.sha256")
+          test -n "$APK_SHA256"
           APK_SIZE=$(du -h "release-dist/${APK_NAME}" | awk '{print $1}')
           echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
           echo "size=${APK_SIZE}" >> "$GITHUB_OUTPUT"

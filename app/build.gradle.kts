@@ -45,12 +45,17 @@ android {
         )
     }
 
+    val localDebugKeystore = file("${rootDir}/debug.keystore")
+    val hasLocalDebugKeystore = localDebugKeystore.isFile
+
     signingConfigs {
         create("debugConfig") {
-            storeFile = file("${rootDir}/debug.keystore")
-            storePassword = "android"
-            keyAlias = "androiddebugkey"
-            keyPassword = "android"
+            if (hasLocalDebugKeystore) {
+                storeFile = localDebugKeystore
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
         }
         if (hasReleaseSigning) {
             create("release") {
@@ -71,7 +76,7 @@ android {
                 "proguard-rules.pro"
             )
             // Production CI sets BREEZE_REQUIRE_RELEASE_SIGNING=true so unsigned/debug fallbacks are impossible.
-            // Local preview builds without env vars retain debug signing for inspection only.
+            // Local preview builds without env vars retain standard debug signing for inspection only.
             signingConfig = if (hasReleaseSigning) {
                 signingConfigs.getByName("release")
             } else {
@@ -81,7 +86,11 @@ android {
         debug {
             isMinifyEnabled = false
             applicationIdSuffix = ".debug"
-            signingConfig = signingConfigs.getByName("debugConfig")
+            signingConfig = if (hasLocalDebugKeystore) {
+                signingConfigs.getByName("debugConfig")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
