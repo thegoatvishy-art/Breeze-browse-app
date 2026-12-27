@@ -99,7 +99,6 @@ jobs:
             exit 1
           fi
 
-          mkdir -p ci-artifacts/apks
           for apk in "${APK_FILES[@]}"; do
             echo "--- Verifying: $apk ---" | tee -a ci-logs/apk-verification.log
             test -s "$apk"
@@ -107,26 +106,16 @@ jobs:
             unzip -t "$apk" > /dev/null
             "$APKSIGNER" verify --verbose --print-certs "$apk" 2>&1 | tee -a ci-logs/apk-verification.log
             sha256sum "$apk" | tee -a ci-logs/apk-verification.log
-            cp "$apk" ci-artifacts/apks/
           done
 
-      - name: Upload APK artifacts
-        if: success()
-        uses: actions/upload-artifact@v4
-        with:
-          name: breeze-browser-ci-apks-${{ github.sha }}
-          path: ci-artifacts/apks/*.apk
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload build logs and test reports
+      - name: Print build and test summary
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: breeze-browser-ci-logs-${{ github.sha }}
-          path: |
-            ci-logs/
-            app/build/test-results/
-            app/build/reports/tests/
-          if-no-files-found: ignore
-          retention-days: 14
+        run: |
+          if [ -d app/build/test-results/testDebugUnitTest ]; then
+            python3 -c 'import glob, xml.etree.ElementTree as ET; files = glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml"); tests = sum(int(ET.parse(f).getroot().attrib["tests"]) for f in files); fails = sum(int(ET.parse(f).getroot().attrib["failures"]) + int(ET.parse(f).getroot().attrib["errors"]) for f in files); print(f"Unit Test Summary: {tests} tests, {fails} failures")'
+          fi
+          if [ -f ci-logs/apk-verification.log ]; then
+            echo "--- APK Verification Log ---"
+            cat ci-logs/apk-verification.log
+          fi
+
