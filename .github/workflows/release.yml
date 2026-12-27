@@ -1,0 +1,200 @@
+name: Android Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build and publish (e.g., v1.0.0)"
+        required: true
+        type: string
+
+concurrency:
+  group: android-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build Signed APK & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.-]+)?$ ]]; then
+            echo "ERROR: Invalid release tag '$TAG'. Expected format like v1.0.0"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "apk_name=Breeze-Browser-${TAG}.apk" >> "$GITHUB_OUTPUT"
+
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Validate required signing secrets
+        env:
+          BREEZE_KEYSTORE_BASE64: ${{ secrets.BREEZE_KEYSTORE_BASE64 }}
+          BREEZE_KEYSTORE_PASSWORD: ${{ secrets.BREEZE_KEYSTORE_PASSWORD }}
+          BREEZE_KEY_ALIAS: ${{ secrets.BREEZE_KEY_ALIAS }}
+          BREEZE_KEY_PASSWORD: ${{ secrets.BREEZE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          MISSING=0
+          for var in BREEZE_KEYSTORE_BASE64 BREEZE_KEYSTORE_PASSWORD BREEZE_KEY_ALIAS BREEZE_KEY_PASSWORD; do
+            if [ -z "${!var:-}" ]; then
+              echo "ERROR: Missing required GitHub Secret: $var"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -ne 0 ]; then
+            echo "Production release aborted. Configure all 4 signing secrets in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android SDK Platform 35 is installed
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Decode and validate release keystore
+        env:
+          BREEZE_KEYSTORE_BASE64: ${{ secrets.BREEZE_KEYSTORE_BASE64 }}
+          BREEZE_KEYSTORE_PASSWORD: ${{ secrets.BREEZE_KEYSTORE_PASSWORD }}
+          BREEZE_KEY_ALIAS: ${{ secrets.BREEZE_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="$RUNNER_TEMP/breeze-release.jks"
+          printf '%s' "$BREEZE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+          chmod 600 "$KEYSTORE_PATH"
+          keytool -list \
+            -keystore "$KEYSTORE_PATH" \
+            -alias "$BREEZE_KEY_ALIAS" \
+            -storepass:env BREEZE_KEYSTORE_PASSWORD \
+            > /dev/null
+          echo "Release keystore decoded and verified."
+
+      - name: Run unit tests and build signed release APK
+        env:
+          BREEZE_KEYSTORE_PATH: ${{ runner.temp }}/breeze-release.jks
+          BREEZE_KEYSTORE_PASSWORD: ${{ secrets.BREEZE_KEYSTORE_PASSWORD }}
+          BREEZE_KEY_ALIAS: ${{ secrets.BREEZE_KEY_ALIAS }}
+          BREEZE_KEY_PASSWORD: ${{ secrets.BREEZE_KEY_PASSWORD }}
+          BREEZE_REQUIRE_RELEASE_SIGNING: "true"
+        run: |
+          set -euo pipefail
+          mkdir -p release-logs
+          ./gradlew :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee release-logs/unit-tests.log
+          ./gradlew :app:assembleRelease --stacktrace --console=plain 2>&1 | tee release-logs/assemble-release.log
+
+      - name: Discover, verify signature, and package release APK
+        id: pkg
+        env:
+          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found"
+            exit 1
+          fi
+
+          mapfile -t RELEASE_APKS < <(
+            find app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' ! -name '*-unsigned.apk' | sort
+          )
+          if [ "${#RELEASE_APKS[@]}" -ne 1 ]; then
+            echo "ERROR: Expected exactly 1 signed release APK, found ${#RELEASE_APKS[@]}:"
+            printf '  %s\n' "${RELEASE_APKS[@]}"
+            exit 1
+          fi
+
+          SRC_APK="${RELEASE_APKS[0]}"
+          echo "Discovered release APK: $SRC_APK" | tee release-logs/apk-verification.log
+          unzip -t "$SRC_APK" > /dev/null
+
+          VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$SRC_APK" 2>&1)
+          echo "$VERIFY_OUT" | tee -a release-logs/apk-verification.log
+
+          if echo "$VERIFY_OUT" | grep -qi "CN=Android Debug"; then
+            echo "ERROR: Release APK is signed with a debug certificate! Aborting release."
+            exit 1
+          fi
+
+          mkdir -p release-dist
+          cp "$SRC_APK" "release-dist/${APK_NAME}"
+          (cd release-dist && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
+          APK_SHA256=$(awk '{print $1}' "release-dist/${APK_NAME}.sha256")
+          APK_SIZE=$(du -h "release-dist/${APK_NAME}" | awk '{print $1}')
+          echo "sha256=${APK_SHA256}" >> "$GITHUB_OUTPUT"
+          echo "size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
+          echo "Verified release artifact: release-dist/${APK_NAME} (${APK_SIZE})" | tee -a release-logs/apk-verification.log
+
+      - name: Upload signed release APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: breeze-browser-release-${{ steps.meta.outputs.tag }}
+          path: |
+            release-dist/${{ steps.meta.outputs.apk_name }}
+            release-dist/${{ steps.meta.outputs.apk_name }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: breeze-browser-release-logs-${{ steps.meta.outputs.tag }}
+          path: |
+            release-logs/
+            app/build/test-results/
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Breeze Browser ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          draft: false
+          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
+          body: |
+            ### Installation
+            - **APK:** `${{ steps.meta.outputs.apk_name }}` (${{ steps.pkg.outputs.size }})
+            - **Requirements:** Android 8.0+ (`minSdk 26`), `arm64-v8a`
+            - **SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
+          files: |
+            release-dist/${{ steps.meta.outputs.apk_name }}
+            release-dist/${{ steps.meta.outputs.apk_name }}.sha256
+
+      - name: Clean up decoded keystore
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/breeze-release.jks"

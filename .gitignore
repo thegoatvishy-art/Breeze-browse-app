@@ -3,6 +3,7 @@
 *.aab
 *.ap_
 *.dex
+.build-outputs/
 
 # Files for the ART/Dalvik VM
 *.class
@@ -13,21 +14,40 @@ gen/
 out/
 release/
 
-# Gradle files
+# Gradle & Kotlin caches
 .gradle/
 build/
 app/build/
-
-# Local configuration file (sdk path, etc)
-local.properties
-
-# Kotlin
 .kotlin/
 
-# IntelliJ / Android Studio
+# Local configuration & environment secrets
+local.properties
+.env
+.env.*
+!.env.example
+keystore.properties
+signing.properties
+breeze-signing.env
+
+# Signing keystores & exported key backups (NEVER commit release signing material)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.pem
+*.base64
+*.b64
+.breeze-signing/
+!debug.keystore
+!debug.keystore.base64
+
+# IntelliJ / Android Studio / OS metadata
 *.iml
 .idea/
 .DS_Store
+Thumbs.db
 captures/
 .externalNativeBuild
 .cxx/
+*.log

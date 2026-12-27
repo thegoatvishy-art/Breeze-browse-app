@@ -1,0 +1,113 @@
+name: Android CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+concurrency:
+  group: android-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-verify:
+    name: Build, Test & Verify APKs
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Ensure Android SDK Platform 35 is installed
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle with caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: ${{ github.event_name == 'pull_request' }}
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x ./gradlew
+
+      - name: Check repository build environment
+        run: |
+          mkdir -p ci-logs
+          java -version 2>&1 | tee ci-logs/env.txt
+          ./gradlew --version 2>&1 | tee -a ci-logs/env.txt
+
+      - name: Run unit tests
+        run: |
+          ./gradlew :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee ci-logs/unit-tests.log
+
+      - name: Build debug APK
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace --console=plain 2>&1 | tee ci-logs/assemble-debug.log
+
+      - name: Build release APK (validation)
+        run: |
+          ./gradlew :app:assembleRelease --stacktrace --console=plain 2>&1 | tee ci-logs/assemble-release.log
+
+      - name: Discover and verify APKs
+        run: |
+          set -euo pipefail
+          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
+          if [ -z "$APKSIGNER" ]; then
+            echo "ERROR: apksigner not found in ANDROID_SDK_ROOT"
+            exit 1
+          fi
+          echo "Using apksigner: $APKSIGNER" | tee ci-logs/apk-verification.log
+
+          mapfile -t APK_FILES < <(find app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#APK_FILES[@]}" -eq 0 ]; then
+            echo "ERROR: No APK files discovered under app/build/outputs/apk" | tee -a ci-logs/apk-verification.log
+            exit 1
+          fi
+
+          mkdir -p ci-artifacts/apks
+          for apk in "${APK_FILES[@]}"; do
+            echo "--- Verifying: $apk ---" | tee -a ci-logs/apk-verification.log
+            test -s "$apk"
+            ls -lh "$apk" | tee -a ci-logs/apk-verification.log
+            unzip -t "$apk" > /dev/null
+            "$APKSIGNER" verify --verbose --print-certs "$apk" 2>&1 | tee -a ci-logs/apk-verification.log
+            sha256sum "$apk" | tee -a ci-logs/apk-verification.log
+            cp "$apk" ci-artifacts/apks/
+          done
+
+      - name: Upload APK artifacts
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: breeze-browser-ci-apks-${{ github.sha }}
+          path: ci-artifacts/apks/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build logs and test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: breeze-browser-ci-logs-${{ github.sha }}
+          path: |
+            ci-logs/
+            app/build/test-results/
+            app/build/reports/tests/
+          if-no-files-found: ignore
+          retention-days: 14

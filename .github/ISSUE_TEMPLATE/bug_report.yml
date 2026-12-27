@@ -1,0 +1,42 @@
+name: Bug Report
+description: Report a crash, visual glitch, or unexpected behavior in Breeze Browser.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Briefly describe the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the steps needed to reproduce the issue.
+      placeholder: |
+        1. Open Breeze Browser
+        2. Tap ...
+        3. Observe ...
+    validations:
+      required: true
+  - type: input
+    id: app_version
+    attributes:
+      label: Breeze Browser version
+      placeholder: "e.g., 1.0.0"
+    validations:
+      required: true
+  - type: input
+    id: device_info
+    attributes:
+      label: Android version & device model
+      placeholder: "e.g., Android 15, Pixel 8"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots (optional)
+      description: Paste redacted crash logs from About > Crash Logs. Remove any passwords or private URLs before posting.

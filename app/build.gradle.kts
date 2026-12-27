@@ -26,12 +26,39 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("BREEZE_KEYSTORE_PATH").orEmpty().trim()
+    val releaseKeystorePassword = System.getenv("BREEZE_KEYSTORE_PASSWORD").orEmpty()
+    val releaseKeyAlias = System.getenv("BREEZE_KEY_ALIAS").orEmpty().trim()
+    val releaseKeyPassword = System.getenv("BREEZE_KEY_PASSWORD").orEmpty()
+    val requireReleaseSigning = System.getenv("BREEZE_REQUIRE_RELEASE_SIGNING").equals("true", ignoreCase = true)
+
+    val hasReleaseSigning = releaseKeystorePath.isNotEmpty() &&
+        file(releaseKeystorePath).isFile &&
+        releaseKeystorePassword.isNotEmpty() &&
+        releaseKeyAlias.isNotEmpty() &&
+        releaseKeyPassword.isNotEmpty()
+
+    if (requireReleaseSigning && !hasReleaseSigning) {
+        throw GradleException(
+            "Release signing is required (BREEZE_REQUIRE_RELEASE_SIGNING=true), " +
+                "but one or more required environment variables are missing or the keystore file does not exist."
+        )
+    }
+
     signingConfigs {
         create("debugConfig") {
             storeFile = file("${rootDir}/debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseKeystorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
         }
     }
 
@@ -43,9 +70,13 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Use debug signing only so local release APKs can be inspected/installed without a keystore.
-            // Replace with your production signingConfig before Play Store upload.
-            signingConfig = signingConfigs.getByName("debug")
+            // Production CI sets BREEZE_REQUIRE_RELEASE_SIGNING=true so unsigned/debug fallbacks are impossible.
+            // Local preview builds without env vars retain debug signing for inspection only.
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
         debug {
             isMinifyEnabled = false
