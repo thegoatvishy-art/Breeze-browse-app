@@ -1,18 +1,24 @@
 name: Android Release
 
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag to build and publish (e.g., v1.0.0)"
+      release_type:
+        description: "Choose the type of Breeze Browser release."
         required: true
-        type: string
+        type: choice
+        default: "patch"
+        options:
+          - "patch"
+          - "minor"
+          - "major"
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
 
+# Single global release queue prevents two concurrent runs from computing the same next version.
 concurrency:
-  group: android-release-${{ github.ref }}
+  group: android-release
   cancel-in-progress: false
 
 permissions:
@@ -25,24 +31,134 @@ jobs:
     timeout-minutes: 30
 
     steps:
-      - name: Determine release tag
-        id: meta
-        env:
-          INPUT_TAG: ${{ github.event.inputs.tag }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          TAG="$(echo "${INPUT_TAG:-$REF_NAME}" | tr -d '[:space:]')"
-          if [[ ! "$TAG" =~ ^v[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.-]+)?$ ]]; then
-            echo "ERROR: Invalid release tag '$TAG'. Expected format like v1.0.0"
-            exit 1
-          fi
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "apk_name=Breeze-Browser-${TAG}.apk" >> "$GITHUB_OUTPUT"
-
-      - name: Check out repository
+      - name: Check out exact source commit with full tag history
         uses: actions/checkout@v4
         with:
-          ref: ${{ steps.meta.outputs.tag }}
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve release version and validate tag uniqueness
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TYPE: ${{ github.event.inputs.release_type }}
+          REF_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --prune
+          SOURCE_SHA="$(git rev-parse HEAD)"
+          if [ "$SOURCE_SHA" != "$EXPECTED_SHA" ]; then
+            echo "ERROR: Checked out commit ($SOURCE_SHA) does not match expected commit ($EXPECTED_SHA)."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json, os, re, subprocess, sys, urllib.error, urllib.request
+
+          event_name = os.environ["EVENT_NAME"]
+          release_type = os.environ.get("RELEASE_TYPE", "").strip().lower()
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+          gh_token = os.environ.get("GH_TOKEN", "")
+          repo = os.environ.get("REPO", "")
+
+          SEMVER_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
+
+          def check_bounds(major: int, minor: int, patch: int) -> int:
+              if major > 2146 or minor > 999 or patch > 999:
+                  sys.exit(f"ERROR: Version v{major}.{minor}.{patch} exceeds Android versionCode bounds (major<=2146, minor<=999, patch<=999).")
+              return major * 1_000_000 + minor * 1_000 + patch
+
+          def remote_tag_exists(tag: str) -> bool:
+              out = subprocess.check_output(["git", "ls-remote", "--tags", "origin", f"refs/tags/{tag}"], text=True)
+              return bool(out.strip())
+
+          def release_exists_on_github(tag: str) -> bool:
+              if not gh_token or not repo:
+                  return False
+              req = urllib.request.Request(
+                  f"https://api.github.com/repos/{repo}/releases/tags/{tag}",
+                  headers={
+                      "Authorization": f"Bearer {gh_token}",
+                      "Accept": "application/vnd.github+json",
+                      "User-Agent": "breeze-browser-release-workflow",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      return resp.status == 200
+              except urllib.error.HTTPError as e:
+                  if e.code == 404:
+                      return False
+                  raise
+
+          raw_tags = subprocess.check_output(["git", "tag", "--list"], text=True).splitlines()
+          stable_versions = []
+          for t in raw_tags:
+              m = SEMVER_RE.match(t.strip())
+              if m:
+                  stable_versions.append((int(m.group(1)), int(m.group(2)), int(m.group(3)), t.strip()))
+          stable_versions.sort(key=lambda item: (item[0], item[1], item[2]))
+          prev_tag = stable_versions[-1][3] if stable_versions else ""
+
+          if event_name == "workflow_dispatch":
+              if release_type not in ("patch", "minor", "major"):
+                  sys.exit(f"ERROR: Invalid release_type '{release_type}'. Expected patch, minor, or major.")
+              if not stable_versions:
+                  major, minor, patch = 1, 0, 0
+              else:
+                  cur_major, cur_minor, cur_patch, _ = stable_versions[-1]
+                  if release_type == "patch":
+                      major, minor, patch = cur_major, cur_minor, cur_patch + 1
+                  elif release_type == "minor":
+                      major, minor, patch = cur_major, cur_minor + 1, 0
+                  else:
+                      major, minor, patch = cur_major + 1, 0, 0
+              should_create_tag = "true"
+              tag = f"v{major}.{minor}.{patch}"
+              local_exists = subprocess.run(
+                  ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0
+              if local_exists or remote_tag_exists(tag):
+                  sys.exit(f"ERROR: Release tag '{tag}' already exists. Refusing to overwrite.")
+          elif event_name == "push":
+              m = SEMVER_RE.match(ref_name)
+              if not m:
+                  sys.exit(f"ERROR: Tag '{ref_name}' is not a valid stable SemVer tag (expected vMAJOR.MINOR.PATCH).")
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              tag = ref_name
+              should_create_tag = "false"
+              # Exclude current tag itself when determining previous tag for release notes
+              prior = [item[3] for item in stable_versions if item[3] != tag]
+              prev_tag = prior[-1] if prior else ""
+          else:
+              sys.exit(f"ERROR: Unsupported event_name '{event_name}'.")
+
+          if release_exists_on_github(tag):
+              sys.exit(f"ERROR: GitHub Release for '{tag}' already exists. Aborting to prevent duplicate release.")
+
+          version_name = f"{major}.{minor}.{patch}"
+          version_code = check_bounds(major, minor, patch)
+          apk_name = f"Breeze-Browser-{tag}.apk"
+
+          print(f"Previous stable tag: {prev_tag or 'none (initial release)'}")
+          print(f"Resolved release: tag={tag}, versionName={version_name}, versionCode={version_code}, sourceSha={source_sha}")
+          print(f"Create tag after build: {should_create_tag}")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag={tag}\n")
+              out.write(f"version_name={version_name}\n")
+              out.write(f"version_code={version_code}\n")
+              out.write(f"apk_name={apk_name}\n")
+              out.write(f"prev_tag={prev_tag}\n")
+              out.write(f"source_sha={source_sha}\n")
+              out.write(f"should_create_tag={should_create_tag}\n")
+          PY
 
       - name: Validate required signing secrets
         env:
@@ -132,23 +248,27 @@ jobs:
           BREEZE_KEY_ALIAS: ${{ secrets.BREEZE_KEY_ALIAS }}
           BREEZE_KEY_PASSWORD: ${{ secrets.BREEZE_KEY_PASSWORD }}
           BREEZE_REQUIRE_RELEASE_SIGNING: "true"
+          BREEZE_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          BREEZE_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
           mkdir -p release-logs
           ./gradlew :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee release-logs/unit-tests.log
           ./gradlew :app:assembleRelease --stacktrace --console=plain 2>&1 | tee release-logs/assemble-release.log
 
-      - name: Discover, verify signature, and package release APK
+      - name: Discover, verify signature, verify version metadata, and package APK
         id: pkg
         env:
-          APK_NAME: ${{ steps.meta.outputs.apk_name }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+          EXPECTED_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          EXPECTED_VERSION_CODE: ${{ steps.version.outputs.version_code }}
         run: |
           set -euo pipefail
-          APKSIGNER=$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 2 -name apksigner | sort -V | tail -n 1)
-          if [ -z "$APKSIGNER" ]; then
-            echo "ERROR: apksigner not found"
-            exit 1
-          fi
+          BUILD_TOOLS_DIR=$(find "$ANDROID_SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+          APKSIGNER="$BUILD_TOOLS_DIR/apksigner"
+          AAPT2="$BUILD_TOOLS_DIR/aapt2"
+          test -x "$APKSIGNER"
+          test -x "$AAPT2"
 
           mapfile -t RELEASE_APKS < <(
             find app/build/outputs/apk -type f -name '*.apk' -path '*/release/*' ! -name '*-unsigned.apk' | sort
@@ -162,6 +282,18 @@ jobs:
           SRC_APK="${RELEASE_APKS[0]}"
           echo "Discovered release APK: $SRC_APK" | tee release-logs/apk-verification.log
           unzip -t "$SRC_APK" > /dev/null
+
+          BADGING_FULL=$("$AAPT2" dump badging "$SRC_APK")
+          BADGING=$(printf '%s\n' "$BADGING_FULL" | head -n 1)
+          echo "APK badging: $BADGING" | tee -a release-logs/apk-verification.log
+          if ! echo "$BADGING" | grep -q "versionName='${EXPECTED_VERSION_NAME}'"; then
+            echo "ERROR: Compiled APK versionName does not match expected '${EXPECTED_VERSION_NAME}'!"
+            exit 1
+          fi
+          if ! echo "$BADGING" | grep -q "versionCode='${EXPECTED_VERSION_CODE}'"; then
+            echo "ERROR: Compiled APK versionCode does not match expected '${EXPECTED_VERSION_CODE}'!"
+            exit 1
+          fi
 
           VERIFY_OUT=$("$APKSIGNER" verify --verbose --print-certs "$SRC_APK" 2>&1)
           echo "$VERIFY_OUT" | tee -a release-logs/apk-verification.log
@@ -187,22 +319,103 @@ jobs:
           echo "size=${APK_SIZE}" >> "$GITHUB_OUTPUT"
           echo "Verified release artifact: release-dist/${APK_NAME} (${APK_SIZE})" | tee -a release-logs/apk-verification.log
 
+      - name: Generate structured release notes
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          PREV_TAG: ${{ steps.version.outputs.prev_tag }}
+          VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          SOURCE_SHA: ${{ steps.version.outputs.source_sha }}
+          APK_NAME: ${{ steps.version.outputs.apk_name }}
+          APK_SIZE: ${{ steps.pkg.outputs.size }}
+          APK_SHA256: ${{ steps.pkg.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["TAG"]
+          prev_tag = os.environ.get("PREV_TAG", "").strip()
+          version_name = os.environ["VERSION_NAME"]
+          version_code = os.environ["VERSION_CODE"]
+          source_sha = os.environ["SOURCE_SHA"][:12]
+          apk_name = os.environ["APK_NAME"]
+          apk_size = os.environ["APK_SIZE"]
+          apk_sha256 = os.environ["APK_SHA256"]
+
+          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
+          commits = subprocess.check_output(
+              ["git", "log", rev_range, "--no-merges", "--pretty=format:%s"],
+              text=True,
+          ).splitlines()
+
+          features, improvements, fixes = [], [], []
+          for raw in commits:
+              msg = raw.strip()
+              if not msg:
+                  continue
+              low = msg.lower()
+              if re.match(r"^(feat|feature)(\([^)]+\))?!?:", low) or any(k in low for k in ("add ", "added ", "implement ")):
+                  features.append(f"- {msg}")
+              elif re.match(r"^(fix|bug)(\([^)]+\))?!?:", low) or any(k in low for k in ("fix ", "fixed ", "crash", "resolve ")):
+                  fixes.append(f"- {msg}")
+              else:
+                  improvements.append(f"- {msg}")
+
+          def render(items, fallback):
+              return "\n".join(items[:25]) if items else f"- {fallback}"
+
+          notes = f"""### Installation
+          - **APK:** `{apk_name}` ({apk_size})
+          - **Version:** `{version_name}` (`versionCode {version_code}`)
+          - **Requirements:** Android 8.0+ (`minSdk 26`), `arm64-v8a`
+          - **Commit:** `{source_sha}`
+          - **SHA-256:** `{apk_sha256}`
+
+          ### New Features
+          {render(features, "No standalone new features recorded since the previous release.")}
+
+          ### Improvements
+          {render(improvements, "General maintenance and stability improvements.")}
+
+          ### Bug Fixes
+          {render(fixes, "No specific bug fixes recorded since the previous release.")}
+          """
+          os.makedirs("release-dist", exist_ok=True)
+          with open("release-dist/release-notes.md", "w", encoding="utf-8") as f:
+              f.write(notes.strip() + "\n")
+          PY
+
+      - name: Create and push release tag on exact built commit
+        if: steps.version.outputs.should_create_tag == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.tag }}
+          SOURCE_SHA: ${{ steps.version.outputs.source_sha }}
+        run: |
+          set -euo pipefail
+          # Re-check immediately before creating/pushing to eliminate race conditions.
+          if [ -n "$(git ls-remote --tags origin "refs/tags/${TAG}")" ]; then
+            echo "ERROR: Tag '${TAG}' already exists on remote! Aborting without overwriting."
+            exit 1
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "$TAG" "$SOURCE_SHA" -m "Breeze Browser $TAG"
+          git push origin "refs/tags/${TAG}"
+          echo "Created and pushed tag ${TAG} at commit ${SOURCE_SHA}."
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: Breeze Browser ${{ steps.meta.outputs.tag }}
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Breeze Browser ${{ steps.version.outputs.tag }}
+          body_path: release-dist/release-notes.md
           generate_release_notes: true
           draft: false
-          prerelease: ${{ contains(steps.meta.outputs.tag, '-') }}
-          body: |
-            ### Installation
-            - **APK:** `${{ steps.meta.outputs.apk_name }}` (${{ steps.pkg.outputs.size }})
-            - **Requirements:** Android 8.0+ (`minSdk 26`), `arm64-v8a`
-            - **SHA-256:** `${{ steps.pkg.outputs.sha256 }}`
+          prerelease: false
           files: |
-            release-dist/${{ steps.meta.outputs.apk_name }}
-            release-dist/${{ steps.meta.outputs.apk_name }}.sha256
+            release-dist/${{ steps.version.outputs.apk_name }}
+            release-dist/${{ steps.version.outputs.apk_name }}.sha256
 
       - name: Clean up decoded keystore
         if: always()

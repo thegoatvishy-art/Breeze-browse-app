@@ -8,12 +8,44 @@ android {
     namespace = "app.breeze.browser"
     compileSdk = 35
 
+    val rawVersionName = System.getenv("BREEZE_VERSION_NAME")
+        .orEmpty()
+        .trim()
+        .removePrefix("v")
+        .ifBlank { "1.0.0" }
+    val semverRegex = Regex("""^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$""")
+    val semverMatch = semverRegex.matchEntire(rawVersionName)
+        ?: throw GradleException(
+            "Invalid BREEZE_VERSION_NAME '$rawVersionName'. Expected stable SemVer format MAJOR.MINOR.PATCH (e.g., 1.2.1)."
+        )
+    val verMajor = semverMatch.groupValues[1].toInt()
+    val verMinor = semverMatch.groupValues[2].toInt()
+    val verPatch = semverMatch.groupValues[3].toInt()
+    if (verMajor > 2146 || verMinor > 999 || verPatch > 999) {
+        throw GradleException(
+            "Version '$rawVersionName' exceeds Android versionCode bounds (major <= 2146, minor <= 999, patch <= 999)."
+        )
+    }
+    // Deterministic monotonic mapping: MAJOR * 1,000,000 + MINOR * 1,000 + PATCH
+    // Example: 1.0.0 -> 1000000 (upgrades cleanly from legacy versionCode 1), 1.2.1 -> 1002001, 2.0.0 -> 2000000
+    val computedVersionCode = verMajor * 1_000_000 + verMinor * 1_000 + verPatch
+    val rawVersionCode = System.getenv("BREEZE_VERSION_CODE").orEmpty().trim()
+    if (rawVersionCode.isNotEmpty()) {
+        val suppliedCode = rawVersionCode.toIntOrNull()
+            ?: throw GradleException("Invalid BREEZE_VERSION_CODE '$rawVersionCode'. Expected integer.")
+        if (suppliedCode != computedVersionCode) {
+            throw GradleException(
+                "BREEZE_VERSION_CODE ($suppliedCode) does not match computed versionCode ($computedVersionCode) for $rawVersionName."
+            )
+        }
+    }
+
     defaultConfig {
         applicationId = "app.breeze.browser"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = computedVersionCode
+        versionName = rawVersionName
 
         resourceConfigurations += listOf("en")
 
