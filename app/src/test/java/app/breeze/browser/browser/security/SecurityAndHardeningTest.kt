@@ -109,8 +109,8 @@ class SecurityAndHardeningTest {
 
     @Test
     fun appUpdater_trustsOnlyHttpsGitHubHosts() {
-        assertTrue(AppUpdater.isTrustedUpdateUrl("https://api.github.com/repos/thegoatvishy-art/Breeze_browser/releases/latest"))
-        assertTrue(AppUpdater.isTrustedUpdateUrl("https://github.com/thegoatvishy-art/Breeze_browser/releases/download/v1.0/breeze.apk"))
+        assertTrue(AppUpdater.isTrustedUpdateUrl("https://api.github.com/repos/thegoatvishy-art/Breeze-browse-app/releases/latest"))
+        assertTrue(AppUpdater.isTrustedUpdateUrl("https://github.com/thegoatvishy-art/Breeze-browse-app/releases/download/v1.0.1/Breeze-Browser-v1.0.1.apk"))
         assertTrue(AppUpdater.isTrustedUpdateUrl("https://objects.githubusercontent.com/github-production-release-asset/123"))
         assertFalse("HTTP downgrade must be rejected", AppUpdater.isTrustedUpdateUrl("http://github.com/a.apk"))
         assertFalse("Untrusted host must be rejected", AppUpdater.isTrustedUpdateUrl("https://evil.example.com/breeze.apk"))

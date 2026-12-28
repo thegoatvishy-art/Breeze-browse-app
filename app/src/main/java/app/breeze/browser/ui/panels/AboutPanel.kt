@@ -71,9 +71,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.runtime.collectAsState
 import app.breeze.browser.R
-import app.breeze.browser.data.AppUpdateCheckResult
 import app.breeze.browser.data.AppUpdateInfo
+import app.breeze.browser.data.AppUpdateManager
 import app.breeze.browser.data.AppUpdater
 import app.breeze.browser.data.BREEZE_BUY_ME_COFFEE_URL
 import app.breeze.browser.data.BREEZE_GITHUB_PROFILE_URL
@@ -81,8 +82,7 @@ import app.breeze.browser.data.BREEZE_REPO_HTML_URL
 import app.breeze.browser.data.BREEZE_TELEGRAM_URL
 import app.breeze.browser.data.BREEZE_UPI_ID
 import app.breeze.browser.data.CrashDiagnosticsLogger
-import app.breeze.browser.data.UpdateAvailableDialog
-import app.breeze.browser.data.UpdateDownloadProgress
+import app.breeze.browser.data.UpdateDownloadState
 import app.breeze.browser.ui.components.BreezeIcons
 import app.breeze.browser.ui.components.BreezeLogoMark
 import kotlinx.coroutines.launch
@@ -103,13 +103,11 @@ fun AboutPanel(
     val versionName = remember(context) { AppUpdater.currentVersionName(context) }
 
     var showLicensesDialog by remember { mutableStateOf(false) }
-    var isChecking by remember { mutableStateOf(false) }
-    var statusMessage by remember { mutableStateOf<String?>(null) }
-    var availableUpdate by remember(initialUpdateInfo) { mutableStateOf(initialUpdateInfo) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var isDownloadingUpdate by remember { mutableStateOf(false) }
-    var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
-    var downloadError by remember { mutableStateOf<String?>(null) }
+    val updateState by AppUpdateManager.state.collectAsState()
+    val availableUpdate = updateState.availableUpdate ?: initialUpdateInfo
+    val isChecking = updateState.isCheckingManual
+    val statusMessage = updateState.manualStatusMessage
+    val isCheckError = updateState.manualCheckError
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var crashLogsEnabled by remember(context) { mutableStateOf(CrashDiagnosticsLogger.isEnabled(context)) }
@@ -187,57 +185,7 @@ fun AboutPanel(
     }
 
     fun checkForUpdates() {
-        if (isChecking) return
-        isChecking = true
-        statusMessage = null
-        scope.launch {
-            when (val res = AppUpdater.checkLatestRelease(context)) {
-                is AppUpdateCheckResult.Available -> {
-                    availableUpdate = res.info
-                    onUpdateInfoFound(res.info)
-                    showUpdateDialog = true
-                }
-                is AppUpdateCheckResult.UpToDate -> {
-                    availableUpdate = null
-                    statusMessage = "You're up to date (v${res.currentVersion})."
-                }
-                is AppUpdateCheckResult.Unavailable -> {
-                    statusMessage = res.message
-                }
-            }
-            isChecking = false
-        }
-    }
-
-    fun startUpdateDownload(info: AppUpdateInfo) {
-        val apkUrl = info.apkDownloadUrl
-        if (apkUrl.isNullOrBlank()) {
-            onOpenUrl(info.releaseUrl)
-            showUpdateDialog = false
-            return
-        }
-        isDownloadingUpdate = true
-        downloadError = null
-        downloadProgress = null
-        scope.launch {
-            val result = AppUpdater.downloadUpdateApkParallel(
-                context = context,
-                apkUrl = apkUrl,
-                parallelParts = 6,
-                onProgress = { progress -> downloadProgress = progress }
-            )
-            isDownloadingUpdate = false
-            result.onSuccess { file ->
-                val launched = runCatching { AppUpdater.launchApkInstaller(context, file) }.getOrDefault(false)
-                if (launched) {
-                    showUpdateDialog = false
-                } else {
-                    downloadError = "Allow 'Install unknown apps' for Breeze Browser, then tap Update again."
-                }
-            }.onFailure { err ->
-                downloadError = err.message ?: "Update download failed."
-            }
-        }
+        AppUpdateManager.checkForUpdates(context, isManual = true)
     }
 
     Scaffold(
@@ -393,17 +341,42 @@ fun AboutPanel(
                                             color = MaterialTheme.colorScheme.onPrimaryContainer
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            val dlState = updateState.downloadState
+                                            val btnLabel = when (dlState) {
+                                                is UpdateDownloadState.Downloading -> {
+                                                    val pct = dlState.progress.percent?.let { " $it%" } ?: "…"
+                                                    "Downloading$pct"
+                                                }
+                                                is UpdateDownloadState.Verifying -> "Verifying…"
+                                                is UpdateDownloadState.ReadyToInstall -> "Install"
+                                                is UpdateDownloadState.NeedsInstallPermission -> "Install"
+                                                else -> "Update"
+                                            }
                                             Button(
-                                                onClick = { showUpdateDialog = true },
+                                                onClick = {
+                                                    when (dlState) {
+                                                        is UpdateDownloadState.ReadyToInstall,
+                                                        is UpdateDownloadState.NeedsInstallPermission -> {
+                                                            AppUpdateManager.installDownloadedApk(context)
+                                                        }
+                                                        is UpdateDownloadState.Downloading,
+                                                        is UpdateDownloadState.Verifying -> Unit
+                                                        else -> {
+                                                            onUpdateInfoFound(info)
+                                                            AppUpdateManager.openUpdateSheet()
+                                                        }
+                                                    }
+                                                },
+                                                enabled = dlState !is UpdateDownloadState.Downloading && dlState !is UpdateDownloadState.Verifying,
                                                 shape = CircleShape
                                             ) {
-                                                Text("Update")
+                                                Text(btnLabel)
                                             }
                                             OutlinedButton(
                                                 onClick = { onOpenUrl(info.releaseUrl) },
                                                 shape = CircleShape
                                             ) {
-                                                Text("Release notes")
+                                                Text("Release Page")
                                             }
                                         }
                                     }
@@ -411,11 +384,23 @@ fun AboutPanel(
                             }
 
                             statusMessage?.let { msg ->
-                                Text(
-                                    text = msg,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        text = msg,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = if (isCheckError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                    )
+                                    if (isCheckError && !isChecking) {
+                                        TextButton(onClick = { checkForUpdates() }) {
+                                            Text("Retry")
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -580,7 +565,7 @@ fun AboutPanel(
                             )
                             AboutRow(
                                 title = "Source repository",
-                                subtitle = "github.com/thegoatvishy-art/Breeze_browser",
+                                subtitle = "github.com/thegoatvishy-art/Breeze-browse-app",
                                 onClick = { onOpenUrl(BREEZE_REPO_HTML_URL) }
                             )
                             HorizontalDivider(
@@ -784,18 +769,6 @@ fun AboutPanel(
         )
     }
 
-    if (showUpdateDialog) {
-        availableUpdate?.let { info ->
-            UpdateAvailableDialog(
-                info = info,
-                isDownloading = isDownloadingUpdate,
-                progress = downloadProgress,
-                errorMessage = downloadError,
-                onUpdateLater = { showUpdateDialog = false },
-                onUpdateNow = { startUpdateDownload(info) }
-            )
-        }
-    }
 
     if (showLicensesDialog) {
         AlertDialog(

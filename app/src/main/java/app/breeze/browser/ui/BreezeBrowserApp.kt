@@ -213,12 +213,12 @@ import app.breeze.browser.data.TabProvenance
 import app.breeze.browser.data.TabSwitcherStyle
 import app.breeze.browser.data.ThemeMode
 import app.breeze.browser.data.ToolbarStyle
-import app.breeze.browser.data.AppUpdateCheckResult
-import app.breeze.browser.data.AppUpdateInfo
+import androidx.compose.runtime.collectAsState
+import app.breeze.browser.data.AppUpdateManager
 import app.breeze.browser.data.AppUpdater
 import app.breeze.browser.data.PasswordSaveRequest
-import app.breeze.browser.data.UpdateAvailableDialog
-import app.breeze.browser.data.UpdateDownloadProgress
+import app.breeze.browser.ui.components.FloatingUpdateProgressIndicator
+import app.breeze.browser.ui.components.UpdateBottomSheetOverlay
 import app.breeze.browser.data.VideoPlaybackSession
 import app.breeze.browser.data.GuestSessionManager
 import app.breeze.browser.data.ResumeSupportState
@@ -499,13 +499,8 @@ fun BreezeBrowserApp(
     var playOnlineChoice by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showVideoLauncherDialog by remember { mutableStateOf(false) }
 
-    // App update state (checked silently once per launch)
-    var availableUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
-    var updateLaterDismissed by remember { mutableStateOf(false) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var isDownloadingUpdate by remember { mutableStateOf(false) }
-    var updateDownloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
-    var updateDownloadError by remember { mutableStateOf<String?>(null) }
+    // App update state (application-scoped coordinator surviving rotation & navigation)
+    val updateState by AppUpdateManager.state.collectAsState()
 
     // Password save offer & autofill suggestion state
     var pendingPasswordSave by remember { mutableStateOf<PasswordSaveRequest?>(null) }
@@ -513,11 +508,10 @@ fun BreezeBrowserApp(
     var pendingAutofillCred by remember { mutableStateOf<SavedCredential?>(null) }
 
     LaunchedEffect(Unit) {
+        AppUpdateManager.hydratePreferences(context)
+        AppUpdateManager.cleanupOldFilesAsync(context)
         delay(1200L)
-        when (val res = AppUpdater.checkLatestRelease(context)) {
-            is AppUpdateCheckResult.Available -> availableUpdateInfo = res.info
-            else -> Unit
-        }
+        AppUpdateManager.checkForUpdates(context, isManual = false)
     }
 
     var showFavoriteDialog by remember { mutableStateOf(false) }
@@ -3574,8 +3568,8 @@ fun BreezeBrowserApp(
                             },
                             onRecentItemClick = { navigateActiveTab(it.url) },
                             onSeeAllHistoryClick = { activePanel = ActivePanel.HISTORY },
-                            availableUpdateVersion = availableUpdateInfo?.takeIf { !updateLaterDismissed }?.latestVersion,
-                            onUpdatePillClick = { showUpdateDialog = true }
+                            availableUpdateVersion = updateState.visibleUpdatePillVersion,
+                            onUpdatePillClick = { AppUpdateManager.openUpdateSheet() }
                         )
                     } else {
                         var webViewRetryTick by remember(activeTab.id) { mutableIntStateOf(0) }
@@ -4548,10 +4542,9 @@ fun BreezeBrowserApp(
                             onRefreshAllSites = { refreshAllSites() },
                             onOpenAbout = { activePanel = ActivePanel.ABOUT },
                             onOpenAboutUrl = { url -> navigateActiveTab(url) },
-                            initialUpdateInfo = availableUpdateInfo,
-                            onUpdateInfoFound = { info ->
-                                availableUpdateInfo = info
-                                updateLaterDismissed = false
+                            initialUpdateInfo = updateState.availableUpdate,
+                            onUpdateInfoFound = { _ ->
+                                AppUpdateManager.openUpdateSheet()
                             },
                             onBack = {
                                 settingsInitialSection = null
@@ -4566,10 +4559,9 @@ fun BreezeBrowserApp(
                         ActivePanel.ABOUT -> AboutPanel(
                             onOpenUrl = { url -> navigateActiveTab(url) },
                             onBack = { activePanel = ActivePanel.SETTINGS },
-                            initialUpdateInfo = availableUpdateInfo,
-                            onUpdateInfoFound = { info ->
-                                availableUpdateInfo = info
-                                updateLaterDismissed = false
+                            initialUpdateInfo = updateState.availableUpdate,
+                            onUpdateInfoFound = { _ ->
+                                AppUpdateManager.openUpdateSheet()
                             }
                         )
                         ActivePanel.SAVED_PAGES -> SavedPagesPanel(
@@ -5661,51 +5653,7 @@ fun BreezeBrowserApp(
             )
         }
 
-        // Homepage Update Available popup (parallel APK download + native installer)
-        if (showUpdateDialog) {
-            availableUpdateInfo?.let { info ->
-                UpdateAvailableDialog(
-                    info = info,
-                    isDownloading = isDownloadingUpdate,
-                    progress = updateDownloadProgress,
-                    errorMessage = updateDownloadError,
-                    onUpdateLater = {
-                        updateLaterDismissed = true
-                        showUpdateDialog = false
-                    },
-                    onUpdateNow = {
-                        val apkUrl = info.apkDownloadUrl
-                        if (apkUrl.isNullOrBlank()) {
-                            showUpdateDialog = false
-                            navigateActiveTab(info.releaseUrl)
-                        } else {
-                            isDownloadingUpdate = true
-                            updateDownloadError = null
-                            updateDownloadProgress = null
-                            scope.launch {
-                                val res = AppUpdater.downloadUpdateApkParallel(
-                                    context = context,
-                                    apkUrl = apkUrl,
-                                    parallelParts = 6,
-                                    onProgress = { p -> updateDownloadProgress = p }
-                                )
-                                isDownloadingUpdate = false
-                                res.onSuccess { file ->
-                                    val launched = runCatching { AppUpdater.launchApkInstaller(context, file) }.getOrDefault(false)
-                                    if (launched) {
-                                        showUpdateDialog = false
-                                    } else {
-                                        updateDownloadError = "Allow 'Install unknown apps' for Breeze Browser, then tap Update again."
-                                    }
-                                }.onFailure { err ->
-                                    updateDownloadError = err.message ?: "Update download failed."
-                                }
-                            }
-                        }
-                    }
-                )
-            }
-        }
+        // Legacy dialog slot intentionally moved to bottom-slide UpdateBottomSheetOverlay above lock gate.
 
         if (showFavoriteDialog) {
             FavoriteEditorDialog(
@@ -6150,6 +6098,40 @@ fun BreezeBrowserApp(
             },
             modifier = Modifier.fillMaxSize()
         )
+
+        // Compact bottom-left floating update progress indicator (persists across all screens & tabs).
+        if (!isProfileLockGateVisible && !showLaunchSplash) {
+            val indicatorBottomOffset = if (activePanel == ActivePanel.NONE && toolbarStyle != ToolbarStyle.TOP && !isFullScreen) {
+                84.dp
+            } else {
+                20.dp
+            }
+            FloatingUpdateProgressIndicator(
+                downloadState = updateState.downloadState,
+                bottomClearance = indicatorBottomOffset,
+                onInstallClick = { AppUpdateManager.installDownloadedApk(context) },
+                onOpenPermissionSettings = { AppUpdater.openInstallUnknownAppsSettings(context) },
+                onRetryClick = { info -> AppUpdateManager.startDownload(context, info) },
+                onCancelOrDismiss = { AppUpdateManager.cancelOrClearDownload(context) },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+
+        // Smooth bottom-slide update sheet (auto-shown once per new release or via About → Check for Updates).
+        if (!isProfileLockGateVisible && !showLaunchSplash) {
+            UpdateBottomSheetOverlay(
+                visible = updateState.isSheetVisible,
+                info = updateState.availableUpdate,
+                onUpdateLater = { AppUpdateManager.dismissUpdateSheetLater(context) },
+                onUpdateNow = { info -> AppUpdateManager.startDownload(context, info) },
+                onOpenReleasePage = { url ->
+                    AppUpdateManager.closeUpdateSheetOnly()
+                    activePanel = ActivePanel.NONE
+                    navigateActiveTab(url)
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+        }
 
         // Lock gate sits above every screen, sheet, menu, and search overlay so nothing leaks behind it.
         if (isProfileLockGateVisible) {
