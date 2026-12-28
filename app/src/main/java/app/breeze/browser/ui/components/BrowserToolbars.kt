@@ -192,7 +192,7 @@ fun BreezeCombinedToolbar(
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .height(46.dp),
+                        .height(48.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -436,7 +436,7 @@ fun BreezeCombinedToolbar(
                         // Home icon
                         ToolbarPillIconButton(
                             onClick = onHomeClick,
-                            width = 31.dp
+                            width = 36.dp
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Home,
@@ -446,7 +446,7 @@ fun BreezeCombinedToolbar(
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                modifier = Modifier.size(21.dp)
+                                modifier = Modifier.size(25.dp)
                             )
                         }
 
@@ -462,13 +462,13 @@ fun BreezeCombinedToolbar(
                         Box {
                             ToolbarPillIconButton(
                                 onClick = onMenuClick,
-                                width = 30.dp
+                                width = 36.dp
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.MoreVert,
                                     contentDescription = "More options",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(21.dp)
+                                    modifier = Modifier.size(25.dp)
                                 )
                             }
                             overflowMenuContent(menuExpanded, onMenuDismiss)
@@ -899,7 +899,7 @@ fun BreezeSplitBottomToolbar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 8.dp, vertical = 6.dp)
-                    .height(46.dp)
+                    .height(48.dp)
             ) {
                 Row(
                     modifier = Modifier
@@ -952,7 +952,7 @@ fun BreezeSplitBottomToolbar(
                             } else {
                                 MaterialTheme.colorScheme.onSurface
                             },
-                            modifier = Modifier.size(22.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                     }
 
@@ -971,7 +971,7 @@ fun BreezeSplitBottomToolbar(
                                 imageVector = Icons.Rounded.MoreVert,
                                 contentDescription = "More options",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(26.dp)
                             )
                         }
                         overflowMenuContent(menuExpanded, onMenuDismiss)
@@ -1500,12 +1500,12 @@ fun TabCountButton(
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val boxSize = if (compactInPill) 20.dp else 22.dp
+    val boxSize = if (compactInPill) 21.dp else 22.dp
 
     Box(
         modifier = modifier
             .then(
-                if (compactInPill) Modifier.width(30.dp).fillMaxHeight()
+                if (compactInPill) Modifier.width(32.dp).fillMaxHeight()
                 else Modifier.size(36.dp)
             )
             .clip(CircleShape)

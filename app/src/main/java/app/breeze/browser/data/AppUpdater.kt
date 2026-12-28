@@ -41,7 +41,9 @@ import org.json.JSONObject
 import java.io.File
 import java.io.RandomAccessFile
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicLong
 
 const val BREEZE_RELEASES_API_URL =
@@ -77,6 +79,64 @@ data class UpdateDownloadProgress(
 
 object AppUpdater {
 
+    private const val MAX_API_RESPONSE_CHARS = 1024 * 1024
+    private const val MAX_REDIRECTS = 6
+    private val TRUSTED_UPDATE_HOSTS = setOf(
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com"
+    )
+
+    internal fun isTrustedUpdateUrl(rawUrl: String): Boolean {
+        return try {
+            val uri = URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            scheme == "https" && host in TRUSTED_UPDATE_HOSTS
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openVerifiedConnection(
+        initialUrl: String,
+        method: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        rangeHeader: String? = null,
+        acceptHeader: String? = null
+    ): Pair<HttpURLConnection, String> {
+        var currentUrl = initialUrl.trim()
+        for (hop in 0..MAX_REDIRECTS) {
+            if (!isTrustedUpdateUrl(currentUrl)) {
+                throw SecurityException("Untrusted update URL rejected")
+            }
+            val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                requestMethod = method
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", "BreezeBrowser-Android")
+                if (acceptHeader != null) setRequestProperty("Accept", acceptHeader)
+                if (rangeHeader != null) setRequestProperty("Range", rangeHeader)
+            }
+            val code = conn.responseCode
+            if (code in listOf(301, 302, 303, 307, 308)) {
+                val loc = conn.getHeaderField("Location")?.trim()
+                conn.disconnect()
+                if (loc.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect $code missing Location header")
+                }
+                currentUrl = URI(currentUrl).resolve(loc).toString()
+                continue
+            }
+            return conn to currentUrl
+        }
+        throw IllegalStateException("Too many update redirects")
+    }
+
     fun currentVersionName(context: Context): String = try {
         @Suppress("DEPRECATION")
         context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
@@ -88,13 +148,14 @@ object AppUpdater {
         val localVersion = currentVersionName(context)
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(BREEZE_RELEASES_API_URL).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                connectTimeout = 6000
-                readTimeout = 6000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "BreezeBrowser-Android")
-            }
+            val (openedConn, _) = openVerifiedConnection(
+                initialUrl = BREEZE_RELEASES_API_URL,
+                method = "GET",
+                connectTimeoutMs = 6000,
+                readTimeoutMs = 6000,
+                acceptHeader = "application/vnd.github+json"
+            )
+            conn = openedConn
             val code = conn.responseCode
             if (code == 404) {
                 return@withContext AppUpdateCheckResult.Unavailable(
@@ -106,7 +167,9 @@ object AppUpdater {
                     "Update check unavailable (HTTP $code)."
                 )
             }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = conn.inputStream.bufferedReader().use {
+                BoundedStreamReader.readText(it, MAX_API_RESPONSE_CHARS, truncateIfExceeded = false)
+            } ?: return@withContext AppUpdateCheckResult.Unavailable("Update response was unexpectedly large.")
             val json = JSONObject(body)
             val tag = json.optString("tag_name").trim()
             val htmlUrl = json.optString("html_url").ifBlank { BREEZE_REPO_HTML_URL }
@@ -143,7 +206,7 @@ object AppUpdater {
             val asset = assets.optJSONObject(i) ?: continue
             val name = asset.optString("name").lowercase()
             val url = asset.optString("browser_download_url")
-            if (!name.endsWith(".apk") || url.isBlank()) continue
+            if (!name.endsWith(".apk") || url.isBlank() || !isTrustedUpdateUrl(url)) continue
             if (name.contains("arm64")) return url
             if (fallbackApk == null) fallbackApk = url
         }
@@ -245,15 +308,14 @@ object AppUpdater {
     private fun probeRemoteFile(url: String): RemoteProbe {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "HEAD"
-                instanceFollowRedirects = true
-                connectTimeout = 10_000
-                readTimeout = 10_000
-                setRequestProperty("User-Agent", "BreezeBrowser-Android")
-            }
+            val (openedConn, finalUrl) = openVerifiedConnection(
+                initialUrl = url,
+                method = "HEAD",
+                connectTimeoutMs = 10_000,
+                readTimeoutMs = 10_000
+            )
+            conn = openedConn
             val code = conn.responseCode
-            val finalUrl = conn.url.toString()
             val len = conn.contentLengthLong
             val ranges = conn.getHeaderField("Accept-Ranges")?.contains("bytes", ignoreCase = true) == true
             if (code in 200..299 && len > 0L) {
@@ -277,17 +339,17 @@ object AppUpdater {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 12_000
-                readTimeout = 20_000
-                setRequestProperty("Range", "bytes=$startByte-$endByte")
-                setRequestProperty("User-Agent", "BreezeBrowser-Android")
-            }
+            val (openedConn, _) = openVerifiedConnection(
+                initialUrl = url,
+                method = "GET",
+                connectTimeoutMs = 12_000,
+                readTimeoutMs = 20_000,
+                rangeHeader = "bytes=$startByte-$endByte"
+            )
+            conn = openedConn
             val code = conn.responseCode
-            if (code != HttpURLConnection.HTTP_PARTIAL && code != HttpURLConnection.HTTP_OK) {
-                throw IllegalStateException("HTTP $code downloading update segment")
+            if (code != HttpURLConnection.HTTP_PARTIAL) {
+                throw IllegalStateException("Server did not honor HTTP 206 partial range (got HTTP $code)")
             }
             conn.inputStream.use { input ->
                 RandomAccessFile(file, "rw").use { raf ->
@@ -312,13 +374,13 @@ object AppUpdater {
     ) {
         var conn: HttpURLConnection? = null
         try {
-            conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                instanceFollowRedirects = true
-                connectTimeout = 12_000
-                readTimeout = 25_000
-                setRequestProperty("User-Agent", "BreezeBrowser-Android")
-            }
+            val (openedConn, _) = openVerifiedConnection(
+                initialUrl = url,
+                method = "GET",
+                connectTimeoutMs = 12_000,
+                readTimeoutMs = 25_000
+            )
+            conn = openedConn
             val code = conn.responseCode
             if (code !in 200..299) {
                 throw IllegalStateException("HTTP $code downloading update")
@@ -343,6 +405,22 @@ object AppUpdater {
      * Returns false (and opens Unknown Sources settings) if install permission isn't granted yet.
      */
     fun launchApkInstaller(context: Context, apkFile: File): Boolean {
+        val updatesDir = File(context.cacheDir, "updates")
+        val insideUpdatesDir = runCatching {
+            val root = updatesDir.canonicalPath
+            val prefix = if (root.endsWith(File.separator)) root else root + File.separator
+            apkFile.isFile && apkFile.canonicalPath.startsWith(prefix)
+        }.getOrDefault(false)
+        if (!insideUpdatesDir) {
+            return false
+        }
+        val archiveInfo = runCatching {
+            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+        }.getOrNull()
+        if (archiveInfo != null && archiveInfo.packageName != context.packageName) {
+            runCatching { apkFile.delete() }
+            return false
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {

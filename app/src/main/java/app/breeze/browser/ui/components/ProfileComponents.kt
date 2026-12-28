@@ -195,7 +195,10 @@ fun ProfileSwitcherDialog(
     onDismiss: () -> Unit,
     onSelectProfile: (BrowserProfile) -> Unit,
     onCreateProfile: () -> Unit,
-    onManageProfiles: () -> Unit
+    onManageProfiles: () -> Unit,
+    isGuestSession: Boolean = false,
+    onEnterGuest: (() -> Unit)? = null,
+    onExitGuest: (() -> Unit)? = null
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -297,6 +300,41 @@ fun ProfileSwitcherDialog(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(8.dp))
                     Text("New profile")
+                }
+                if (isGuestSession && onExitGuest != null) {
+                    Button(
+                        onClick = {
+                            onDismiss()
+                            onExitGuest()
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_switcher_exit_guest_button")
+                    ) {
+                        Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Exit Guest")
+                    }
+                } else if (!isGuestSession && onEnterGuest != null) {
+                    OutlinedButton(
+                        onClick = {
+                            onDismiss()
+                            onEnterGuest()
+                        },
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("profile_switcher_guest_button")
+                    ) {
+                        ProfileAvatarBadge(profile = BrowserProfile.GUEST, size = 18.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Browse as Guest")
+                    }
                 }
             }
         },
@@ -869,7 +907,8 @@ fun ProfileLockGateOverlay(
     profile: BrowserProfile,
     fallbackProfiles: List<BrowserProfile>,
     onUnlockClick: () -> Unit,
-    onSwitchFallback: (BrowserProfile) -> Unit
+    onSwitchFallback: (BrowserProfile) -> Unit,
+    onBrowseAsGuest: (() -> Unit)? = null
 ) {
     // Consume hardware/gesture Back presses while locked so users cannot dismiss or interact behind the gate.
     BackHandler(enabled = true) { /* Intentionally blocked while profile is locked */ }
@@ -957,6 +996,42 @@ fun ProfileLockGateOverlay(
                             leadingIcon = { ProfileAvatarBadge(profile = alt, size = 20.dp) },
                             shape = CircleShape
                         )
+                    }
+                }
+            }
+            if (onBrowseAsGuest != null) {
+                Spacer(modifier = Modifier.height(if (fallbackProfiles.isEmpty()) 8.dp else 2.dp))
+                if (fallbackProfiles.isEmpty()) {
+                    Text(
+                        text = "All profiles are locked. Start a temporary isolated session:",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                    Button(
+                        onClick = onBrowseAsGuest,
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth(0.75f)
+                            .testTag("profile_lock_guest_button")
+                    ) {
+                        ProfileAvatarBadge(profile = BrowserProfile.GUEST, size = 20.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Browse as Guest")
+                    }
+                } else {
+                    OutlinedButton(
+                        onClick = onBrowseAsGuest,
+                        shape = CircleShape,
+                        modifier = Modifier.testTag("profile_lock_guest_button")
+                    ) {
+                        ProfileAvatarBadge(profile = BrowserProfile.GUEST, size = 18.dp)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Browse as Guest")
                     }
                 }
             }

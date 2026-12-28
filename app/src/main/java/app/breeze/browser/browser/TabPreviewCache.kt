@@ -13,18 +13,42 @@ import androidx.compose.runtime.setValue
  * Uses RGB_565 bitmaps capped at 480px wide to keep RAM usage minimal.
  */
 object TabPreviewCache {
-    private const val MAX_ENTRIES = 20
+    private const val DEFAULT_MAX_MEMORY_BYTES = 6 * 1024 * 1024
+    private const val LOW_RAM_MAX_MEMORY_BYTES = 3 * 1024 * 1024
     private const val MAX_PORTRAIT_WIDTH_PX = 480
     private const val MAX_PORTRAIT_HEIGHT_PX = 760
     private const val MAX_LANDSCAPE_WIDTH_PX = 640
     private const val MAX_LANDSCAPE_HEIGHT_PX = 420
 
-    private val cache = LruCache<Long, Bitmap>(MAX_ENTRIES)
+    private val cache = object : LruCache<Long, Bitmap>(DEFAULT_MAX_MEMORY_BYTES) {
+        override fun sizeOf(key: Long, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
 
     var version by mutableIntStateOf(0)
         private set
 
+    fun configureForLowRam(isLowRam: Boolean) {
+        val target = if (isLowRam) LOW_RAM_MAX_MEMORY_BYTES else DEFAULT_MAX_MEMORY_BYTES
+        runCatching { cache.resize(target) }
+    }
+
+    fun trimMemory(clearAll: Boolean) {
+        if (clearAll) {
+            cache.evictAll()
+        } else {
+            runCatching { cache.trimToSize(cache.maxSize() / 2) }
+        }
+        version++
+    }
+
+    fun cachedSizeBytes(): Int = cache.size()
+
     fun get(tabId: Long): Bitmap? = cache.get(tabId)
+
+    internal fun putForTests(tabId: Long, bitmap: Bitmap) {
+        cache.put(tabId, bitmap)
+        version++
+    }
 
     fun capture(tabId: Long, webView: WebView?) {
         if (webView == null) return

@@ -149,7 +149,9 @@ object VideoQualityMatcher {
                 headers.forEach { (k, v) -> if (v.isNotBlank()) setRequestProperty(k, v) }
             }
             if (conn.responseCode !in 200..299) return emptyList()
-            val text = conn.inputStream.bufferedReader().use { it.readText() }
+            val text = conn.inputStream.bufferedReader().use {
+                app.breeze.browser.data.BoundedStreamReader.readText(it, 256 * 1024, truncateIfExceeded = false)
+            } ?: return emptyList()
             if (!text.contains("#EXT-X-STREAM-INF")) return emptyList()
             val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
             val baseUri = URL(playlistUrl)

@@ -666,16 +666,11 @@ fun RecentStyleTabSwitcher(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    // Bottom-left: Group pill (compact, matches exact width & height of Tabs | Edit pill)
+                    // Bottom-left: Combined "Close (X) | Group" pill (matches exact width & height of Tabs | Edit pill)
                     Box(
                         modifier = Modifier
                             .width(sidePillWidth)
-                            .height(48.dp)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = { showGroupsDialog = true }
-                            ),
+                            .height(sidePillHeight.coerceAtLeast(48.dp)),
                         contentAlignment = Alignment.Center
                     ) {
                         Surface(
@@ -688,28 +683,58 @@ fun RecentStyleTabSwitcher(
                                 .height(sidePillHeight)
                         ) {
                             Row(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally)
+                                modifier = Modifier.fillMaxSize(),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Icon(
-                                    imageVector = BreezeIcons.TabGroup,
-                                    contentDescription = "Tab groups",
-                                    tint = MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(sidePillIconSize)
+                                Box(
+                                    modifier = Modifier
+                                        .width(30.dp)
+                                        .fillMaxHeight()
+                                        .clickable(onClick = onDismiss),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Close tab switcher",
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.size(sidePillIconSize)
+                                    )
+                                }
+                                VerticalDivider(
+                                    modifier = Modifier.height(16.dp),
+                                    thickness = 0.75.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant
                                 )
-                                Text(
-                                    text = if (groups.isNotEmpty()) "Group (${groups.size})" else "Group",
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                        .clickable { showGroupsDialog = true }
+                                        .padding(horizontal = 4.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
+                                    ) {
+                                        Icon(
+                                            imageVector = BreezeIcons.TabGroup,
+                                            contentDescription = "Tab groups",
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "Group",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -784,7 +809,7 @@ fun RecentStyleTabSwitcher(
                     }
                 }
 
-                // Bottom-center: Clear all | + | Incognito pill (untouched)
+                // Bottom-center: Compact Clear all | + | Incognito pill
                 Surface(
                     shape = CircleShape,
                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -793,60 +818,81 @@ fun RecentStyleTabSwitcher(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .padding(bottom = centerBottomPadding)
-                        .height(48.dp)
+                        .height(44.dp)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 8.dp)
+                        modifier = Modifier.padding(horizontal = 4.dp)
                     ) {
-                        TextButton(
-                            onClick = {
-                                activeGroupFilterId = null
-                                onClearAllTabs()
-                            },
-                            enabled = tabs.isNotEmpty(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable(enabled = tabs.isNotEmpty()) {
+                                    activeGroupFilterId = null
+                                    onClearAllTabs()
+                                }
+                                .padding(horizontal = 10.dp),
+                            contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = "Clear all",
-                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Medium),
+                                style = MaterialTheme.typography.labelMedium.copy(
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.Medium
+                                ),
                                 color = if (tabs.isNotEmpty()) {
                                     MaterialTheme.colorScheme.onSurface
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                }
+                                },
+                                maxLines = 1
                             )
                         }
                         VerticalDivider(
-                            modifier = Modifier.height(22.dp),
+                            modifier = Modifier.height(18.dp),
                             thickness = 0.75.dp,
                             color = MaterialTheme.colorScheme.outlineVariant
                         )
-                        IconButton(onClick = {
-                            onNewTab(false)
-                            onDismiss()
-                        }) {
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable {
+                                    onNewTab(false)
+                                    onDismiss()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 imageVector = Icons.Rounded.Add,
                                 contentDescription = "New tab",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                         VerticalDivider(
-                            modifier = Modifier.height(22.dp),
+                            modifier = Modifier.height(18.dp),
                             thickness = 0.75.dp,
                             color = MaterialTheme.colorScheme.outlineVariant
                         )
-                        IconButton(onClick = {
-                            onNewTab(true)
-                            onDismiss()
-                        }) {
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .fillMaxHeight()
+                                .clip(CircleShape)
+                                .clickable {
+                                    onNewTab(true)
+                                    onDismiss()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
                             Icon(
                                 painter = painterResource(R.drawable.ic_incognito),
                                 contentDescription = "New incognito tab",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
+                                modifier = Modifier.size(18.dp)
                             )
                         }
                     }

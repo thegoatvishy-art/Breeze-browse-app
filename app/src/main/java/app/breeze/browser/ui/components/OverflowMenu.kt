@@ -106,6 +106,7 @@ fun ChromeStyleOverflowMenu(
     dataSaverEnabled: Boolean,
     adBlockerEnabled: Boolean,
     isDarkTheme: Boolean,
+    isNightModeEnabled: Boolean = false,
     isSiteBlockedFromOpening: Boolean,
     isDataSaverDisabledForSite: Boolean,
     textZoomPercent: Int,
@@ -125,10 +126,11 @@ fun ChromeStyleOverflowMenu(
     onOpenSettings: () -> Unit,
     onEditSideWindow: () -> Unit,
     onOpenProfileSwitcher: () -> Unit,
+    onExitGuest: (() -> Unit)? = null,
     anchorAtBottom: Boolean = false
 ) {
     val shortcuts = customization.topShortcuts.take(8)
-    val visibleOptions = SideWindowOption.entries.filter { it !in customization.hiddenOptions }
+    val (toggleOptions, actionOptions) = SideWindowOption.partitionVisibleOptions(customization.hiddenOptions)
 
     val configuration = LocalConfiguration.current
     val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -259,12 +261,12 @@ fun ChromeStyleOverflowMenu(
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = MaterialTheme.colorScheme.onSurface
                         )
-                        IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        IconButton(onClick = onDismiss) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Close menu",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -337,7 +339,8 @@ fun ChromeStyleOverflowMenu(
                                 )
                             }
 
-                            visibleOptions.forEach { option ->
+                            @Composable
+                            fun renderOptionRow(option: SideWindowOption) {
                                 val enabled = when (option) {
                                     SideWindowOption.READER_MODE,
                                     SideWindowOption.TRANSLATE_PAGE,
@@ -351,18 +354,6 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.SHARE -> !isHome
                                     else -> true
                                 }
-                                val isToggleOption = when (option) {
-                                    SideWindowOption.DESKTOP_MODE,
-                                    SideWindowOption.DARK_LIGHT_MODE,
-                                    SideWindowOption.READER_MODE,
-                                    SideWindowOption.FULL_SCREEN,
-                                    SideWindowOption.BUILT_IN_VIDEO_PLAYER,
-                                    SideWindowOption.DATA_SAVER,
-                                    SideWindowOption.AD_BLOCKER,
-                                    SideWindowOption.BLOCK_SITE_OPENING,
-                                    SideWindowOption.DISABLE_DATA_SAVER_SITE -> true
-                                    else -> false
-                                }
                                 val isChecked = when (option) {
                                     SideWindowOption.FULL_SCREEN -> isFullScreen
                                     SideWindowOption.READER_MODE -> isReaderModeActive
@@ -371,6 +362,7 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.AD_BLOCKER -> adBlockerEnabled
                                     SideWindowOption.DESKTOP_MODE -> desktopMode
                                     SideWindowOption.DARK_LIGHT_MODE -> isDarkTheme
+                                    SideWindowOption.NIGHT_MODE -> isNightModeEnabled
                                     SideWindowOption.BLOCK_SITE_OPENING -> isSiteBlockedFromOpening
                                     SideWindowOption.DISABLE_DATA_SAVER_SITE -> isDataSaverDisabledForSite
                                     else -> false
@@ -379,13 +371,14 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.TEXT_SIZE -> "$textZoomPercent%"
                                     SideWindowOption.AD_BLOCKER -> if (blockedAdsCount > 0L) "$blockedAdsCount" else null
                                     SideWindowOption.DARK_LIGHT_MODE -> if (isDarkTheme) "Dark" else "Light"
+                                    SideWindowOption.NIGHT_MODE -> if (isNightModeEnabled) "On" else null
                                     else -> null
                                 }
 
                                 SideWindowOptionRow(
                                     option = option,
                                     enabled = enabled,
-                                    isToggleOption = isToggleOption,
+                                    isToggleOption = option.isToggleOption,
                                     checked = isChecked,
                                     trailingBadge = trailingBadge,
                                     onClick = {
@@ -394,6 +387,18 @@ fun ChromeStyleOverflowMenu(
                                     }
                                 )
                             }
+
+                            toggleOptions.forEach { renderOptionRow(it) }
+
+                            if (toggleOptions.isNotEmpty() && actionOptions.isNotEmpty()) {
+                                HorizontalDivider(
+                                    thickness = 0.5.dp,
+                                    color = MaterialTheme.colorScheme.outlineVariant,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                )
+                            }
+
+                            actionOptions.forEach { renderOptionRow(it) }
                         }
 
                         // Soft bottom gradient fade so floating buttons stay crisp while options scroll underneath
@@ -422,25 +427,64 @@ fun ChromeStyleOverflowMenu(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Surface(
-                                shape = CircleShape,
-                                color = MaterialTheme.colorScheme.primaryContainer,
-                                shadowElevation = 6.dp,
-                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .clickable {
-                                        onDismiss()
-                                        onOpenProfileSwitcher()
-                                    }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    ProfileAvatarBadge(
-                                        profile = activeProfile,
-                                        size = 44.dp,
-                                        showLockBadge = false
-                                    )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shadowElevation = 6.dp,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(CircleShape)
+                                        .clickable {
+                                            onDismiss()
+                                            onOpenProfileSwitcher()
+                                        }
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        ProfileAvatarBadge(
+                                            profile = activeProfile,
+                                            size = 44.dp,
+                                            showLockBadge = false
+                                        )
+                                    }
+                                }
+                                if (activeProfile.isGuest && onExitGuest != null) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.secondaryContainer,
+                                        shadowElevation = 6.dp,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)),
+                                        modifier = Modifier
+                                            .height(48.dp)
+                                            .clip(CircleShape)
+                                            .clickable {
+                                                onDismiss()
+                                                onExitGuest()
+                                            }
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Close,
+                                                contentDescription = "Exit Guest",
+                                                tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Text(
+                                                text = "Exit Guest",
+                                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
                                 }
                             }
 
@@ -497,9 +541,10 @@ fun ChromeStyleOverflowMenu(
 }
 
 private fun shortcutTileShape(layout: SideWindowShortcutLayout): Shape = when (layout) {
+    SideWindowShortcutLayout.COLORED,
     SideWindowShortcutLayout.PILL -> RoundedCornerShape(percent = 50)
     SideWindowShortcutLayout.SQUIRCLE -> RoundedCornerShape(14.dp)
-    else -> CircleShape
+    SideWindowShortcutLayout.MATERIAL -> CircleShape
 }
 
 private fun sideShortcutColor(id: SideWindowShortcutId): Color = when (id) {
@@ -558,14 +603,20 @@ private fun SideWindowShortcutTile(
             .padding(vertical = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Box(
+        Surface(
+            shape = shape,
+            color = bgColor,
+            border = if (layout == SideWindowShortcutLayout.COLORED && enabled) {
+                BorderStroke(0.9.dp, accent.copy(alpha = 0.50f))
+            } else null,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(40.dp)
-                .clip(shape)
-                .background(bgColor),
-            contentAlignment = Alignment.Center
         ) {
+            Box(
+                modifier = Modifier.fillMaxSize(),
+                contentAlignment = Alignment.Center
+            ) {
             when (shortcut) {
                 SideWindowShortcutId.FORWARD -> Icon(
                     imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
@@ -639,6 +690,7 @@ private fun SideWindowShortcutTile(
                     tint = tint,
                     modifier = Modifier.size(19.dp)
                 )
+            }
             }
         }
         Spacer(modifier = Modifier.height(3.dp))
@@ -725,7 +777,8 @@ private fun SideWindowOptionIcon(option: SideWindowOption, tint: Color) {
         SideWindowOption.CREATE_FAVORITE -> Icon(Icons.Rounded.Star, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.INSTALL_AS_APP -> Icon(Icons.Rounded.Add, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.FIND_IN_PAGE -> Icon(painterResource(R.drawable.ic_find), null, tint = tint, modifier = Modifier.size(20.dp))
-        SideWindowOption.DARK_LIGHT_MODE -> Icon(BreezeIcons.DarkMode, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DARK_LIGHT_MODE -> Icon(BreezeIcons.Contrast, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.NIGHT_MODE -> Icon(BreezeIcons.DarkMode, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.EXIT -> Icon(BreezeIcons.ExitApp, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.OPEN_IN_APP -> Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.BLOCK_SITE_OPENING -> Icon(BreezeIcons.Block, null, tint = tint, modifier = Modifier.size(20.dp))

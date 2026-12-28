@@ -63,8 +63,23 @@ data class BrowserProfile(
             isDefault = true
         )
 
+        val GUEST = BrowserProfile(
+            id = "breeze_guest_session",
+            label = "Guest",
+            badge = "G",
+            description = "Temporary isolated session · cleared on exit",
+            accentHex = 0xFF64748B,
+            avatarId = "avatar_astronaut",
+            wallpaperPreset = "none",
+            isLocked = false,
+            isDefault = false
+        )
+
         val defaultProfiles: List<BrowserProfile> = listOf(PERSONAL)
     }
+
+    val isGuest: Boolean
+        get() = id == GUEST.id
 }
 
 @Immutable
@@ -412,6 +427,8 @@ data class ExtraSettingsState(
     val videoPlaybackSpeed: Float = 1.0f,
     val videoKeepScreenOn: Boolean = true,
     val builtInVideoPlayerForWebsites: Boolean = true,
+    val preferredSubtitleLanguage: String = "en",
+    val autoSelectSubtitles: Boolean = true,
     val searchBarDisplayMode: SearchBarDisplayMode = SearchBarDisplayMode.WEBSITE_LINK,
     val customSearchName: String = "",
     val customSearchUrlTemplate: String = "",
@@ -546,6 +563,13 @@ data class ArchivedTabGroup(
     val archivedAtMs: Long
 )
 
+enum class TabProvenance {
+    HOME,
+    USER_ENTERED,
+    CONTEXT_MENU_TAB,
+    POPUP_WINDOW
+}
+
 @Immutable
 data class BrowserTab(
     val id: Long,
@@ -559,9 +583,16 @@ data class BrowserTab(
     val desktopMode: Boolean = false,
     val pinned: Boolean = false,
     val groupId: String? = null,
-    val parentTabId: Long? = null
+    val parentTabId: Long? = null,
+    val provenance: TabProvenance = if (url.isBlank()) TabProvenance.HOME else TabProvenance.USER_ENTERED,
+    val openerTabId: Long? = null,
+    val originSourceUrl: String = "",
+    val isUserGestureInitiated: Boolean = true,
+    val popupCreatedAtMs: Long = 0L,
+    val returnToOpenerOnClose: Boolean = false
 ) {
     val isHome: Boolean get() = url.isBlank()
+    val isPopupChild: Boolean get() = provenance == TabProvenance.POPUP_WINDOW
 }
 
 @Immutable
@@ -587,6 +618,12 @@ data class HistoryItem(
     val visitedAt: Long
 )
 
+enum class ResumeSupportState(val label: String, val compactLabel: String) {
+    SUPPORTED("Resume Supported", "Resumable"),
+    UNSUPPORTED("No Resume Supported", "No Resume"),
+    UNKNOWN("Resume Unknown", "Unknown")
+}
+
 @Immutable
 data class DownloadItem(
     val id: Long,
@@ -604,12 +641,21 @@ data class DownloadItem(
     val scheduleTime: String = "",
     val partsProgress: List<Float> = emptyList(),
     val resumable: Boolean = true,
+    val resumeState: ResumeSupportState = if (resumable) ResumeSupportState.UNKNOWN else ResumeSupportState.UNSUPPORTED,
     val customParts: Int = 8,
+    val activeParts: Int = 0,
     val retryLimit: Int = 3,
     val speedLimitKBps: Int = 0,
     val fileExt: String = "",
-    val referer: String = ""
+    val referer: String = "",
+    val etag: String = "",
+    val lastModified: String = "",
+    val lastError: String = "",
+    val tempFilePath: String = ""
 ) {
+    val effectiveResumeState: ResumeSupportState
+        get() = resumeState
+
     val isScheduled: Boolean
         get() = status.startsWith(STATUS_SCHEDULED) || (status == STATUS_QUEUED && scheduledAtMs > 0L)
 
@@ -792,27 +838,40 @@ enum class ContextMenuOption(val label: String) {
     PREVIEW_PAGE("Preview page")
 }
 
-enum class SideWindowOption(val label: String) {
-    READER_MODE("Reader mode"),
-    TRANSLATE_PAGE("Translate page"),
-    BLOCK_ELEMENTS("Block elements"),
-    FULL_SCREEN("Full screen"),
-    BUILT_IN_VIDEO_PLAYER("Built-in video player"),
-    DATA_SAVER("Data saver"),
-    AD_BLOCKER("Ad blocker"),
-    DESKTOP_MODE("Desktop / Mobile mode"),
-    CREATE_FAVORITE("Create favorite"),
-    INSTALL_AS_APP("Install as app"),
-    FIND_IN_PAGE("Find in page"),
-    DARK_LIGHT_MODE("Dark / Light mode"),
-    EXIT("Exit"),
-    OPEN_IN_APP("Open in app"),
-    BLOCK_SITE_OPENING("Block this site from opening"),
-    DISABLE_DATA_SAVER_SITE("Disable data saver for this site"),
-    SHARE("Share"),
-    BOOKMARKS("Bookmarks"),
-    TEXT_SIZE("Text size"),
-    ORIENTATION("Orientation")
+enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
+    // Ring-toggle options (grouped together directly under shortcuts)
+    AD_BLOCKER("Ad blocker", isToggleOption = true),
+    DESKTOP_MODE("Desktop / Mobile mode", isToggleOption = true),
+    DARK_LIGHT_MODE("Dark / Light mode", isToggleOption = true),
+    NIGHT_MODE("Night mode", isToggleOption = true),
+    FULL_SCREEN("Full screen", isToggleOption = true),
+    READER_MODE("Reader mode", isToggleOption = true),
+    BUILT_IN_VIDEO_PLAYER("Built-in video player", isToggleOption = true),
+    DATA_SAVER("Data saver", isToggleOption = true),
+    BLOCK_SITE_OPENING("Block this site from opening", isToggleOption = true),
+    DISABLE_DATA_SAVER_SITE("Disable data saver for this site", isToggleOption = true),
+
+    // Standard action options (grouped cleanly below toggles)
+    FIND_IN_PAGE("Find in page", isToggleOption = false),
+    TRANSLATE_PAGE("Translate page", isToggleOption = false),
+    BOOKMARKS("Bookmarks", isToggleOption = false),
+    CREATE_FAVORITE("Create favorite", isToggleOption = false),
+    TEXT_SIZE("Text size", isToggleOption = false),
+    ORIENTATION("Orientation", isToggleOption = false),
+    SHARE("Share", isToggleOption = false),
+    BLOCK_ELEMENTS("Block elements", isToggleOption = false),
+    INSTALL_AS_APP("Install as app", isToggleOption = false),
+    OPEN_IN_APP("Open in app", isToggleOption = false),
+    EXIT("Exit", isToggleOption = false);
+
+    companion object {
+        fun partitionVisibleOptions(
+            hiddenOptions: Set<SideWindowOption>
+        ): Pair<List<SideWindowOption>, List<SideWindowOption>> {
+            val visible = entries.filter { it !in hiddenOptions }
+            return visible.filter { it.isToggleOption } to visible.filter { !it.isToggleOption }
+        }
+    }
 }
 
 enum class SideWindowShortcutId(val label: String) {
@@ -831,7 +890,7 @@ enum class SideWindowShortcutId(val label: String) {
 }
 
 enum class SideWindowShortcutLayout(val label: String) {
-    COLORED("Colored"),
+    COLORED("Colored Pill"),
     MATERIAL("Material"),
     PILL("Pill shape"),
     SQUIRCLE("Circular squircle")
@@ -850,8 +909,8 @@ data class SideWindowCustomizationState(
         SideWindowShortcutId.INCOGNITO,
         SideWindowShortcutId.HISTORY
     ),
-    val shortcutLayout: SideWindowShortcutLayout = SideWindowShortcutLayout.MATERIAL,
-    val windowHeightPercent: Float = 0.65f,
+    val shortcutLayout: SideWindowShortcutLayout = SideWindowShortcutLayout.COLORED,
+    val windowHeightPercent: Float = 1.0f,
     val bottomOffsetPercent: Float = 0.0f
 )
 

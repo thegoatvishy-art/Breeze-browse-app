@@ -27,7 +27,6 @@ class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         CrashDiagnosticsLogger.install(this)
-        CrashDiagnosticsLogger.logBreadcrumb("Startup", "MainActivity onCreate started")
         super.onCreate(savedInstanceState)
         try {
             enableEdgeToEdge()
@@ -50,7 +49,6 @@ class MainActivity : ComponentActivity() {
                 onVolumeKeysScrollActiveChanged = { active -> volumeKeysScrollActive = active }
             )
         }
-        CrashDiagnosticsLogger.logBreadcrumb("Startup", "MainActivity setContent completed")
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {

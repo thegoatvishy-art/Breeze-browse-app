@@ -4,6 +4,6 @@
         name="updates"
         path="updates/" />
     <files-path
-        name="shared_files"
-        path="." />
+        name="diagnostics"
+        path="diagnostics/" />
 </paths>

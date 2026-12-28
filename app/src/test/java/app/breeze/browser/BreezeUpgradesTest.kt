@@ -194,6 +194,123 @@ class BreezeUpgradesTest {
         assertEquals(app.breeze.browser.data.GrabberCategory.VIDEO, filtered.first().category)
         assertEquals(".mp4", filtered.first().extension)
     }
+
+    @Test
+    fun sideWindowDefaultsAreFullHeightAndColoredPillAndTogglesAreContiguouslyGrouped() {
+        val defaults = app.breeze.browser.data.SideWindowCustomizationState()
+        assertEquals(1.0f, defaults.windowHeightPercent, 0.0001f)
+        assertEquals(app.breeze.browser.data.SideWindowShortcutLayout.COLORED, defaults.shortcutLayout)
+
+        val (toggles, actions) = app.breeze.browser.data.SideWindowOption.partitionVisibleOptions(emptySet())
+        assertEquals(10, toggles.size)
+        assertEquals(11, actions.size)
+        assertTrue(app.breeze.browser.data.SideWindowOption.DARK_LIGHT_MODE in toggles)
+        assertTrue(app.breeze.browser.data.SideWindowOption.NIGHT_MODE in toggles)
+        assertTrue(toggles.all { it.isToggleOption })
+        assertTrue(actions.none { it.isToggleOption })
+
+        // Verify enum declaration itself also places all toggles before all actions
+        val all = app.breeze.browser.data.SideWindowOption.entries
+        val firstActionIdx = all.indexOfFirst { !it.isToggleOption }
+        val lastToggleIdx = all.indexOfLast { it.isToggleOption }
+        assertTrue(lastToggleIdx in 0 until firstActionIdx)
+    }
+
+    @Test
+    fun mediaPreviewLoaderRecognizesRasterImagesAndRejectsNonImageItems() {
+        val jpgItem = app.breeze.browser.data.MediaItem(
+            url = "https://cdn.example.com/photo.jpg",
+            type = "image",
+            label = "photo",
+            extension = ".jpg",
+            category = app.breeze.browser.data.GrabberCategory.IMAGES
+        )
+        val extensionlessImage = app.breeze.browser.data.MediaItem(
+            url = "https://lh3.googleusercontent.com/p/AF1QipN_test=w320-h161",
+            type = "Image",
+            label = "320x161 image",
+            extension = "",
+            category = app.breeze.browser.data.GrabberCategory.IMAGES
+        )
+        val mp4Item = app.breeze.browser.data.MediaItem(
+            url = "https://cdn.example.com/video.mp4",
+            type = "video",
+            label = "video",
+            extension = ".mp4",
+            category = app.breeze.browser.data.GrabberCategory.VIDEO
+        )
+        val dataImg = app.breeze.browser.data.MediaItem(
+            url = "data:image/png;base64,AAAA",
+            type = "file",
+            label = "inline",
+            extension = "",
+            category = app.breeze.browser.data.GrabberCategory.FILE
+        )
+        assertTrue(app.breeze.browser.data.MediaPreviewLoader.isRasterImageMedia(jpgItem))
+        assertTrue(app.breeze.browser.data.MediaPreviewLoader.isRasterImageMedia(extensionlessImage))
+        assertFalse(app.breeze.browser.data.MediaPreviewLoader.isRasterImageMedia(mp4Item))
+        assertTrue(app.breeze.browser.data.MediaPreviewLoader.isRasterImageMedia(dataImg))
+    }
+
+    @Test
+    fun mediaGrabberKindHintClassifiesExtensionlessImagesAsImages() {
+        val newsImg = MultiPartDownloader.buildMediaItem(
+            url = "https://lh3.googleusercontent.com/proxy/abc123=w320-h168",
+            label = "320x168 image",
+            sizeBytes = 0L,
+            kindHint = "image"
+        )!!
+        assertEquals(app.breeze.browser.data.GrabberCategory.IMAGES, newsImg.category)
+        assertEquals("Image", newsImg.type)
+        assertTrue(app.breeze.browser.data.MediaPreviewLoader.isRasterImageMedia(newsImg))
+
+        val queryImg = MultiPartDownloader.buildMediaItem(
+            url = "https://images.example.com/photo?fm=webp&w=800",
+            label = "photo",
+            sizeBytes = 0L
+        )!!
+        assertEquals(app.breeze.browser.data.GrabberCategory.IMAGES, queryImg.category)
+        assertEquals(".webp", queryImg.extension)
+    }
+
+    @Test
+    fun guessFileNameAndSplitIgnoreBinPlaceholdersAndParseHeadersAndMagicBytes() {
+        val rfc5987Name = MultiPartDownloader.guessFileName(
+            url = "https://cdn.example.com/dl/998877",
+            contentDisposition = "attachment; filename*=UTF-8''My%20Movie%202026.mkv",
+            mimeType = "application/octet-stream"
+        )
+        assertEquals("My Movie 2026.mkv", rfc5987Name)
+
+        val s3SignedName = MultiPartDownloader.guessFileName(
+            url = "https://cdn.example.com/obj/42?response-content-disposition=attachment%3B%20filename%3D%22episode01.mp4%22&X-Amz-Signature=abc",
+            contentDisposition = null,
+            mimeType = "application/octet-stream"
+        )
+        assertEquals("episode01.mp4", s3SignedName)
+
+        val (cleanedBase, cleanedExt) = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "downloadfile.bin",
+            url = "https://cdn.example.com/video/clip_hd.mp4?token=1",
+            mimeType = "application/octet-stream"
+        )
+        assertEquals("clip_hd", cleanedBase)
+        assertEquals("mp4", cleanedExt)
+
+        val (explicitBinBase, explicitBinExt) = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "",
+            url = "https://cdn.example.com/firmware.bin",
+            mimeType = "application/octet-stream"
+        )
+        assertEquals("firmware", explicitBinBase)
+        assertEquals("bin", explicitBinExt)
+
+        val mp4Header = byteArrayOf(0x00, 0x00, 0x00, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+        assertEquals("mp4", MultiPartDownloader.detectExtensionFromMagicBytes(mp4Header))
+
+        val mkvHeader = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x9F.toByte(), 0x42, 0x82.toByte(), 0x88.toByte(), 'm'.code.toByte(), 'a'.code.toByte(), 't'.code.toByte(), 'r'.code.toByte(), 'o'.code.toByte(), 's'.code.toByte(), 'k'.code.toByte(), 'a'.code.toByte())
+        assertEquals("mkv", MultiPartDownloader.detectExtensionFromMagicBytes(mkvHeader))
+    }
 }
 
 

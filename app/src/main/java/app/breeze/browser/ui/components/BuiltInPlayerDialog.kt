@@ -171,7 +171,11 @@ fun BuiltInPlayerDialog(
                         },
                         onRelease = { view ->
                             videoViewRef = null
-                            try { view.stopPlayback() } catch (_: Exception) {}
+                            runCatching { view.setOnPreparedListener(null) }
+                            runCatching { view.setOnErrorListener(null) }
+                            runCatching { view.setOnCompletionListener(null) }
+                            runCatching { view.stopPlayback() }
+                            app.breeze.browser.data.CrashDiagnosticsLogger.logPlayerEvent("dialog_release")
                         },
                         modifier = Modifier
                             .fillMaxWidth()
@@ -239,6 +243,10 @@ fun VideoPlayerLauncherDialog(
                 )
             }
             val displayName = resolveVideoDisplayName(context, uri)
+            app.breeze.browser.data.CrashDiagnosticsLogger.logPlayerEvent(
+                "launcher_local_picked",
+                "scheme=${uri.scheme.orEmpty()} name=${displayName.take(40)}"
+            )
             onPlayUrl(displayName, uri.toString())
         }
     }
@@ -344,9 +352,14 @@ fun VideoPlayerLauncherDialog(
                                         trimmed.startsWith("content://", true) ||
                                         trimmed.startsWith("file://", true)
                                     ) trimmed else "https://$trimmed"
-                                    val title = Uri.parse(normalized).lastPathSegment
+                                    val parsed = Uri.parse(normalized)
+                                    val title = parsed.lastPathSegment
                                         ?.takeIf { it.isNotBlank() }
                                         ?: "Video stream"
+                                    app.breeze.browser.data.CrashDiagnosticsLogger.logPlayerEvent(
+                                        "launcher_url_submit",
+                                        "scheme=${parsed.scheme.orEmpty()} host=${parsed.host.orEmpty()}"
+                                    )
                                     onPlayUrl(title, normalized)
                                 }
                             }
@@ -368,7 +381,7 @@ fun VideoPlayerLauncherDialog(
                     OutlinedButton(
                         onClick = {
                             runCatching {
-                                localVideoPicker.launch(arrayOf("video/*"))
+                                localVideoPicker.launch(arrayOf("video/*", "application/x-matroska", "video/x-matroska"))
                             }.onFailure { err ->
                                 validationError = "Couldn't open file picker"
                                 app.breeze.browser.data.CrashDiagnosticsLogger.logError(

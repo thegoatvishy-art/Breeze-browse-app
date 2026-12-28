@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.Animatable
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
@@ -52,6 +54,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -74,8 +77,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
 import app.breeze.browser.R
 import app.breeze.browser.browser.MultiPartDownloader
 import app.breeze.browser.data.DownloadSettingsState
@@ -152,17 +154,27 @@ fun NewDownloadDialog(
             mimeType = draft?.mimeType.orEmpty()
         )
     }
+    val initialExplicitUrlExt = remember(draft) {
+        MultiPartDownloader.extractExt(draft?.url.orEmpty())
+    }
     var url by remember(draft) { mutableStateOf(draft?.url.orEmpty()) }
-    var fileName by remember(draft) { mutableStateOf(initialNameSplit.first) }
-    var fileExt by remember(draft) {
+    var fileName by remember(draft) {
+        val base = initialNameSplit.first
         mutableStateOf(
-            draft?.fileExt?.removePrefix(".")?.trim()?.lowercase(Locale.ROOT)
-                ?.ifBlank { initialNameSplit.second }
-                ?: initialNameSplit.second
+            if (base.equals("downloadfile", true)) "download" else base
         )
+    }
+    var fileExt by remember(draft) {
+        val rawExt = draft?.fileExt?.removePrefix(".")?.trim()?.lowercase(Locale.ROOT)
+            ?.ifBlank { initialNameSplit.second }
+            ?: initialNameSplit.second
+        val cleaned = if (rawExt == "bin" && initialExplicitUrlExt != "bin") "" else rawExt
+        mutableStateOf(cleaned)
     }
     var mimeType by remember(draft) { mutableStateOf(draft?.mimeType.orEmpty()) }
     var estBytes by remember(draft) { mutableLongStateOf(draft?.estBytes ?: 0L) }
+    var userEditedName by remember(draft) { mutableStateOf(false) }
+    var userEditedExt by remember(draft) { mutableStateOf(false) }
     var storagePath by remember { mutableStateOf(defaults.downloadPath.ifBlank { QUICK_PATHS.first() }) }
     var parts by remember { mutableIntStateOf(defaults.parallelParts.coerceIn(1, 32)) }
     var retryLimit by remember { mutableIntStateOf(defaults.retryCount.coerceIn(0, 20)) }
@@ -204,6 +216,8 @@ fun NewDownloadDialog(
         if (text.isNotEmpty()) {
             url = text
             isFetched = false
+            userEditedName = false
+            userEditedExt = false
             statusBadge = "Link ready"
             val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
                 rawName = "",
@@ -217,41 +231,72 @@ fun NewDownloadDialog(
         }
     }
 
+    suspend fun runProbeAndApply(targetUrl: String, overwriteUserEdits: Boolean) {
+        isFetching = true
+        statusBadge = "Fetching..."
+        val res = MultiPartDownloader.probeLink(
+            rawUrl = targetUrl,
+            userAgent = draft?.userAgent,
+            referer = draft?.referer,
+            cookies = draft?.cookies
+        )
+        isFetching = false
+        isFetched = true
+        val effectiveMime = res.mimeType.ifBlank { mimeType }
+        val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
+            rawName = res.fileName,
+            url = res.url.ifBlank { targetUrl },
+            mimeType = effectiveMime
+        )
+        val isGenericCurrent = fileName.isBlank() ||
+            fileName.equals("download", true) ||
+            fileName.equals("downloadfile", true) ||
+            fileName.equals("media", true)
+        if ((overwriteUserEdits || !userEditedName) &&
+            splitBase.isNotBlank() &&
+            (isGenericCurrent || res.ok)
+        ) {
+            fileName = splitBase
+        }
+        val resolvedExt = res.extension.removePrefix(".").trim().lowercase(Locale.ROOT)
+            .ifBlank { splitExt }
+        if ((overwriteUserEdits || !userEditedExt) && resolvedExt.isNotBlank()) {
+            if (resolvedExt != "bin" || fileExt.isBlank()) {
+                fileExt = resolvedExt
+            }
+        }
+        if (res.mimeType.isNotBlank()) mimeType = res.mimeType
+        if (res.contentLength > 0L) estBytes = res.contentLength
+        statusBadge = when {
+            !res.ok -> res.error.ifBlank { "Ready" }
+            res.supportsRange -> "Range OK"
+            else -> "Ready"
+        }
+    }
+
     fun performFetch() {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) {
             pasteFromClipboard()
             return
         }
-        isFetching = true
-        statusBadge = "Fetching..."
         scope.launch {
-            val res = MultiPartDownloader.probeLink(
-                rawUrl = trimmed,
-                userAgent = draft?.userAgent,
-                referer = draft?.referer,
-                cookies = draft?.cookies
-            )
-            isFetching = false
-            isFetched = true
-            val effectiveMime = res.mimeType.ifBlank { mimeType }
-            val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
-                rawName = res.fileName,
-                url = trimmed,
-                mimeType = effectiveMime
-            )
-            if ((res.fileName.isNotBlank() && fileName.isBlank()) || (res.ok && splitBase.isNotBlank())) {
-                fileName = splitBase
-            }
-            val resolvedExt = res.extension.removePrefix(".").trim().lowercase(Locale.ROOT)
-                .ifBlank { splitExt }
-            if (resolvedExt.isNotBlank()) fileExt = resolvedExt
-            if (res.mimeType.isNotBlank()) mimeType = res.mimeType
-            if (res.contentLength > 0L) estBytes = res.contentLength
-            statusBadge = when {
-                !res.ok -> res.error.ifBlank { "Check URL" }
-                res.supportsRange -> "Range OK"
-                else -> "Ready"
+            runProbeAndApply(trimmed, overwriteUserEdits = true)
+        }
+    }
+
+    LaunchedEffect(draft) {
+        val target = draft?.url?.trim().orEmpty()
+        if (target.startsWith("http://", true) || target.startsWith("https://", true)) {
+            val needsMetadataProbe = estBytes <= 0L ||
+                fileName.isBlank() ||
+                fileName.equals("download", true) ||
+                fileName.equals("downloadfile", true) ||
+                fileName.equals("media", true) ||
+                fileExt.isBlank() ||
+                (fileExt == "bin" && MultiPartDownloader.extractExt(target) != "bin")
+            if (needsMetadataProbe) {
+                runProbeAndApply(target, overwriteUserEdits = false)
             }
         }
     }
@@ -361,32 +406,41 @@ fun NewDownloadDialog(
         else -> "Fetch"
     }
 
-    Dialog(
-        onDismissRequest = { dismissAnimated() },
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+    BackHandler(enabled = !showClockPicker) {
+        dismissAnimated()
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .zIndex(50f)
+            .background(Color.Black.copy(alpha = 0.42f * animProgress.value.coerceIn(0f, 1f)))
+            .clickable(
+                interactionSource = null,
+                indication = null,
+                onClick = { dismissAnimated() }
+            )
     ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.36f * animProgress.value.coerceIn(0f, 1f)))
-                .clickable(
-                    interactionSource = null,
-                    indication = null,
-                    onClick = { dismissAnimated() }
-                ),
+                .windowInsetsPadding(
+                    WindowInsets.systemBars
+                        .union(WindowInsets.displayCutout)
+                        .union(WindowInsets.ime)
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
             val isLandscape = maxWidth > maxHeight
             if (isLandscape) {
-                val maxDialogHeight = (maxHeight - 16.dp).coerceAtLeast(220.dp)
+                val maxDialogHeight = (maxHeight * 0.90f).coerceIn(210.dp, 440.dp)
                 Surface(
-                    shape = RoundedCornerShape(24.dp),
+                    shape = RoundedCornerShape(22.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
-                        .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                        .widthIn(max = 440.dp)
+                        .widthIn(max = 312.dp)
                         .fillMaxWidth()
                         .heightIn(max = maxDialogHeight)
                         .graphicsLayer {
@@ -406,17 +460,17 @@ fun NewDownloadDialog(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        // Compact header row matching Vertical style
+                        // Pinned compact header row
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(36.dp)
+                                    .size(30.dp)
                                     .clip(CircleShape)
                                     .background(MaterialTheme.colorScheme.primaryContainer),
                                 contentAlignment = Alignment.Center
@@ -425,14 +479,14 @@ fun NewDownloadDialog(
                                     painter = painterResource(R.drawable.ic_open_in_new),
                                     contentDescription = null,
                                     tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier.size(15.dp)
                                 )
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
                                     text = "New Download",
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                                     color = MaterialTheme.colorScheme.onSurface,
                                     maxLines = 1
                                 )
@@ -455,7 +509,7 @@ fun NewDownloadDialog(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
                                     maxLines = 1
                                 )
                             }
@@ -466,32 +520,33 @@ fun NewDownloadDialog(
                             color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
                         )
 
-                        // Compact single-column scrollable form matching Vertical layout proportions
+                        // Scrollable middle form — pinned header & action buttons stay visible at all times
                         Column(
                             modifier = Modifier
-                                .weight(1f, fill = false)
                                 .fillMaxWidth()
+                                .weight(1f, fill = false)
                                 .verticalScroll(rememberScrollState()),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 UpperLabel("DOWNLOAD LINK")
                                 Surface(
                                     shape = CircleShape,
                                     color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(40.dp)
+                                        .height(34.dp)
                                 ) {
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(start = 5.dp, end = 12.dp),
+                                            .padding(start = 4.dp, end = 10.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         Box(
                                             modifier = Modifier
-                                                .size(30.dp)
+                                                .minimumInteractiveComponentSize()
+                                                .size(26.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
                                                 .clickable { pasteFromClipboard() },
@@ -501,22 +556,24 @@ fun NewDownloadDialog(
                                                 painter = painterResource(R.drawable.ic_copy),
                                                 contentDescription = "Paste from clipboard",
                                                 tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(14.dp)
+                                                modifier = Modifier.size(13.dp)
                                             )
                                         }
-                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Spacer(modifier = Modifier.width(7.dp))
                                         BasicTextField(
                                             value = url,
                                             onValueChange = { next ->
                                                 url = next
                                                 val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
-                                                if (se.isNotBlank() && fileExt.isBlank()) fileExt = se
-                                                if (sb.isNotBlank() && sb != "download" && fileName.isBlank()) fileName = sb
+                                                if (se.isNotBlank() && !userEditedExt && fileExt.isBlank()) fileExt = se
+                                                if (sb.isNotBlank() && sb != "download" && !userEditedName && fileName.isBlank()) {
+                                                    fileName = sb
+                                                }
                                             },
                                             singleLine = true,
                                             textStyle = TextStyle(
                                                 color = MaterialTheme.colorScheme.onSurface,
-                                                fontSize = 13.sp
+                                                fontSize = 12.5.sp
                                             ),
                                             cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                             modifier = Modifier.weight(1f),
@@ -525,7 +582,7 @@ fun NewDownloadDialog(
                                                     Text(
                                                         text = "Paste link or tap Fetch...",
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                        fontSize = 13.sp,
+                                                        fontSize = 12.5.sp,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis
                                                     )
@@ -539,33 +596,36 @@ fun NewDownloadDialog(
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Column(
                                     modifier = Modifier.weight(1f),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     UpperLabel("FILE NAME")
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(38.dp)
+                                            .height(34.dp)
                                     ) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 12.dp),
+                                                .padding(horizontal = 10.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
                                             BasicTextField(
                                                 value = fileName,
-                                                onValueChange = { fileName = it },
+                                                onValueChange = {
+                                                    userEditedName = true
+                                                    fileName = it
+                                                },
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = MaterialTheme.colorScheme.onSurface,
-                                                    fontSize = 13.sp
+                                                    fontSize = 12.5.sp
                                                 ),
                                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                                 modifier = Modifier.fillMaxWidth(),
@@ -574,7 +634,7 @@ fun NewDownloadDialog(
                                                         Text(
                                                             text = "Auto-filled on fetch",
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                            fontSize = 13.sp,
+                                                            fontSize = 12.5.sp,
                                                             maxLines = 1,
                                                             overflow = TextOverflow.Ellipsis
                                                         )
@@ -587,28 +647,28 @@ fun NewDownloadDialog(
                                 }
 
                                 Column(
-                                    modifier = Modifier.width(106.dp),
-                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    modifier = Modifier.width(92.dp),
+                                    verticalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
                                     UpperLabel("EXTENSION")
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .height(38.dp)
+                                            .height(34.dp)
                                     ) {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 10.dp),
+                                                .padding(horizontal = 9.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
                                                 text = ".",
                                                 style = TextStyle(
                                                     color = MaterialTheme.colorScheme.primary,
-                                                    fontSize = 14.sp,
+                                                    fontSize = 13.sp,
                                                     fontWeight = FontWeight.Bold
                                                 )
                                             )
@@ -616,12 +676,13 @@ fun NewDownloadDialog(
                                             BasicTextField(
                                                 value = fileExt,
                                                 onValueChange = { next ->
+                                                    userEditedExt = true
                                                     fileExt = next.removePrefix(".").trim().take(10)
                                                 },
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = MaterialTheme.colorScheme.primary,
-                                                    fontSize = 13.sp,
+                                                    fontSize = 12.5.sp,
                                                     fontWeight = FontWeight.Bold
                                                 ),
                                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
@@ -631,7 +692,7 @@ fun NewDownloadDialog(
                                                         Text(
                                                             text = "mp4",
                                                             color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                                                            fontSize = 12.5.sp,
+                                                            fontSize = 12.sp,
                                                             maxLines = 1
                                                         )
                                                     }
@@ -643,24 +704,24 @@ fun NewDownloadDialog(
                                 }
                             }
 
-                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                 UpperLabel("STORAGE PATH")
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         modifier = Modifier
                                             .weight(1f)
-                                            .height(38.dp)
+                                            .height(34.dp)
                                     ) {
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 12.dp),
+                                                .padding(horizontal = 10.dp),
                                             contentAlignment = Alignment.CenterStart
                                         ) {
                                             BasicTextField(
@@ -669,7 +730,7 @@ fun NewDownloadDialog(
                                                 singleLine = true,
                                                 textStyle = TextStyle(
                                                     color = MaterialTheme.colorScheme.onSurface,
-                                                    fontSize = 12.5.sp
+                                                    fontSize = 12.sp
                                                 ),
                                                 cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
                                                 modifier = Modifier.fillMaxWidth()
@@ -679,7 +740,8 @@ fun NewDownloadDialog(
                                     Box {
                                         Box(
                                             modifier = Modifier
-                                                .size(38.dp)
+                                                .minimumInteractiveComponentSize()
+                                                .size(34.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
                                                 .clickable {
@@ -692,7 +754,7 @@ fun NewDownloadDialog(
                                                 imageVector = BreezeIcons.Folder,
                                                 contentDescription = "Select folder",
                                                 tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(18.dp)
+                                                modifier = Modifier.size(16.dp)
                                             )
                                         }
                                         DropdownMenu(
@@ -724,7 +786,7 @@ fun NewDownloadDialog(
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Box(modifier = Modifier.weight(1f)) {
                                     ParamPill(
@@ -732,7 +794,7 @@ fun NewDownloadDialog(
                                         value = "$parts",
                                         showChevron = true,
                                         onClick = { showPartsMenu = true },
-                                        modifier = Modifier.height(38.dp)
+                                        modifier = Modifier.height(34.dp)
                                     )
                                     DropdownMenu(
                                         expanded = showPartsMenu,
@@ -757,7 +819,7 @@ fun NewDownloadDialog(
                                         value = if (retryLimit == 0) "∞" else "${retryLimit}x",
                                         showChevron = true,
                                         onClick = { showRetryMenu = true },
-                                        modifier = Modifier.height(38.dp)
+                                        modifier = Modifier.height(34.dp)
                                     )
                                     DropdownMenu(
                                         expanded = showRetryMenu,
@@ -780,7 +842,7 @@ fun NewDownloadDialog(
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 Box(modifier = Modifier.weight(1f)) {
                                     ParamPill(
@@ -788,7 +850,7 @@ fun NewDownloadDialog(
                                         value = speedLabel(speedLimitKBps),
                                         showChevron = true,
                                         onClick = { showSpeedMenu = true },
-                                        modifier = Modifier.height(38.dp)
+                                        modifier = Modifier.height(34.dp)
                                     )
                                     DropdownMenu(
                                         expanded = showSpeedMenu,
@@ -813,7 +875,7 @@ fun NewDownloadDialog(
                                     highlightedValue = true,
                                     showChevron = false,
                                     onClick = { showClockPicker = true },
-                                    modifier = Modifier.weight(1f).height(38.dp)
+                                    modifier = Modifier.weight(1f).height(34.dp)
                                 )
                             }
                         }
@@ -826,11 +888,11 @@ fun NewDownloadDialog(
                         // Pinned compact 2-row action bar matching Vertical style
                         Column(
                             modifier = Modifier.fillMaxWidth(),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 FilledTonalButton(
                                     onClick = onScheduleClick,
@@ -839,16 +901,16 @@ fun NewDownloadDialog(
                                         containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
                                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                                     ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
                                 ) {
                                     Icon(
                                         imageVector = BreezeIcons.Schedule,
                                         contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text("Schedule", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Schedule", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                                 }
 
                                 FilledTonalButton(
@@ -859,22 +921,22 @@ fun NewDownloadDialog(
                                         containerColor = MaterialTheme.colorScheme.secondaryContainer,
                                         contentColor = MaterialTheme.colorScheme.onSecondaryContainer
                                     ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
                                 ) {
                                     Icon(
                                         imageVector = BreezeIcons.Play,
                                         contentDescription = null,
-                                        modifier = Modifier.size(15.dp)
+                                        modifier = Modifier.size(14.dp)
                                     )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text("Play Online", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Play Online", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                                 }
                             }
 
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
                                 FilledTonalButton(
                                     onClick = { dismissAnimated() },
@@ -883,10 +945,10 @@ fun NewDownloadDialog(
                                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                                         contentColor = MaterialTheme.colorScheme.onSurface
                                     ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
                                 ) {
-                                    Text("Cancel", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                    Text("Cancel", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                                 }
 
                                 FilledTonalButton(
@@ -897,24 +959,24 @@ fun NewDownloadDialog(
                                         containerColor = MaterialTheme.colorScheme.primaryContainer,
                                         contentColor = MaterialTheme.colorScheme.onPrimaryContainer
                                     ),
-                                    contentPadding = PaddingValues(horizontal = 10.dp),
-                                    modifier = Modifier.weight(1f).height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp),
+                                    modifier = Modifier.weight(1f).height(34.dp)
                                 ) {
-                                    Text("Add", maxLines = 1, style = MaterialTheme.typography.labelLarge)
+                                    Text("Add", maxLines = 1, style = MaterialTheme.typography.labelMedium)
                                 }
 
                                 Button(
                                     onClick = onPrimaryClick,
                                     enabled = !isFetching,
                                     shape = CircleShape,
-                                    contentPadding = PaddingValues(horizontal = 12.dp),
-                                    modifier = Modifier.weight(1.15f).height(38.dp)
+                                    contentPadding = PaddingValues(horizontal = 10.dp),
+                                    modifier = Modifier.weight(1.15f).height(34.dp)
                                 ) {
                                     Text(
                                         text = primaryButtonLabel,
                                         maxLines = 1,
                                         fontWeight = FontWeight.SemiBold,
-                                        style = MaterialTheme.typography.labelLarge
+                                        style = MaterialTheme.typography.labelMedium
                                     )
                                 }
                             }
@@ -922,14 +984,16 @@ fun NewDownloadDialog(
                     }
                 }
             } else {
-                // Vertical / Portrait layout — intentionally preserved verbatim.
+                // Vertical / Portrait layout — safely bounded within system bars and IME.
+                val maxDialogHeight = (maxHeight - 16.dp).coerceAtLeast(220.dp)
                 Surface(
                     shape = RoundedCornerShape(28.dp),
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 18.dp)
+                        .widthIn(max = 420.dp)
+                        .heightIn(max = maxDialogHeight)
                         .graphicsLayer {
                             val p = animProgress.value.coerceIn(0f, 1f)
                             alpha = p
@@ -950,7 +1014,7 @@ fun NewDownloadDialog(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 18.dp, vertical = 18.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+                    ) {
                 // Header row: circular icon badge + title + Est. size + status pill
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1043,8 +1107,10 @@ fun NewDownloadDialog(
                                 onValueChange = { next ->
                                     url = next
                                     val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
-                                    if (se.isNotBlank() && fileExt.isBlank()) fileExt = se
-                                    if (sb.isNotBlank() && sb != "download" && fileName.isBlank()) fileName = sb
+                                    if (se.isNotBlank() && !userEditedExt && fileExt.isBlank()) fileExt = se
+                                    if (sb.isNotBlank() && sb != "download" && !userEditedName && fileName.isBlank()) {
+                                        fileName = sb
+                                    }
                                 },
                                 singleLine = true,
                                 textStyle = TextStyle(
@@ -1095,7 +1161,10 @@ fun NewDownloadDialog(
                             ) {
                                 BasicTextField(
                                     value = fileName,
-                                    onValueChange = { fileName = it },
+                                    onValueChange = {
+                                        userEditedName = true
+                                        fileName = it
+                                    },
                                     singleLine = true,
                                     textStyle = TextStyle(
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -1150,6 +1219,7 @@ fun NewDownloadDialog(
                                 BasicTextField(
                                     value = fileExt,
                                     onValueChange = { next ->
+                                        userEditedExt = true
                                         fileExt = next.removePrefix(".").trim().take(10)
                                     },
                                     singleLine = true,
@@ -1464,7 +1534,7 @@ fun NewDownloadDialog(
             }
             }
         }
-    }
+        }
     }
 
     if (showClockPicker) {
@@ -1507,6 +1577,7 @@ private fun ParamPill(
         color = MaterialTheme.colorScheme.surfaceContainerHigh,
         modifier = modifier
             .fillMaxWidth()
+            .minimumInteractiveComponentSize()
             .height(42.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick)

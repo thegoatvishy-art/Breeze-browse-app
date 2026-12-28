@@ -23,6 +23,8 @@ object ProfileWebViewManager {
     private const val FALLBACK_COOKIE_PREFS = "breeze_profile_cookies_fallback"
     const val PRIVATE_PROFILE_ID = "breeze_private_session"
     private const val PRIVATE_WEBKIT_NAME = "breeze_profile_private_session"
+    const val GUEST_PROFILE_ID = "breeze_guest_session"
+    private const val GUEST_WEBKIT_NAME = "breeze_profile_guest_session"
 
     fun isMultiProfileSupported(): Boolean {
         return try {
@@ -33,6 +35,7 @@ object ProfileWebViewManager {
     }
 
     private fun webkitProfileName(profileId: String, isIncognito: Boolean = false): String {
+        if (profileId == GUEST_PROFILE_ID) return GUEST_WEBKIT_NAME
         if (isIncognito || profileId == PRIVATE_PROFILE_ID) return PRIVATE_WEBKIT_NAME
         val sanitized = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "default" }
         return if (sanitized == "personal") Profile.DEFAULT_PROFILE_NAME else "breeze_profile_$sanitized"
@@ -94,6 +97,32 @@ object ProfileWebViewManager {
             // Fallback best-effort clear on the private profile instance itself.
             try {
                 getOrCreateProfile(PRIVATE_PROFILE_ID, isIncognito = true)?.let { p ->
+                    p.cookieManager.removeAllCookies(null)
+                    p.cookieManager.flush()
+                    p.webStorage.deleteAllData()
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+    }
+
+    /**
+     * Tears down the isolated Guest-session Chromium Profile (distinct from Incognito and all
+     * regular profiles). Returns true if isolated Guest profile data was removed.
+     */
+    fun deleteGuestSessionData(): Boolean {
+        if (!isMultiProfileSupported()) return false
+        return try {
+            val store = ProfileStore.getInstance()
+            if (store.allProfileNames.contains(GUEST_WEBKIT_NAME)) {
+                store.deleteProfile(GUEST_WEBKIT_NAME)
+            }
+            true
+        } catch (_: Throwable) {
+            try {
+                getOrCreateProfile(GUEST_PROFILE_ID, isIncognito = false)?.let { p ->
                     p.cookieManager.removeAllCookies(null)
                     p.cookieManager.flush()
                     p.webStorage.deleteAllData()

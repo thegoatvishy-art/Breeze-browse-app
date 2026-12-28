@@ -579,7 +579,9 @@ private suspend fun fetchSearchSuggestions(
         }
         try {
             if (conn.responseCode !in 200..299) return@runCatching emptyList()
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            val body = conn.inputStream.bufferedReader().use {
+                app.breeze.browser.data.BoundedStreamReader.readText(it, 128 * 1024, truncateIfExceeded = false)
+            } ?: return@runCatching emptyList()
             val root = JSONArray(body)
             val arr = if (root.length() >= 2) root.optJSONArray(1) else null
             if (arr == null) return@runCatching emptyList()

@@ -76,6 +76,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -1188,12 +1189,12 @@ private fun FavoritesGrid(
     val cardBg = when {
         layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
         !isDarkTheme -> Color.White
-        else -> MaterialTheme.colorScheme.surfaceContainer
+        else -> lerp(Color(0xFF1D2028), MaterialTheme.colorScheme.surfaceContainer, 0.40f)
     }
     val cardBorder = when {
         layoutStyle == TileLayoutStyle.NONE -> null
         !isDarkTheme -> BorderStroke(0.8.dp, Color.Black.copy(alpha = 0.10f))
-        else -> BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+        else -> BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
     }
 
     Surface(
@@ -1231,10 +1232,11 @@ private fun FavoritesGrid(
                             }
                             GridEntry.AddButton -> {
                                 val shape = tileShapeForStyle(layoutStyle)
+                                val neutralBtn = if (isDarkTheme) Color(0xFF282B34) else Color(0xFFEEF1F6)
                                 val bg = when {
                                     layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
-                                    colored -> MaterialTheme.colorScheme.primaryContainer
-                                    else -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                    colored -> lerp(neutralBtn, MaterialTheme.colorScheme.primary, 0.14f)
+                                    else -> lerp(neutralBtn, MaterialTheme.colorScheme.primary, 0.05f)
                                 }
                                 Column(
                                     modifier = Modifier
@@ -1306,22 +1308,16 @@ private fun FavoriteTile(
                 .padding(vertical = 6.dp, horizontal = 4.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            Box(
-                modifier = Modifier
-                    .width(if (layoutStyle == TileLayoutStyle.PILL) 56.dp else 48.dp)
-                    .height(48.dp)
-                    .clip(shape),
-                contentAlignment = Alignment.Center
-            ) {
-                SiteAvatar(
-                    title = site.title,
-                    url = site.url,
-                    size = 46.dp,
-                    shape = shape,
-                    colored = colored,
-                    showFavicon = showFavicon
-                )
-            }
+            val tileWidth = if (layoutStyle == TileLayoutStyle.PILL) 56.dp else 48.dp
+            SiteAvatar(
+                title = site.title,
+                url = site.url,
+                width = tileWidth,
+                height = 48.dp,
+                shape = shape,
+                colored = colored,
+                showFavicon = showFavicon
+            )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
                 text = site.title,

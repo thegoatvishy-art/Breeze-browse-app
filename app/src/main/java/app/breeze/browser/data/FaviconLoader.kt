@@ -10,7 +10,9 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -19,12 +21,36 @@ import java.util.concurrent.ConcurrentHashMap
  * can keep their existing generic text avatar fallback.
  */
 object FaviconLoader {
-    private val memoryCache = LruCache<String, Bitmap>(64)
+    private const val DEFAULT_MAX_MEMORY_BYTES = 2 * 1024 * 1024
+    private const val LOW_RAM_MAX_MEMORY_BYTES = 1 * 1024 * 1024
+    private const val MAX_DISK_CACHE_BYTES = 8L * 1024L * 1024L
+    private const val MAX_DISK_CACHE_FILES = 200
+    private const val MAX_ICON_BYTES = 512_000
+    private const val MAX_REDIRECTS = 4
+
+    private val memoryCache = object : LruCache<String, Bitmap>(DEFAULT_MAX_MEMORY_BYTES) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount.coerceAtLeast(1)
+    }
     private val failedHosts = ConcurrentHashMap<String, Long>()
     private const val FAILED_RETRY_MS = 5 * 60 * 1000L
     private const val MAX_ICON_PX = 192
     private const val CONNECT_TIMEOUT_MS = 5000
     private const val READ_TIMEOUT_MS = 5000
+
+    fun configureForLowRam(isLowRam: Boolean) {
+        val target = if (isLowRam) LOW_RAM_MAX_MEMORY_BYTES else DEFAULT_MAX_MEMORY_BYTES
+        runCatching { memoryCache.resize(target) }
+    }
+
+    fun trimMemory(clearAll: Boolean) {
+        if (clearAll) {
+            memoryCache.evictAll()
+        } else {
+            runCatching { memoryCache.trimToSize(memoryCache.maxSize() / 2) }
+        }
+    }
+
+    fun cachedSizeBytes(): Int = memoryCache.size()
 
     fun getCached(url: String): Bitmap? {
         val host = normalizeHost(url) ?: return null
@@ -44,8 +70,11 @@ object FaviconLoader {
         return withContext(Dispatchers.IO) {
             // 1. Check disk cache
             val cacheFile = diskFileFor(appContext, host)
-            if (cacheFile.exists() && cacheFile.length() > 32L) {
-                val cached = decodeBounded(cacheFile.readBytes())
+            if (cacheFile.exists() && cacheFile.length() in 33L..MAX_ICON_BYTES.toLong()) {
+                val diskBytes = runCatching {
+                    cacheFile.inputStream().use { BoundedStreamReader.readBytesOrNull(it, MAX_ICON_BYTES) }
+                }.getOrNull()
+                val cached = diskBytes?.let(::decodeBounded)
                 if (cached != null) {
                     memoryCache.put(host, cached)
                     return@withContext cached
@@ -85,25 +114,49 @@ object FaviconLoader {
         return File(dir, "$safeName.png")
     }
 
-    private fun downloadBytes(urlString: String): ByteArray? {
+    internal fun isAllowedFaviconUrl(rawUrl: String): Boolean {
+        return try {
+            val scheme = URI(rawUrl.trim()).scheme?.lowercase(Locale.ROOT).orEmpty()
+            scheme == "http" || scheme == "https"
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun downloadBytes(urlString: String, redirectsLeft: Int = MAX_REDIRECTS): ByteArray? {
+        if (!isAllowedFaviconUrl(urlString)) return null
         var conn: HttpURLConnection? = null
         return try {
             conn = (URL(urlString).openConnection() as HttpURLConnection).apply {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
-                instanceFollowRedirects = true
+                instanceFollowRedirects = false
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) BreezeBrowser")
             }
             val code = conn.responseCode
+            if (code in 300..399 && redirectsLeft > 0) {
+                val loc = conn.getHeaderField("Location")?.trim()
+                if (!loc.isNullOrBlank()) {
+                    val resolved = URI(urlString).resolve(loc).toString()
+                    conn.disconnect()
+                    conn = null
+                    return if (isAllowedFaviconUrl(resolved)) {
+                        downloadBytes(resolved, redirectsLeft - 1)
+                    } else {
+                        null
+                    }
+                }
+            }
             if (code !in 200..299) return null
-            val contentType = conn.contentType?.lowercase().orEmpty()
+            val contentType = conn.contentType?.lowercase(Locale.ROOT).orEmpty()
             if (contentType.startsWith("text/html") || contentType.startsWith("application/json")) {
                 return null
             }
+            if (conn.contentLengthLong > MAX_ICON_BYTES) return null
             conn.inputStream.use { input ->
-                val out = input.readBytes()
-                if (out.size in 32..512_000) out else null
+                val out = BoundedStreamReader.readBytesOrNull(input, MAX_ICON_BYTES) ?: return null
+                if (out.size >= 32) out else null
             }
         } catch (_: Exception) {
             null
@@ -146,6 +199,89 @@ object FaviconLoader {
             FileOutputStream(file).use { out ->
                 bitmap.compress(Bitmap.CompressFormat.PNG, 92, out)
             }
+            file.parentFile?.let(::pruneDiskCacheIfNeeded)
         } catch (_: Exception) {}
+    }
+
+    internal fun pruneDiskCacheIfNeeded(dir: File) {
+        runCatching {
+            val files = dir.listFiles()?.filter { it.isFile } ?: return
+            var totalBytes = files.sumOf { it.length().coerceAtLeast(0L) }
+            if (files.size <= MAX_DISK_CACHE_FILES && totalBytes <= MAX_DISK_CACHE_BYTES) return
+            val ordered = files.sortedBy { it.lastModified() }
+            var remaining = ordered.size
+            for (old in ordered) {
+                if (remaining <= MAX_DISK_CACHE_FILES && totalBytes <= MAX_DISK_CACHE_BYTES) break
+                val len = old.length().coerceAtLeast(0L)
+                if (old.delete()) {
+                    remaining--
+                    totalBytes -= len
+                }
+            }
+        }
+    }
+
+    /**
+     * Checks whether the bitmap has a predominantly transparent perimeter/border
+     * (e.g. cutout vector/PNG logos) vs an opaque full-bleed square icon.
+     */
+    fun hasTransparentBorder(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+        var transparentCount = 0
+        var totalSamples = 0
+        val stepX = maxOf(1, w / 8)
+        val stepY = maxOf(1, h / 8)
+
+        fun checkPixel(x: Int, y: Int) {
+            totalSamples++
+            val alpha = android.graphics.Color.alpha(bitmap.getPixel(x, y))
+            if (alpha < 235) transparentCount++
+        }
+
+        for (x in 0 until w step stepX) {
+            checkPixel(x, 0)
+            checkPixel(x, h - 1)
+        }
+        for (y in 0 until h step stepY) {
+            checkPixel(0, y)
+            checkPixel(w - 1, y)
+        }
+        // Corners explicitly
+        checkPixel(0, 0)
+        checkPixel(w - 1, 0)
+        checkPixel(0, h - 1)
+        checkPixel(w - 1, h - 1)
+
+        return totalSamples > 0 && transparentCount.toFloat() / totalSamples >= 0.25f
+    }
+
+    /**
+     * Estimates whether opaque pixels in a transparent-edge favicon are predominantly dark,
+     * so transparent cutouts can be placed over a clean light backing (and vice versa).
+     */
+    fun isMostlyDarkForeground(bitmap: Bitmap): Boolean {
+        val w = bitmap.width
+        val h = bitmap.height
+        if (w <= 0 || h <= 0) return false
+        val stepX = maxOf(1, w / 10)
+        val stepY = maxOf(1, h / 10)
+        var lumSum = 0.0
+        var count = 0
+        for (y in 0 until h step stepY) {
+            for (x in 0 until w step stepX) {
+                val px = bitmap.getPixel(x, y)
+                if (android.graphics.Color.alpha(px) >= 128) {
+                    val r = android.graphics.Color.red(px) / 255.0
+                    val g = android.graphics.Color.green(px) / 255.0
+                    val b = android.graphics.Color.blue(px) / 255.0
+                    lumSum += 0.299 * r + 0.587 * g + 0.114 * b
+                    count++
+                }
+            }
+        }
+        if (count == 0) return false
+        return (lumSum / count) < 0.44
     }
 }

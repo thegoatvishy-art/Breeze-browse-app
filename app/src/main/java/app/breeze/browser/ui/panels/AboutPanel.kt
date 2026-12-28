@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -50,11 +52,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,23 +111,54 @@ fun AboutPanel(
     var downloadProgress by remember { mutableStateOf<UpdateDownloadProgress?>(null) }
     var downloadError by remember { mutableStateOf<String?>(null) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
     var crashLogsEnabled by remember(context) { mutableStateOf(CrashDiagnosticsLogger.isEnabled(context)) }
-    var crashLogCount by remember(context) { mutableStateOf(CrashDiagnosticsLogger.entryCount(context)) }
+    var storageInfo by remember(context) { mutableStateOf(CrashDiagnosticsLogger.storageInfo(context)) }
     var showCrashLogsDialog by remember { mutableStateOf(false) }
     var crashLogsPreviewText by remember { mutableStateOf("") }
 
     fun refreshCrashLogsState() {
         crashLogsEnabled = CrashDiagnosticsLogger.isEnabled(context)
-        crashLogCount = CrashDiagnosticsLogger.entryCount(context)
+        storageInfo = CrashDiagnosticsLogger.storageInfo(context)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                refreshCrashLogsState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    val saveLogsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/plain")
+    ) { uri: Uri? ->
+        if (uri != null) {
+            runCatching {
+                val content = CrashDiagnosticsLogger.readFullReport(context)
+                    .ifBlank { "No diagnostic logs recorded yet." }
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    out.write(content.toByteArray(Charsets.UTF_8))
+                    out.flush()
+                } ?: error("Output stream unavailable")
+            }.onSuccess {
+                Toast.makeText(context, "Diagnostic logs saved", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                CrashDiagnosticsLogger.logError("Diagnostics", "Failed saving logs via SAF", err)
+                Toast.makeText(context, "Couldn't save log file", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     fun copyCrashLogs() {
-        val text = CrashDiagnosticsLogger.readReport(context)
-            .ifBlank { "No crashes or runtime errors recorded." }
+        val text = CrashDiagnosticsLogger.readFullReport(context)
+            .ifBlank { "No crashes or video player errors recorded yet." }
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         if (cm != null) {
-            cm.setPrimaryClip(ClipData.newPlainText("Breeze Crash Logs", text))
-            Toast.makeText(context, "Crash logs copied", Toast.LENGTH_SHORT).show()
+            cm.setPrimaryClip(ClipData.newPlainText("Breeze Diagnostic Logs", text))
+            Toast.makeText(context, "Diagnostic logs copied", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -135,16 +172,16 @@ fun AboutPanel(
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
-                putExtra(Intent.EXTRA_SUBJECT, "Breeze Browser Crash Logs")
+                putExtra(Intent.EXTRA_SUBJECT, "Breeze Browser Diagnostic Logs")
                 putExtra(Intent.EXTRA_STREAM, uri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
-            val chooser = Intent.createChooser(sendIntent, "Share crash logs").apply {
+            val chooser = Intent.createChooser(sendIntent, "Share diagnostic logs").apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             context.startActivity(chooser)
         }.onFailure { err ->
-            CrashDiagnosticsLogger.logError("Diagnostics", "Failed sharing crash log file", err)
+            CrashDiagnosticsLogger.logError("Diagnostics", "Failed sharing diagnostic log file", err)
             Toast.makeText(context, "No app available to share logs", Toast.LENGTH_SHORT).show()
         }
     }
@@ -590,12 +627,11 @@ fun AboutPanel(
                                         text = "Record crash & error logs",
                                         style = MaterialTheme.typography.bodyLarge
                                     )
+                                    val sizeKb = (storageInfo.totalBytes / 1024L).coerceAtLeast(if (storageInfo.totalBytes > 0L) 1L else 0L)
                                     Text(
                                         text = when {
-                                            !crashLogsEnabled -> "Recording paused · Logs stay on this device"
-                                            crashLogCount == 0 -> "Recording enabled · No crashes recorded"
-                                            crashLogCount == 1 -> "Recording enabled · 1 event recorded"
-                                            else -> "Recording enabled · $crashLogCount events recorded"
+                                            !crashLogsEnabled -> "Recording paused · Stored privately on device"
+                                            else -> "Active · ${storageInfo.crashEventCount} crashes/errors · ${sizeKb} KB"
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -611,7 +647,7 @@ fun AboutPanel(
                                 )
                             }
                             Text(
-                                text = "Captures recent activity, device info, and stack traces without saving passwords or cookies.",
+                                text = "Only app crashes, freezes, and video player errors are saved privately on device. Your browsing history and visited websites are never logged.",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -622,8 +658,8 @@ fun AboutPanel(
                                 FilledTonalButton(
                                     onClick = {
                                         refreshCrashLogsState()
-                                        crashLogsPreviewText = CrashDiagnosticsLogger.readReport(context)
-                                            .ifBlank { "No crashes or runtime errors recorded yet." }
+                                        crashLogsPreviewText = CrashDiagnosticsLogger.readFullReport(context)
+                                            .ifBlank { "No crashes or video player errors recorded yet." }
                                         showCrashLogsDialog = true
                                     },
                                     shape = CircleShape,
@@ -648,8 +684,27 @@ fun AboutPanel(
                                     shape = CircleShape,
                                     modifier = Modifier.weight(1f)
                                 ) {
-                                    Text("Export .txt")
+                                    Text("Share .txt")
                                 }
+                                FilledTonalButton(
+                                    onClick = {
+                                        runCatching {
+                                            saveLogsLauncher.launch("breeze_diagnostic_logs.txt")
+                                        }.onFailure { err ->
+                                            CrashDiagnosticsLogger.logError("Diagnostics", "Save .txt picker failed", err)
+                                            Toast.makeText(context, "Couldn't open file saver", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    shape = CircleShape,
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text("Save .txt")
+                                }
+                            }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
                                 OutlinedButton(
                                     onClick = {
                                         CrashDiagnosticsLogger.clear(context)
@@ -661,6 +716,23 @@ fun AboutPanel(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text("Clear")
+                                }
+                            }
+                            if (CrashDiagnosticsLogger.isDebugBuild(context)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        val recorded = CrashDiagnosticsLogger.recordControlledTestException(context)
+                                        refreshCrashLogsState()
+                                        Toast.makeText(
+                                            context,
+                                            if (recorded) "Test diagnostic exception recorded" else "Enable crash logging first",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    },
+                                    shape = CircleShape,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("Test Crash Log (Debug)")
                                 }
                             }
                         }
@@ -675,7 +747,7 @@ fun AboutPanel(
             onDismissRequest = { showCrashLogsDialog = false },
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("App crashing logs") },
+            title = { Text("Diagnostic & crash logs") },
             text = {
                 Surface(
                     shape = RoundedCornerShape(12.dp),

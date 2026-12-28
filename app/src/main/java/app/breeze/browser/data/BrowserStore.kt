@@ -121,9 +121,12 @@ class BrowserStore(private val context: Context) {
     }
 
     fun saveProfiles(profiles: List<BrowserProfile>) {
-        persistProfilesRaw(profiles)
+        val regularOnly = profiles.filterNot { it.isGuest }
+        persistProfilesRaw(regularOnly)
         val currentId = activeProfile.id
-        profiles.firstOrNull { it.id == currentId }?.let { activeProfile = it }
+        if (!activeProfile.isGuest) {
+            regularOnly.firstOrNull { it.id == currentId }?.let { activeProfile = it }
+        }
     }
 
     fun loadActiveProfile(): BrowserProfile {
@@ -133,9 +136,29 @@ class BrowserStore(private val context: Context) {
     }
 
     fun switchProfile(profile: BrowserProfile) {
+        if (profile.isGuest) return
         activeProfile = profile
         globalPrefs.edit().putString(KEY_ACTIVE_PROFILE, profile.id).apply()
         prefs = prefsFor(profile)
+    }
+
+    /**
+     * Switches BrowserStore's active prefs namespace to a disposable temporary SharedPreferences
+     * file for an isolated Guest session WITHOUT modifying KEY_ACTIVE_PROFILE or any regular
+     * profile data.
+     */
+    fun enterGuestMode(prefsName: String) {
+        activeProfile = BrowserProfile.GUEST
+        prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+    }
+
+    /**
+     * Exits Guest mode and restores the specified regular profile's prefs without persisting
+     * any Guest data.
+     */
+    fun exitGuestMode(restoreProfile: BrowserProfile) {
+        activeProfile = restoreProfile
+        prefs = prefsFor(restoreProfile)
     }
 
     fun deleteProfileStorage(profileId: String) {
@@ -156,14 +179,26 @@ class BrowserStore(private val context: Context) {
         val raw = prefs.getString(KEY_OPEN_TABS, null) ?: return emptyList()
         return parseJsonList(raw) { o ->
             val gid = if (o.isNull("groupId")) null else o.optString("groupId").takeIf { it.isNotBlank() }
+            val url = o.optString("url", "")
+            val defaultProv = if (url.isBlank()) TabProvenance.HOME else TabProvenance.USER_ENTERED
+            val prov = TabProvenance.entries.firstOrNull { it.name == o.optString("provenance") } ?: defaultProv
+            val parentId = if (o.has("parentTabId") && !o.isNull("parentTabId")) o.optLong("parentTabId", -1L).takeIf { it > 0L } else null
+            val openerId = if (o.has("openerTabId") && !o.isNull("openerTabId")) o.optLong("openerTabId", -1L).takeIf { it > 0L } else null
             BrowserTab(
                 id = o.optLong("id", nextId()),
                 title = o.optString("title", "New tab"),
-                url = o.optString("url", ""),
+                url = url,
                 isIncognito = o.optBoolean("isIncognito", false),
                 desktopMode = o.optBoolean("desktopMode", false),
                 pinned = o.optBoolean("pinned", false),
-                groupId = gid
+                groupId = gid,
+                parentTabId = parentId,
+                provenance = prov,
+                openerTabId = openerId,
+                originSourceUrl = o.optString("originSourceUrl", ""),
+                isUserGestureInitiated = o.optBoolean("isUserGestureInitiated", true),
+                popupCreatedAtMs = o.optLong("popupCreatedAtMs", 0L),
+                returnToOpenerOnClose = o.optBoolean("returnToOpenerOnClose", false)
             )
         }
     }
@@ -182,6 +217,13 @@ class BrowserStore(private val context: Context) {
                     .put("desktopMode", t.desktopMode)
                     .put("pinned", t.pinned)
                     .put("groupId", t.groupId ?: JSONObject.NULL)
+                    .put("parentTabId", t.parentTabId ?: JSONObject.NULL)
+                    .put("provenance", t.provenance.name)
+                    .put("openerTabId", t.openerTabId ?: JSONObject.NULL)
+                    .put("originSourceUrl", t.originSourceUrl)
+                    .put("isUserGestureInitiated", t.isUserGestureInitiated)
+                    .put("popupCreatedAtMs", t.popupCreatedAtMs)
+                    .put("returnToOpenerOnClose", t.returnToOpenerOnClose)
             )
         }
         prefs.edit()
@@ -824,6 +866,8 @@ class BrowserStore(private val context: Context) {
                 videoPlaybackSpeed = o.optDouble("videoPlaybackSpeed", 1.0).toFloat().coerceIn(0.5f, 2.5f),
                 videoKeepScreenOn = o.optBoolean("videoKeepScreenOn", true),
                 builtInVideoPlayerForWebsites = o.optBoolean("builtInVideoPlayerForWebsites", true),
+                preferredSubtitleLanguage = o.optString("preferredSubtitleLanguage", "en").ifBlank { "en" },
+                autoSelectSubtitles = o.optBoolean("autoSelectSubtitles", true),
                 searchBarDisplayMode = displayMode,
                 customSearchName = o.optString("customSearchName", ""),
                 customSearchUrlTemplate = o.optString("customSearchUrlTemplate", ""),
@@ -895,6 +939,8 @@ class BrowserStore(private val context: Context) {
             .put("videoPlaybackSpeed", s.videoPlaybackSpeed.toDouble())
             .put("videoKeepScreenOn", s.videoKeepScreenOn)
             .put("builtInVideoPlayerForWebsites", s.builtInVideoPlayerForWebsites)
+            .put("preferredSubtitleLanguage", s.preferredSubtitleLanguage)
+            .put("autoSelectSubtitles", s.autoSelectSubtitles)
             .put("searchBarDisplayMode", s.searchBarDisplayMode.name)
             .put("customSearchName", s.customSearchName)
             .put("customSearchUrlTemplate", s.customSearchUrlTemplate)
@@ -1674,6 +1720,19 @@ class BrowserStore(private val context: Context) {
                     }
                 }
             } else emptyList()
+            val legacyResumable = obj.optBoolean("resumable", true)
+            val resumeStateRaw = obj.optString("resumeState", "")
+            val parsedResumeState = ResumeSupportState.entries.firstOrNull { it.name == resumeStateRaw }
+                ?: if (obj.has("resumable")) {
+                    if (legacyResumable) ResumeSupportState.UNKNOWN else ResumeSupportState.UNSUPPORTED
+                } else {
+                    ResumeSupportState.UNKNOWN
+                }
+            val rawStatus = obj.optString("status", DownloadItem.STATUS_COMPLETED)
+            // After process death/restart, previously running/queued downloads become Paused so they can resume cleanly.
+            val restoredStatus = if (rawStatus == DownloadItem.STATUS_DOWNLOADING || rawStatus == DownloadItem.STATUS_QUEUED) {
+                DownloadItem.STATUS_PAUSED
+            } else rawStatus
             DownloadItem(
                 id = obj.getLong("id"),
                 fileName = obj.getString("fileName"),
@@ -1681,20 +1740,26 @@ class BrowserStore(private val context: Context) {
                 systemDownloadId = obj.optLong("systemDownloadId", -1L),
                 createdAt = obj.optLong("createdAt", 0L),
                 mimeType = obj.optString("mimeType", ""),
-                status = obj.optString("status", DownloadItem.STATUS_COMPLETED),
+                status = restoredStatus,
                 downloadedBytes = obj.optLong("downloadedBytes", 0L),
                 totalBytes = obj.optLong("totalBytes", 0L),
-                speedBytesPerSec = obj.optLong("speedBytesPerSec", 0L),
+                speedBytesPerSec = 0L,
                 filePath = obj.optString("filePath", "/storage/emulated/0/Download/Breeze"),
                 scheduledAtMs = obj.optLong("scheduledAtMs", 0L),
                 scheduleTime = obj.optString("scheduleTime", ""),
                 partsProgress = parts,
-                resumable = obj.optBoolean("resumable", true),
+                resumable = parsedResumeState == ResumeSupportState.SUPPORTED,
+                resumeState = parsedResumeState,
                 customParts = obj.optInt("customParts", 8),
+                activeParts = obj.optInt("activeParts", 0),
                 retryLimit = obj.optInt("retryLimit", 3),
                 speedLimitKBps = obj.optInt("speedLimitKBps", 0),
                 fileExt = obj.optString("fileExt", ""),
-                referer = obj.optString("referer", "")
+                referer = obj.optString("referer", ""),
+                etag = obj.optString("etag", ""),
+                lastModified = obj.optString("lastModified", ""),
+                lastError = obj.optString("lastError", ""),
+                tempFilePath = obj.optString("tempFilePath", "")
             )
         }
     }
@@ -1720,12 +1785,18 @@ class BrowserStore(private val context: Context) {
                     .put("scheduledAtMs", item.scheduledAtMs)
                     .put("scheduleTime", item.scheduleTime)
                     .put("partsProgress", partsArr)
-                    .put("resumable", item.resumable)
+                    .put("resumable", item.resumeState == ResumeSupportState.SUPPORTED)
+                    .put("resumeState", item.resumeState.name)
                     .put("customParts", item.customParts)
+                    .put("activeParts", item.activeParts)
                     .put("retryLimit", item.retryLimit)
                     .put("speedLimitKBps", item.speedLimitKBps)
                     .put("fileExt", item.fileExt)
                     .put("referer", item.referer)
+                    .put("etag", item.etag)
+                    .put("lastModified", item.lastModified)
+                    .put("lastError", item.lastError)
+                    .put("tempFilePath", item.tempFilePath)
             )
         }
         prefs.edit().putString(KEY_DOWNLOADS, array.toString()).apply()
@@ -1804,7 +1875,12 @@ class BrowserStore(private val context: Context) {
     }
 
     fun loadSideWindowCustomization(): SideWindowCustomizationState {
-        val raw = prefs.getString(KEY_SIDE_WINDOW_CUSTOM, null) ?: return SideWindowCustomizationState()
+        val raw = prefs.getString(KEY_SIDE_WINDOW_CUSTOM, null) ?: run {
+            if (!prefs.getBoolean("side_window_defaults_v2", false)) {
+                prefs.edit().putBoolean("side_window_defaults_v2", true).apply()
+            }
+            return SideWindowCustomizationState()
+        }
         return try {
             val o = JSONObject(raw)
             val hArr = o.optJSONArray("hiddenOptions")
@@ -1823,10 +1899,31 @@ class BrowserStore(private val context: Context) {
                     }
                 }.take(8)
             } else SideWindowCustomizationState().topShortcuts
-            val layout = SideWindowShortcutLayout.entries.firstOrNull { it.name == o.optString("shortcutLayout") }
-                ?: SideWindowShortcutLayout.MATERIAL
-            val heightPct = o.optDouble("windowHeightPercent", 0.65).toFloat().coerceIn(0f, 1f)
+            var layout = SideWindowShortcutLayout.entries.firstOrNull { it.name == o.optString("shortcutLayout") }
+                ?: SideWindowShortcutLayout.COLORED
+            var heightPct = o.optDouble("windowHeightPercent", 1.0).toFloat().coerceIn(0f, 1f)
             val bottomOffsetPct = o.optDouble("bottomOffsetPercent", 0.0).toFloat().coerceIn(0f, 1f)
+            if (!prefs.getBoolean("side_window_defaults_v2", false)) {
+                var migrated = false
+                if (layout == SideWindowShortcutLayout.MATERIAL) {
+                    layout = SideWindowShortcutLayout.COLORED
+                    migrated = true
+                }
+                if (kotlin.math.abs(heightPct - 0.65f) < 0.01f) {
+                    heightPct = 1.0f
+                    migrated = true
+                }
+                val loaded = SideWindowCustomizationState(
+                    hiddenOptions = hidden,
+                    topShortcuts = shortcuts,
+                    shortcutLayout = layout,
+                    windowHeightPercent = heightPct,
+                    bottomOffsetPercent = bottomOffsetPct
+                )
+                prefs.edit().putBoolean("side_window_defaults_v2", true).apply()
+                if (migrated) saveSideWindowCustomization(loaded)
+                return loaded
+            }
             SideWindowCustomizationState(
                 hiddenOptions = hidden,
                 topShortcuts = shortcuts,
@@ -1846,7 +1943,10 @@ class BrowserStore(private val context: Context) {
             .put("shortcutLayout", s.shortcutLayout.name)
             .put("windowHeightPercent", s.windowHeightPercent.coerceIn(0f, 1f).toDouble())
             .put("bottomOffsetPercent", s.bottomOffsetPercent.coerceIn(0f, 1f).toDouble())
-        prefs.edit().putString(KEY_SIDE_WINDOW_CUSTOM, o.toString()).apply()
+        prefs.edit()
+            .putBoolean("side_window_defaults_v2", true)
+            .putString(KEY_SIDE_WINDOW_CUSTOM, o.toString())
+            .apply()
     }
 
     fun loadToolbarCustomization(): ToolbarCustomizationState {

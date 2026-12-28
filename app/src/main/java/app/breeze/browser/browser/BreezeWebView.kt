@@ -17,7 +17,6 @@ import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
-import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -89,7 +88,14 @@ data class WebViewCallbacks(
     val onWebPermissionRequest: (host: String, request: PermissionRequest) -> Unit = { _, req -> req.deny() },
     val onGeolocationPrompt: (origin: String, callback: GeolocationPermissions.Callback) -> Unit = { orig, cb -> cb.invoke(orig, false, false) },
     val onExternalAppRequest: (assessment: ExternalIntentAssessment, rawUri: String) -> Unit = { _, _ -> },
-    val onNewWindowRedirectRequest: (sourceUrl: String, targetUrl: String) -> Unit = { _, _ -> },
+    val onNewWindowRedirectRequest: (sourceUrl: String, targetUrl: String, isUserGesture: Boolean) -> Unit = { _, _, _ -> },
+    val onOpenPopupTab: (sourceUrl: String, targetUrl: String, isUserGesture: Boolean) -> Unit = { _, _, _ -> },
+    val onCreatePopupChildWebView: (sourceUrl: String, isDialog: Boolean, isUserGesture: Boolean) -> WebView? = { _, _, _ -> null },
+    val onCloseWindowRequested: () -> Unit = {},
+    val onUserTouchInteraction: (nowMs: Long) -> Unit = {},
+    val onMainFrameNavigationHop: (url: String, isRedirect: Boolean, hasUserGesture: Boolean, isKnownAdOrShortener: Boolean) -> Unit = { _, _, _, _ -> },
+    val onMainFrameCommitted: (url: String, isSpaUpdate: Boolean) -> Unit = { _, _ -> },
+    val shouldSuppressAutoBounce: (url: String, hasUserGesture: Boolean) -> Boolean = { _, _ -> false },
     val onRenderProcessGone: (didCrash: Boolean) -> Unit = {}
 )
 
@@ -284,10 +290,10 @@ object BreezeWebViewFactory {
             var existing = document.getElementById('__breeze_force_dark__');
             if (existing) existing.remove();
             var meta = document.getElementById('__breeze_color_scheme_meta__');
-            if (meta) meta.content = 'light';
+            if (meta) meta.remove();
             if (document.documentElement) {
-              document.documentElement.style.colorScheme = 'light';
-              document.documentElement.setAttribute('data-breeze-theme', 'light');
+              document.documentElement.style.colorScheme = '';
+              document.documentElement.removeAttribute('data-breeze-theme');
             }
           } catch (e) {}
         })();
@@ -297,35 +303,36 @@ object BreezeWebViewFactory {
         (function() {
           var seen = {};
           var items = [];
-          function add(url, label) {
+          function add(url, label, kind) {
             if (!url || url.indexOf('data:') === 0 || url.indexOf('blob:') === 0) return;
             if (seen[url]) return;
             seen[url] = true;
-            items.push({ url: url, label: (label || '').slice(0, 64) });
+            items.push({ url: url, label: (label || '').slice(0, 64), kind: kind || '' });
           }
           document.querySelectorAll('video').forEach(function(v, i) {
-            if (v.currentSrc) add(v.currentSrc, 'Video ' + (i + 1));
-            if (v.src) add(v.src, 'Video ' + (i + 1));
+            if (v.currentSrc) add(v.currentSrc, 'Video ' + (i + 1), 'video');
+            if (v.src) add(v.src, 'Video ' + (i + 1), 'video');
             v.querySelectorAll('source').forEach(function(s) {
-              if (s.src) add(s.src, 'Video source ' + (i + 1));
+              if (s.src) add(s.src, 'Video source ' + (i + 1), 'video');
             });
           });
           document.querySelectorAll('audio').forEach(function(a, i) {
-            if (a.currentSrc) add(a.currentSrc, 'Audio ' + (i + 1));
-            if (a.src) add(a.src, 'Audio ' + (i + 1));
+            if (a.currentSrc) add(a.currentSrc, 'Audio ' + (i + 1), 'audio');
+            if (a.src) add(a.src, 'Audio ' + (i + 1), 'audio');
             a.querySelectorAll('source').forEach(function(s) {
-              if (s.src) add(s.src, 'Audio source ' + (i + 1));
+              if (s.src) add(s.src, 'Audio source ' + (i + 1), 'audio');
             });
           });
           var dlRe = /\.(mp4|mkv|webm|mov|m3u8|ts|mp3|m4a|flac|wav|ogg|aac|pdf|doc|docx|xls|xlsx|ppt|pptx|txt|zip|rar|7z|tar|gz|apk)(\?|#|$)/i;
           document.querySelectorAll('a[href]').forEach(function(a) {
-            if (a.href && dlRe.test(a.href)) add(a.href, (a.innerText || a.download || '').trim());
+            if (a.href && dlRe.test(a.href)) add(a.href, (a.innerText || a.download || '').trim(), 'link');
           });
           document.querySelectorAll('img').forEach(function(img) {
             var w = img.naturalWidth || img.width || 0;
             var h = img.naturalHeight || img.height || 0;
-            if (w >= 200 || h >= 200) {
-              add(img.currentSrc || img.src, img.alt ? img.alt.slice(0, 48) : (w + 'x' + h + ' image'));
+            if (w >= 160 || h >= 160) {
+              var imgUrl = img.currentSrc || img.src || img.getAttribute('data-src') || '';
+              add(imgUrl, img.alt ? img.alt.slice(0, 48) : (w + 'x' + h + ' image'), 'image');
             }
           });
           return JSON.stringify(items.slice(0, 50));
@@ -498,14 +505,34 @@ object BreezeWebViewFactory {
         }
     }
 
+    internal fun isPathInsideDir(file: File, dir: File): Boolean {
+        return try {
+            val rootPath = dir.canonicalPath
+            val rootPrefix = if (rootPath.endsWith(File.separator)) rootPath else rootPath + File.separator
+            val filePath = file.canonicalPath
+            filePath.startsWith(rootPrefix)
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    internal fun sanitizeTranslateLang(targetLang: String): String {
+        val clean = targetLang.trim()
+        return if (TRANSLATE_LANG_REGEX.matches(clean)) clean else "en"
+    }
+
+    private val TRANSLATE_LANG_REGEX = Regex("^[a-zA-Z]{2,3}(?:-[a-zA-Z]{2,4})?$")
+
     fun buildTranslateUrl(url: String, targetLang: String = "en"): String {
         val encoded = URLEncoder.encode(url, StandardCharsets.UTF_8.name())
-        return "https://translate.google.com/translate?sl=auto&tl=$targetLang&u=$encoded"
+        val safeLang = sanitizeTranslateLang(targetLang)
+        return "https://translate.google.com/translate?sl=auto&tl=$safeLang&u=$encoded"
     }
 
     fun buildTranslateTextUrl(text: String, targetLang: String = "en"): String {
         val encoded = URLEncoder.encode(text, StandardCharsets.UTF_8.name())
-        return "https://translate.google.com/?sl=auto&tl=$targetLang&text=$encoded&op=translate"
+        val safeLang = sanitizeTranslateLang(targetLang)
+        return "https://translate.google.com/?sl=auto&tl=$safeLang&text=$encoded&op=translate"
     }
 
     fun getSelectedText(webView: WebView, onResult: (String) -> Unit) {
@@ -581,10 +608,16 @@ object BreezeWebViewFactory {
             mediaPlaybackRequiresUserGesture = true
             allowFileAccess = false
             allowContentAccess = !isIncognito
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            saveFormData = false
             textZoom = textZoomPercent.coerceIn(50, 200)
             userAgentString = resolvedUa
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                isAlgorithmicDarkeningAllowed = globalPrivacySnapshot.forceDarkWeb || appIsDarkTheme
+                isAlgorithmicDarkeningAllowed = globalPrivacySnapshot.forceDarkWeb
             }
         }
 
@@ -621,6 +654,17 @@ object BreezeWebViewFactory {
 
         webView.setFindListener { activeMatchOrdinal, numberOfMatches, isDoneCounting ->
             callbacksProvider().onFindResult(activeMatchOrdinal, numberOfMatches, isDoneCounting)
+        }
+
+        val lastTouchMs = AtomicReference(0L)
+        webView.setOnTouchListener { _, event ->
+            val act = event?.actionMasked
+            if (act == android.view.MotionEvent.ACTION_DOWN || act == android.view.MotionEvent.ACTION_UP) {
+                val now = System.currentTimeMillis()
+                lastTouchMs.set(now)
+                callbacksProvider().onUserTouchInteraction(now)
+            }
+            false
         }
 
         // Scroll direction detection with hysteresis & cooldown to eliminate bar-hide flicker.
@@ -719,8 +763,11 @@ object BreezeWebViewFactory {
         webView.setDownloadListener(
             DownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
                 if (url.isNullOrBlank()) return@DownloadListener
-                val guessedName = URLUtil.guessFileName(url, contentDisposition, mimeType)
-                    .ifBlank { "download" }
+                val guessedName = MultiPartDownloader.guessFileName(
+                    url = url,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType.orEmpty()
+                ).ifBlank { "download" }
                 val referer = webView.url.orEmpty()
                 val ua = userAgent.orEmpty().ifBlank { webView.settings.userAgentString.orEmpty() }
                 callbacksProvider().onDownloadRequested(url, guessedName, mimeType, referer, ua)
@@ -788,6 +835,13 @@ object BreezeWebViewFactory {
                             return true
                         }
                         if (scheme == "http" || scheme == "https") {
+                            val now = System.currentTimeMillis()
+                            val hasGesture = request.hasGesture() ||
+                                (now - lastTouchMs.get()) in 0L..TabRedirectTracker.USER_GESTURE_WINDOW_MS
+                            val cb = callbacksProvider()
+                            if (request.isForMainFrame && cb.shouldSuppressAutoBounce(rawUrl, hasGesture)) {
+                                return true
+                            }
                             val redirectCheck = AdBlocker.shouldBlockNavigationRedirect(
                                 uri = uri,
                                 pageHost = lastMainFrameHost.get(),
@@ -797,63 +851,73 @@ object BreezeWebViewFactory {
                                 mainHandler.post { callbacksProvider().onBlockedCountTick() }
                                 return true
                             }
-                            if (request.isForMainFrame && rawUrl !in upgradedOnceUrls) {
+                            val isKnownPopunderHost = host.isNotEmpty() && isKnownAdRedirectHost(host)
+                            if (request.isForMainFrame) {
                                 var targetUrl = rawUrl
                                 var unwrappedFromTo: Pair<String, String>? = null
+                                var isShortenerHop = false
                                 if (globalPrivacySnapshot.adBlockEnabled && globalPrivacySnapshot.shortenerUnwrapEnabled) {
                                     val shortEval = AdBlocker.evaluateShortenerRedirect(targetUrl)
                                     if (shortEval.wasUnwrapped) {
                                         targetUrl = shortEval.destinationUrl
                                         unwrappedFromTo = shortEval.originalHost to shortEval.destinationHost
+                                        isShortenerHop = true
                                     }
                                 }
-                                var cleanedCount = 0
-                                // Core Privacy URL cleaner runs independently of AdBlocker toggle & honors per-site exceptions.
-                                val cleanRes = WebViewPrivacyManager.engine.cleanNavigationUrl(targetUrl)
-                                if (cleanRes.changed) {
-                                    targetUrl = cleanRes.cleanedUrl
-                                    cleanedCount = cleanRes.removedParams.size
-                                }
-                                val httpsRes = WebViewPrivacyManager.engine.upgradeToHttpsIfNeeded(
-                                    targetUrl,
-                                    globalPrivacySnapshot.httpsOnlyMode
+                                cb.onMainFrameNavigationHop(
+                                    rawUrl,
+                                    request.isRedirect,
+                                    hasGesture,
+                                    isKnownPopunderHost || isShortenerHop
                                 )
-                                val finalUrl = httpsRes.resolvedUrl
-                                val navHeaders = WebViewPrivacyManager.engine.buildNavigationHeaders(
-                                    host = UrlUtils.canonicalHost(finalUrl),
-                                    isIncognito = isIncognito
-                                )
-                                val hasSignalHeader = request.requestHeaders?.keys?.any { k ->
-                                    k.equals("DNT", ignoreCase = true) || k.equals("Sec-GPC", ignoreCase = true)
-                                } == true
-                                val shouldReloadWithHeaders = navHeaders.isNotEmpty() && !hasSignalHeader
-                                if ((finalUrl != rawUrl || shouldReloadWithHeaders) && finalUrl !in upgradedOnceUrls) {
-                                    upgradedOnceUrls.add(rawUrl)
-                                    upgradedOnceUrls.add(targetUrl)
-                                    upgradedOnceUrls.add(finalUrl)
-                                    if (unwrappedFromTo != null) {
-                                        AdBlocker.recordShortenerUnwrapped()
-                                        val pair = unwrappedFromTo
-                                        mainHandler.post {
-                                            callbacksProvider().onShortenerRedirectUnwrapped(pair.first, pair.second)
+                                if (rawUrl !in upgradedOnceUrls) {
+                                    var cleanedCount = 0
+                                    val cleanRes = WebViewPrivacyManager.engine.cleanNavigationUrl(targetUrl)
+                                    if (cleanRes.changed) {
+                                        targetUrl = cleanRes.cleanedUrl
+                                        cleanedCount = cleanRes.removedParams.size
+                                    }
+                                    val httpsRes = WebViewPrivacyManager.engine.upgradeToHttpsIfNeeded(
+                                        targetUrl,
+                                        globalPrivacySnapshot.httpsOnlyMode
+                                    )
+                                    val finalUrl = httpsRes.resolvedUrl
+                                    val navHeaders = WebViewPrivacyManager.engine.buildNavigationHeaders(
+                                        host = UrlUtils.canonicalHost(finalUrl),
+                                        isIncognito = isIncognito
+                                    )
+                                    // IMPORTANT: Never hijack normal in-page links or HTTP redirects via view.loadUrl()
+                                    // solely to attach DNT/Sec-GPC headers, as calling loadUrl() inside shouldOverrideUrlLoading
+                                    // breaks WebView's BackForwardList redirect replacement and traps Back navigation.
+                                    val urlActuallyChanged = finalUrl != rawUrl
+                                    if (urlActuallyChanged && finalUrl !in upgradedOnceUrls) {
+                                        upgradedOnceUrls.add(rawUrl)
+                                        upgradedOnceUrls.add(targetUrl)
+                                        upgradedOnceUrls.add(finalUrl)
+                                        if (unwrappedFromTo != null) {
+                                            AdBlocker.recordShortenerUnwrapped()
+                                            val pair = unwrappedFromTo
+                                            mainHandler.post {
+                                                callbacksProvider().onShortenerRedirectUnwrapped(pair.first, pair.second)
+                                            }
                                         }
-                                    }
-                                    if (cleanedCount > 0) {
-                                        WebViewPrivacyManager.engine.recordParamsRemoved(cleanedCount)
-                                        mainHandler.post {
-                                            callbacksProvider().onTrackingParamsCleaned(cleanedCount)
+                                        if (cleanedCount > 0) {
+                                            WebViewPrivacyManager.engine.recordParamsRemoved(cleanedCount)
+                                            mainHandler.post {
+                                                callbacksProvider().onTrackingParamsCleaned(cleanedCount)
+                                            }
                                         }
+                                        if (httpsRes.upgraded) {
+                                            WebViewPrivacyManager.engine.recordHttpsUpgrade()
+                                        }
+                                        if (navHeaders.isNotEmpty()) {
+                                            WebViewPrivacyManager.engine.recordSignalsSent(navHeaders.size)
+                                            view.loadUrl(finalUrl, navHeaders)
+                                        } else {
+                                            view.loadUrl(finalUrl)
+                                        }
+                                        return true
                                     }
-                                    if (httpsRes.upgraded) {
-                                        WebViewPrivacyManager.engine.recordHttpsUpgrade()
-                                    }
-                                    if (navHeaders.isNotEmpty()) {
-                                        WebViewPrivacyManager.engine.recordSignalsSent(navHeaders.size)
-                                        view.loadUrl(finalUrl, navHeaders)
-                                    } else {
-                                        view.loadUrl(finalUrl)
-                                    }
-                                    return true
                                 }
                             }
                         }
@@ -871,13 +935,10 @@ object BreezeWebViewFactory {
                         return false
                     }
                     if (scheme == "file") {
-                        val allowedRoot = savedPagesDir(appContext).canonicalPath
-                        val targetPath = try {
-                            File(uri.path.orEmpty()).canonicalPath
-                        } catch (_: Throwable) {
-                            ""
-                        }
-                        return !targetPath.startsWith(allowedRoot)
+                        val targetFile = File(uri.path.orEmpty())
+                        val ext = targetFile.extension.lowercase()
+                        val allowedExt = ext == "mht" || ext == "mhtml"
+                        return !allowedExt || !targetFile.isFile || !isPathInsideDir(targetFile, savedPagesDir(appContext))
                     }
                     val sourceHost = lastMainFrameHost.get()
                     val assessment = SiteSecurityValidator.evaluateExternalIntent(uri.toString(), sourceHost)
@@ -908,13 +969,24 @@ object BreezeWebViewFactory {
                     applyDataSaverForHost(view, host)
                 }
                 val cb = callbacksProvider()
+                cb.onMainFrameCommitted(safeUrl, false)
                 cb.onPageStarted(safeUrl)
                 cb.onNavigationStateChanged(view.canGoBack(), view.canGoForward())
             }
 
+            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                val safeUrl = url.orEmpty()
+                if (safeUrl.isNotBlank() && !isReload) {
+                    val cb = callbacksProvider()
+                    cb.onMainFrameCommitted(safeUrl, true)
+                    cb.onNavigationStateChanged(view.canGoBack(), view.canGoForward())
+                }
+            }
+
             override fun onPageCommitVisible(view: WebView, url: String?) {
                 super.onPageCommitVisible(view, url)
-                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb || appIsDarkTheme)
+                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -931,7 +1003,7 @@ object BreezeWebViewFactory {
                     siteThirdPartyCookiesOverride = globalPrivacySnapshot.thirdPartyCookiesOverrideForHost(host)
                 )
                 applyDataSaverForHost(view, host)
-                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb || appIsDarkTheme)
+                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb)
                 applyCosmeticFilteringCss(view, host)
                 applyBlockedElementsCss(view, host, globalPrivacySnapshot.elementRules)
                 if (view.settings.javaScriptEnabled && host.isNotEmpty()) {
@@ -954,7 +1026,9 @@ object BreezeWebViewFactory {
                 }
 
                 val safeTitle = view.title.orEmpty().ifBlank { UrlUtils.displayHost(safeUrl) }
-                callbacksProvider().onPageFinished(
+                val cb = callbacksProvider()
+                cb.onMainFrameCommitted(safeUrl, false)
+                cb.onPageFinished(
                     safeUrl,
                     safeTitle,
                     view.canGoBack(),
@@ -974,7 +1048,6 @@ object BreezeWebViewFactory {
                     primaryError = error?.primaryError ?: -1,
                     host = errHost.ifBlank { "this site" }
                 )
-                CrashDiagnosticsLogger.logBreadcrumb("SSL", "Blocked SSL error on ${decision.host}")
                 WebViewPrivacyManager.engine.recordSslErrorBlocked()
                 mainHandler.post {
                     callbacksProvider().onSslErrorBlocked(decision.host, decision.reason)
@@ -986,12 +1059,7 @@ object BreezeWebViewFactory {
                 request: WebResourceRequest?,
                 error: WebResourceError?
             ) {
-                if (request?.isForMainFrame == true) {
-                    val host = UrlUtils.canonicalHost(request.url?.toString().orEmpty())
-                    val code = error?.errorCode ?: -1
-                    val desc = error?.description?.toString().orEmpty()
-                    CrashDiagnosticsLogger.logBreadcrumb("WebView", "Main frame load error $code on $host: $desc")
-                }
+                // Routine per-site load errors are intentionally not persisted to crash logs.
             }
 
             override fun onReceivedHttpError(
@@ -999,13 +1067,7 @@ object BreezeWebViewFactory {
                 request: WebResourceRequest?,
                 errorResponse: WebResourceResponse?
             ) {
-                if (request?.isForMainFrame == true) {
-                    val host = UrlUtils.canonicalHost(request.url?.toString().orEmpty())
-                    val status = errorResponse?.statusCode ?: -1
-                    if (status >= 400) {
-                        CrashDiagnosticsLogger.logBreadcrumb("WebView", "HTTP $status on $host")
-                    }
-                }
+                // Routine per-site HTTP errors are intentionally not persisted to crash logs.
             }
 
             override fun onRenderProcessGone(
@@ -1113,18 +1175,34 @@ object BreezeWebViewFactory {
                 val sourceHost = UrlUtils.canonicalHost(sourceUrl).ifBlank { lastMainFrameHost.get() }
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
 
-                // Capture the target URL cleanly without letting ad popups hijack the current tab.
+                if (!isUserGesture && !globalPrivacySnapshot.arePopupsAllowedForHost(sourceHost)) {
+                    callbacksProvider().onBlockedCountTick()
+                    return false
+                }
+
+                // When popup alert is disabled, attach a real child popup WebView directly via WebViewTransport
+                // so window.open()/target="_blank" cookies, opener state, and redirect chains stay isolated in a child tab.
+                if (!globalPrivacySnapshot.redirectPopupAlertEnabled) {
+                    val childWebView = callbacksProvider().onCreatePopupChildWebView(sourceUrl, isDialog, isUserGesture)
+                    if (childWebView != null) {
+                        transport.webView = childWebView
+                        resultMsg.sendToTarget()
+                        return true
+                    }
+                }
+
+                // Otherwise stage the initial target URL cleanly without ever hijacking or overwriting the opener WebView.
                 val tempWebView = WebView(appContext).apply {
                     settings.javaScriptEnabled = false
                     webViewClient = object : WebViewClient() {
                         private val handled = AtomicBoolean(false)
 
                         private fun handleTarget(targetUrl: String) {
+                            val cleanTarget = targetUrl.trim()
+                            if (cleanTarget.isBlank() || cleanTarget.startsWith("about:", ignoreCase = true)) return
                             if (!handled.compareAndSet(false, true)) return
                             mainHandler.post {
                                 runCatching { destroy() }
-                                val cleanTarget = targetUrl.trim()
-                                if (cleanTarget.isBlank() || cleanTarget.startsWith("about:")) return@post
                                 val targetUri = runCatching { android.net.Uri.parse(cleanTarget) }.getOrNull() ?: return@post
                                 val scheme = targetUri.scheme?.lowercase().orEmpty()
                                 if (scheme != "http" && scheme != "https") return@post
@@ -1135,9 +1213,7 @@ object BreezeWebViewFactory {
                                     pageHost = sourceHost,
                                     isRedirect = true
                                 )
-                                val isKnownPopunder = targetHost.isNotEmpty() &&
-                                    app.breeze.browser.browser.adblock.BuiltInFilterLists.HIGH_CONFIDENCE_POPUNDER_REDIRECT_HOSTS
-                                        .any { targetHost == it || targetHost.endsWith(".$it") }
+                                val isKnownPopunder = targetHost.isNotEmpty() && isKnownAdRedirectHost(targetHost)
                                 if (globalPrivacySnapshot.adBlockEnabled && (popunderCheck.blocked || isKnownPopunder)) {
                                     callbacksProvider().onBlockedCountTick()
                                     return@post
@@ -1145,20 +1221,19 @@ object BreezeWebViewFactory {
 
                                 val sameSite = sourceHost.isNotEmpty() &&
                                     (targetHost == sourceHost || targetHost.endsWith(".$sourceHost") || sourceHost.endsWith(".$targetHost"))
-                                if (globalPrivacySnapshot.redirectPopupAlertEnabled && !sameSite) {
-                                    callbacksProvider().onNewWindowRedirectRequest(sourceUrl, cleanTarget)
-                                } else if (!isUserGesture && !globalPrivacySnapshot.arePopupsAllowedForHost(sourceHost)) {
-                                    callbacksProvider().onBlockedCountTick()
-                                } else if (globalPrivacySnapshot.redirectPopupAlertEnabled && isDialog) {
-                                    callbacksProvider().onNewWindowRedirectRequest(sourceUrl, cleanTarget)
+                                if (globalPrivacySnapshot.redirectPopupAlertEnabled && (!sameSite || isDialog)) {
+                                    callbacksProvider().onNewWindowRedirectRequest(sourceUrl, cleanTarget, isUserGesture)
                                 } else {
-                                    view?.loadUrl(cleanTarget)
+                                    // Always open in a tracked POPUP_WINDOW child tab rather than overwriting the parent WebView!
+                                    callbacksProvider().onOpenPopupTab(sourceUrl, cleanTarget, isUserGesture)
                                 }
                             }
                         }
 
                         override fun shouldOverrideUrlLoading(v: WebView?, request: WebResourceRequest?): Boolean {
-                            handleTarget(request?.url?.toString().orEmpty())
+                            val url = request?.url?.toString().orEmpty()
+                            if (url.startsWith("about:", ignoreCase = true)) return false
+                            handleTarget(url)
                             return true
                         }
 
@@ -1169,9 +1244,12 @@ object BreezeWebViewFactory {
                 }
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
-                // Safety cleanup in case target never fires a load
                 mainHandler.postDelayed({ runCatching { tempWebView.destroy() } }, 4000L)
                 return true
+            }
+
+            override fun onCloseWindow(window: WebView?) {
+                callbacksProvider().onCloseWindowRequested()
             }
         }
 
@@ -1347,32 +1425,57 @@ object BreezeWebViewFactory {
     ) {
         appIsDarkTheme = isDarkTheme
         runCatching { webView.setBackgroundColor(surfaceColorInt) }
-        applyForceDark(webView, forceDarkWeb || isDarkTheme)
+        applyForceDark(webView, forceDarkWeb)
+    }
+
+    fun buildHistorySnapshot(
+        webView: WebView?,
+        tracker: TabRedirectTracker? = null
+    ): BackHistorySnapshot {
+        val list = runCatching { webView?.copyBackForwardList() }.getOrNull()
+            ?: return BackHistorySnapshot(currentIndex = -1, entries = emptyList())
+        val size = list.size
+        if (size <= 0) return BackHistorySnapshot(currentIndex = -1, entries = emptyList())
+        val entries = buildList(size) {
+            for (i in 0 until size) {
+                val u = list.getItemAtIndex(i)?.url.orEmpty()
+                val h = canonicalNavigationHost(u)
+                val marked = tracker?.isUrlMarkedRedirectHop(u) == true || isKnownAdRedirectHost(h)
+                add(TabHistoryEntry(url = u, host = h, isRedirectHop = marked))
+            }
+        }
+        return BackHistorySnapshot(
+            currentIndex = list.currentIndex.coerceIn(0, entries.lastIndex),
+            entries = entries
+        )
     }
 
     /**
      * Navigates back while skipping over ad-redirect / popunder history hops so pressing Back
      * reliably escapes ad-redirect traps and returns to the real originating page.
      */
-    fun skipAdRedirectBack(webView: WebView): Boolean {
-        val list = runCatching { webView.copyBackForwardList() }.getOrNull()
-            ?: return if (webView.canGoBack()) {
-                webView.goBack()
-                true
-            } else false
-        val currentIdx = list.currentIndex
+    fun skipAdRedirectBack(
+        webView: WebView,
+        tracker: TabRedirectTracker? = null
+    ): Boolean {
+        val snapshot = buildHistorySnapshot(webView, tracker)
+        val currentIdx = snapshot.currentIndex
         if (currentIdx <= 0) return false
-        var stepsBack = 1
-        while (currentIdx - stepsBack >= 0) {
-            val itemUrl = list.getItemAtIndex(currentIdx - stepsBack)?.url.orEmpty()
-            val host = UrlUtils.canonicalHost(itemUrl)
-            val isAdHop = host.isNotEmpty() &&
-                app.breeze.browser.browser.adblock.BuiltInFilterLists.HIGH_CONFIDENCE_POPUNDER_REDIRECT_HOSTS
-                    .any { host == it || host.endsWith(".$it") }
-            if (!isAdHop) break
-            stepsBack++
+        var targetIdx = currentIdx - 1
+        while (targetIdx >= 0) {
+            val entry = snapshot.entries[targetIdx]
+            if (!entry.isRedirectHop && !isKnownAdRedirectHost(entry.host)) break
+            targetIdx--
         }
-        return if (webView.canGoBackOrForward(-stepsBack)) {
+        if (targetIdx < 0) return false
+        val stepsBack = (currentIdx - targetIdx).coerceAtLeast(1)
+        val skippedUrls = snapshot.entries.subList(targetIdx + 1, currentIdx + 1).map { it.url }
+        tracker?.onNavigatedBackTo(snapshot.entries[targetIdx].url, System.currentTimeMillis())
+        tracker?.recordSuppressedBounceTargets(skippedUrls, System.currentTimeMillis())
+        return if (stepsBack == 1 && webView.canGoBack()) {
+            webView.goBack()
+            true
+        } else if (webView.canGoBackOrForward(-stepsBack)) {
             webView.goBackOrForward(-stepsBack)
             true
         } else if (webView.canGoBack()) {
@@ -1380,6 +1483,36 @@ object BreezeWebViewFactory {
             true
         } else {
             false
+        }
+    }
+
+    fun executeGoBackSteps(
+        webView: WebView,
+        steps: Int,
+        targetUrl: String,
+        skippedRedirectUrls: List<String>,
+        tracker: TabRedirectTracker?
+    ): Boolean {
+        val safeSteps = steps.coerceAtLeast(1)
+        val now = System.currentTimeMillis()
+        tracker?.onNavigatedBackTo(targetUrl, now)
+        if (skippedRedirectUrls.isNotEmpty()) {
+            tracker?.recordSuppressedBounceTargets(skippedRedirectUrls, now)
+        }
+        return when {
+            safeSteps == 1 && webView.canGoBack() -> {
+                webView.goBack()
+                true
+            }
+            webView.canGoBackOrForward(-safeSteps) -> {
+                webView.goBackOrForward(-safeSteps)
+                true
+            }
+            webView.canGoBack() -> {
+                webView.goBack()
+                true
+            }
+            else -> false
         }
     }
 
@@ -1517,11 +1650,13 @@ object BreezeWebViewFactory {
 
     fun loadSavedArchive(webView: WebView, context: Context, filePath: String): Boolean {
         return try {
-            val allowedRoot = savedPagesDir(context).canonicalPath
             val file = File(filePath)
-            if (!file.exists() || !file.canonicalPath.startsWith(allowedRoot)) {
+            val ext = file.extension.lowercase()
+            val allowedExt = ext == "mht" || ext == "mhtml"
+            if (!allowedExt || !file.isFile || !isPathInsideDir(file, savedPagesDir(context))) {
                 false
             } else {
+                webView.settings.allowContentAccess = false
                 webView.settings.allowFileAccess = true
                 webView.loadUrl("file://${file.canonicalPath}")
                 true
@@ -1603,10 +1738,18 @@ object BreezeWebViewFactory {
                         val obj = array.getJSONObject(i)
                         val url = obj.optString("url")
                         val rawLabel = obj.optString("label")
+                        val kind = obj.optString("kind")
                         val built = MultiPartDownloader.buildMediaItem(
                             url = url,
-                            label = rawLabel.ifBlank { MultiPartDownloader.guessFileName(url, null, "") },
-                            sizeBytes = 0L
+                            label = rawLabel.ifBlank {
+                                MultiPartDownloader.guessFileName(
+                                    url = url,
+                                    contentDisposition = null,
+                                    mimeType = if (kind == "image") "image/jpeg" else ""
+                                )
+                            },
+                            sizeBytes = 0L,
+                            kindHint = kind
                         )
                         if (built != null) add(built)
                     }
@@ -1626,6 +1769,7 @@ object BreezeWebViewFactory {
             webView.removeJavascriptInterface("BreezePasswordBridge")
             webView.removeJavascriptInterface("BreezeAdBlockBridge")
             webView.setDownloadListener(null)
+            webView.setOnTouchListener(null)
             webView.setOnLongClickListener(null)
             webView.setOnScrollChangeListener(null)
             webView.setFindListener(null)

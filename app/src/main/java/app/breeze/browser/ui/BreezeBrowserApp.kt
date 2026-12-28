@@ -152,9 +152,12 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import app.breeze.browser.browser.DownloadNotificationManager
 import app.breeze.browser.browser.MultiPartDownloader
+import app.breeze.browser.browser.BackNavigationAction
+import app.breeze.browser.browser.BackNavigationController
 import app.breeze.browser.browser.PrivacySnapshot
 import app.breeze.browser.browser.ProfileWebViewManager
 import app.breeze.browser.browser.TabPreviewCache
+import app.breeze.browser.browser.TabRedirectTracker
 import app.breeze.browser.browser.UrlUtils
 import app.breeze.browser.browser.WebViewCallbacks
 import app.breeze.browser.browser.globalPrivacySnapshot
@@ -193,6 +196,7 @@ import app.breeze.browser.data.DownloadItem
 import app.breeze.browser.data.DuplicatePolicy
 import app.breeze.browser.data.ElementPickerState
 import app.breeze.browser.data.FavoriteSite
+import app.breeze.browser.data.GrabberCategory
 import app.breeze.browser.data.HistoryItem
 import app.breeze.browser.data.MediaItem
 import app.breeze.browser.data.NewDownloadDraft
@@ -205,6 +209,7 @@ import app.breeze.browser.data.SettingsSection
 import app.breeze.browser.data.SideWindowOption
 import app.breeze.browser.data.SiteConfig
 import app.breeze.browser.data.TabGroup
+import app.breeze.browser.data.TabProvenance
 import app.breeze.browser.data.TabSwitcherStyle
 import app.breeze.browser.data.ThemeMode
 import app.breeze.browser.data.ToolbarStyle
@@ -215,6 +220,8 @@ import app.breeze.browser.data.PasswordSaveRequest
 import app.breeze.browser.data.UpdateAvailableDialog
 import app.breeze.browser.data.UpdateDownloadProgress
 import app.breeze.browser.data.VideoPlaybackSession
+import app.breeze.browser.data.GuestSessionManager
+import app.breeze.browser.data.ResumeSupportState
 import app.breeze.browser.data.UserAgentMode
 import app.breeze.browser.data.UserScriptEntry
 import app.breeze.browser.data.WebContextHitTarget
@@ -296,6 +303,10 @@ fun BreezeBrowserApp(
                 ProfileAuthHelper.isDeviceSecure(context)
         )
     }
+    var guestSessionHandle by remember { mutableStateOf<GuestSessionManager.GuestSessionHandle?>(null) }
+    var preGuestProfile by remember { mutableStateOf<BrowserProfile?>(null) }
+    var preGuestWasLocked by remember { mutableStateOf(false) }
+    val isGuestSession = activeProfile.isGuest
     var showProfileEditor by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<BrowserProfile?>(null) }
     var pendingLegacyAuthAction by remember { mutableStateOf<(() -> Unit)?>(null) }
@@ -425,10 +436,12 @@ fun BreezeBrowserApp(
 
     // Pooled native WebView instances & active parallel download jobs
     val webViews = remember { mutableStateMapOf<Long, WebView>() }
+    val tabRedirectTrackers = remember { mutableStateMapOf<Long, TabRedirectTracker>() }
     val downloadJobs = remember { mutableMapOf<Long, Job>() }
     val downloadHeaders = remember { mutableStateMapOf<Long, Pair<String, String>>() }
     val downloadCookies = remember { mutableStateMapOf<Long, String>() }
     val lastNotifMs = remember { mutableMapOf<Long, Long>() }
+    val lastDownloadSaveMs = remember { mutableMapOf<Long, Long>() }
 
     fun cookiesForDownload(targetUrl: String, pageUrl: String = ""): String {
         val cm = ProfileWebViewManager.cookieManagerFor(activeProfile.id)
@@ -524,7 +537,7 @@ fun BreezeBrowserApp(
     var homeFocusSearchToken by remember { mutableIntStateOf(0) }
     var showSearchOverlay by remember { mutableStateOf(false) }
     var searchOverlayInitialQuery by remember { mutableStateOf("") }
-    var pendingRedirectPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var pendingRedirectPrompt by remember { mutableStateOf<Triple<Long, String, String>?>(null) }
     var pendingAutoDownloadPopup by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
     var webPullOffsetPx by remember { mutableFloatStateOf(0f) }
@@ -849,10 +862,11 @@ fun BreezeBrowserApp(
         }
     }
 
+    val isDebuggableBuild = remember(context) { CrashDiagnosticsLogger.isDebugBuild(context) }
     var webDebuggingApplied by remember { mutableStateOf(false) }
-    LaunchedEffect(extraSettings.webDebuggingEnabled) {
-        val desired = extraSettings.webDebuggingEnabled
-        if (desired || webDebuggingApplied) {
+    LaunchedEffect(extraSettings.webDebuggingEnabled, isDebuggableBuild) {
+        val desired = isDebuggableBuild && extraSettings.webDebuggingEnabled
+        if (desired || webDebuggingApplied || !isDebuggableBuild) {
             try {
                 WebView.setWebContentsDebuggingEnabled(desired)
                 webDebuggingApplied = desired
@@ -868,12 +882,30 @@ fun BreezeBrowserApp(
 
     LaunchedEffect(blockedAdsCount) {
         delay(500L)
-        store.saveBlockedAdsCount(blockedAdsCount)
+        if (!isGuestSession && !isProfileLockGateVisible) {
+            store.saveBlockedAdsCount(blockedAdsCount)
+        }
     }
 
     LaunchedEffect(tabs.toList(), activeTabId) {
         delay(400L)
-        store.saveOpenTabs(tabs.toList(), activeTabId)
+        if (!isGuestSession && !isProfileLockGateVisible) {
+            store.saveOpenTabs(tabs.toList(), activeTabId)
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            val act = ProfileAuthHelper.findActivity(context)
+            val handle = guestSessionHandle
+            if (handle != null && (act == null || act.isFinishing)) {
+                webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
+                webViews.clear()
+                tabRedirectTrackers.clear()
+                GuestSessionManager.endSession(context, handle)
+                guestSessionHandle = null
+            }
+        }
     }
 
     LaunchedEffect(openDownloadsToken) {
@@ -1042,6 +1074,7 @@ fun BreezeBrowserApp(
         downloadJobs.clear()
         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
         webViews.clear()
+        tabRedirectTrackers.clear()
         TabPreviewCache.clear()
 
         store.switchProfile(profile)
@@ -1078,17 +1111,149 @@ fun BreezeBrowserApp(
         showMessage("Switched to ${profile.label} profile")
     }
 
+    fun enterGuestSession() {
+        if (activeProfile.isGuest) return
+        val outgoingProfile = activeProfile
+        val outgoingWasLocked = isProfileLockGateVisible
+        if (!outgoingWasLocked) {
+            store.saveBlockedAdsCount(blockedAdsCount)
+            store.saveOpenTabs(tabs.toList(), activeTabId)
+        }
+
+        downloadJobs.values.forEach { it.cancel() }
+        downloadJobs.clear()
+        webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
+        webViews.clear()
+        tabRedirectTrackers.clear()
+        TabPreviewCache.clear()
+
+        val handle = GuestSessionManager.startSession(context)
+        guestSessionHandle = handle
+        preGuestProfile = outgoingProfile
+        preGuestWasLocked = outgoingWasLocked
+
+        store.enterGuestMode(handle.prefsName)
+        activeProfile = BrowserProfile.GUEST
+        isProfileLockGateVisible = false
+
+        // Reset in-memory state cleanly so zero regular profile data is visible in Guest mode.
+        favorites.clear()
+        bookmarks.clear()
+        history.clear()
+        downloads.clear()
+        savedPages.clear()
+        customFilterDomains.clear()
+        siteConfigs.clear()
+        elementRules.clear()
+        credentials.clear()
+        permissionRecords.clear()
+        tabGroups.clear()
+        archivedTabs.clear()
+        archivedGroups.clear()
+        blockedAdsCount = 0L
+
+        val guestTab = BrowserTab(
+            id = System.currentTimeMillis(),
+            isIncognito = false,
+            desktopMode = false
+        )
+        tabs.clear()
+        tabs.add(guestTab)
+        activeTabId = guestTab.id
+        activePanel = ActivePanel.NONE
+        showSearchOverlay = false
+        showTabManager = false
+        showProfileSwitcher = false
+        showMediaSheet = false
+        showFindBar = false
+        showElementPicker = false
+        readerArticle = null
+        pageDetectedMedia = emptyList()
+        syncEngineSnapshots(resetBlockedCounterTo = 0L)
+        showMessage("Browsing as Guest — data clears when you exit")
+    }
+
+    fun exitGuestSession(targetProfile: BrowserProfile? = null, showToast: Boolean = true) {
+        if (!activeProfile.isGuest && guestSessionHandle == null) return
+        val handle = guestSessionHandle
+        val restoreProfile = targetProfile
+            ?: preGuestProfile
+            ?: profiles.firstOrNull()
+            ?: BrowserProfile.PERSONAL
+        val restoreLocked = if (targetProfile != null) {
+            targetProfile.isLocked && ProfileAuthHelper.isDeviceSecure(context)
+        } else {
+            (preGuestWasLocked || restoreProfile.isLocked) && ProfileAuthHelper.isDeviceSecure(context)
+        }
+
+        downloadJobs.values.forEach { it.cancel() }
+        downloadJobs.clear()
+        webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
+        webViews.clear()
+        tabRedirectTrackers.clear()
+        TabPreviewCache.clear()
+
+        GuestSessionManager.endSession(context, handle)
+        guestSessionHandle = null
+        preGuestProfile = null
+        preGuestWasLocked = false
+
+        if (targetProfile != null) {
+            store.switchProfile(restoreProfile)
+        } else {
+            store.exitGuestMode(restoreProfile)
+        }
+        activeProfile = restoreProfile
+        isProfileLockGateVisible = restoreLocked
+        reloadAllStateFromStore()
+
+        val savedTabs = store.loadOpenTabs()
+        tabs.clear()
+        if (savedTabs.isNotEmpty()) {
+            tabs.addAll(savedTabs)
+            val savedActive = store.loadActiveTabId()
+            activeTabId = if (savedTabs.any { it.id == savedActive }) savedActive else savedTabs.first().id
+        } else {
+            val freshTab = BrowserTab(
+                id = store.nextId(),
+                isIncognito = extraSettings.defaultIncognito,
+                desktopMode = globalDesktopMode
+            )
+            tabs.add(freshTab)
+            activeTabId = freshTab.id
+        }
+        activePanel = ActivePanel.NONE
+        showSearchOverlay = false
+        showTabManager = false
+        showProfileSwitcher = false
+        showMediaSheet = false
+        showFindBar = false
+        showElementPicker = false
+        readerArticle = null
+        pageDetectedMedia = emptyList()
+        if (showToast) {
+            showMessage("Guest session cleared")
+        }
+    }
+
     fun switchToProfile(profile: BrowserProfile, skipAuth: Boolean = false) {
         if (profile.id == activeProfile.id) return
+        val doSwitch = {
+            if (activeProfile.isGuest) {
+                exitGuestSession(targetProfile = profile, showToast = true)
+            } else {
+                performProfileSwitch(profile)
+            }
+        }
         if (profile.isLocked && !skipAuth) {
             runWithAuth(
                 title = "Unlock ${profile.label}",
                 subtitle = "Confirm your phone PIN or fingerprint to open this profile"
             ) {
-                performProfileSwitch(profile)
+                doSwitch()
             }
         } else {
-            performProfileSwitch(profile)
+            doSwitch()
         }
     }
 
@@ -1183,11 +1348,13 @@ fun BreezeBrowserApp(
 
     fun pauseDownloadById(downloadId: Long) {
         downloadJobs.remove(downloadId)?.cancel()
+        lastDownloadSaveMs.remove(downloadId)
         val idx = downloads.indexOfFirst { it.id == downloadId }
         if (idx >= 0) {
             val paused = downloads[idx].copy(status = DownloadItem.STATUS_PAUSED, speedBytesPerSec = 0L)
             downloads[idx] = paused
             store.saveDownloads(downloads)
+            CrashDiagnosticsLogger.logDownloadEvent("Paused", "${paused.fileName} at ${paused.downloadedBytes}/${paused.totalBytes} bytes")
             if (downloadSettings.showProgressNotification) {
                 DownloadNotificationManager.showProgress(context, paused)
             }
@@ -1197,6 +1364,7 @@ fun BreezeBrowserApp(
     fun cancelDownloadById(downloadId: Long) {
         downloadJobs.remove(downloadId)?.cancel()
         lastNotifMs.remove(downloadId)
+        lastDownloadSaveMs.remove(downloadId)
         val idx = downloads.indexOfFirst { it.id == downloadId }
         if (idx >= 0) {
             downloads[idx] = downloads[idx].copy(status = DownloadItem.STATUS_CANCELLED, speedBytesPerSec = 0L)
@@ -1240,12 +1408,13 @@ fun BreezeBrowserApp(
         }
 
         downloadJobs.remove(item.id)?.cancel()
-        val job = scope.launch {
+        val job = scope.launch(CrashDiagnosticsLogger.createCoroutineExceptionHandler("DownloadEngine")) {
             val idx0 = downloads.indexOfFirst { it.id == item.id }
             if (idx0 >= 0) {
                 val started = downloads[idx0].copy(
                     status = DownloadItem.STATUS_DOWNLOADING,
-                    speedBytesPerSec = 0L
+                    speedBytesPerSec = 0L,
+                    lastError = ""
                 )
                 downloads[idx0] = started
                 store.saveDownloads(downloads)
@@ -1259,7 +1428,8 @@ fun BreezeBrowserApp(
             val effectiveCookies = downloadCookies[item.id]
                 ?.takeIf { it.isNotBlank() }
                 ?: cookiesForDownload(item.url, hdr?.first.orEmpty().ifBlank { item.referer })
-            val existingPath = item.filePath.takeIf { it.startsWith("/") && File(it).parentFile?.name == "Breeze" }
+            val candidatePath = item.tempFilePath.ifBlank { item.filePath }
+            val existingPath = candidatePath.takeIf { it.startsWith("/") && File(it).parentFile?.name == "Breeze" }
             val outDir = MultiPartDownloader.defaultOutputDir(context)
             val diskFileName = MultiPartDownloader.buildDiskFileName(item.fileName, item.fileExt)
             val shouldOverwrite = overwriteOnStartIds.remove(item.id) == true
@@ -1277,24 +1447,40 @@ fun BreezeBrowserApp(
                 cookies = effectiveCookies.takeIf { it.isNotBlank() },
                 existingFilePath = existingPath,
                 overwriteExisting = shouldOverwrite,
+                savedEtag = item.etag,
+                savedLastModified = item.lastModified,
+                savedTotalBytes = item.totalBytes,
+                savedPartsCount = item.activeParts,
                 onProgress = { progress ->
                     // Marshal progress updates onto the main thread so Compose snapshots update live.
                     mainHandler.post {
                         val idx = downloads.indexOfFirst { it.id == item.id }
                         if (idx >= 0 && downloads[idx].status == DownloadItem.STATUS_DOWNLOADING) {
-                            val updated = downloads[idx].copy(
+                            val current = downloads[idx]
+                            val updated = current.copy(
                                 downloadedBytes = progress.downloadedBytes,
-                                totalBytes = if (progress.totalBytes > 0L) progress.totalBytes else downloads[idx].totalBytes,
+                                totalBytes = if (progress.totalBytes > 0L) progress.totalBytes else current.totalBytes,
                                 speedBytesPerSec = progress.speedBytesPerSec,
                                 partsProgress = progress.partsProgress,
                                 resumable = progress.resumable,
-                                filePath = progress.filePath.ifBlank { downloads[idx].filePath },
+                                resumeState = progress.resumeState,
+                                activeParts = progress.activeParts.coerceAtLeast(1),
+                                etag = progress.etag.ifBlank { current.etag },
+                                lastModified = progress.lastModified.ifBlank { current.lastModified },
+                                tempFilePath = progress.tempFilePath.ifBlank { current.tempFilePath },
+                                filePath = progress.filePath.ifBlank { current.filePath },
                                 status = DownloadItem.STATUS_DOWNLOADING
                             )
                             downloads[idx] = updated
 
+                            val now = System.currentTimeMillis()
+                            val prevSave = lastDownloadSaveMs[item.id] ?: 0L
+                            if (now - prevSave >= 1_500L) {
+                                lastDownloadSaveMs[item.id] = now
+                                store.saveDownloads(downloads)
+                            }
+
                             if (downloadSettings.showProgressNotification) {
-                                val now = System.currentTimeMillis()
                                 val prev = lastNotifMs[item.id] ?: 0L
                                 if (now - prev >= 500L) {
                                     lastNotifMs[item.id] = now
@@ -1308,16 +1494,19 @@ fun BreezeBrowserApp(
 
             downloadJobs.remove(item.id)
             lastNotifMs.remove(item.id)
+            lastDownloadSaveMs.remove(item.id)
             val finalIdx = downloads.indexOfFirst { it.id == item.id }
             if (finalIdx >= 0) {
                 result.onSuccess { file ->
                     val done = downloads[finalIdx].copy(
                         status = DownloadItem.STATUS_COMPLETED,
                         filePath = file.absolutePath,
+                        tempFilePath = "",
                         downloadedBytes = file.length(),
                         totalBytes = file.length(),
                         speedBytesPerSec = 0L,
-                        partsProgress = List(downloads[finalIdx].customParts.coerceIn(1, 16)) { 1f }
+                        lastError = "",
+                        partsProgress = List(downloads[finalIdx].activeParts.coerceIn(1, 16)) { 1f }
                     )
                     downloads[finalIdx] = done
                     downloadHeaders.remove(item.id)
@@ -1338,13 +1527,15 @@ fun BreezeBrowserApp(
                     }
                 }.onFailure { err ->
                     if (downloads[finalIdx].status == DownloadItem.STATUS_DOWNLOADING) {
+                        val reason = err.message.orEmpty().ifBlank { "Download failed" }
                         val failed = downloads[finalIdx].copy(
                             status = DownloadItem.STATUS_FAILED,
-                            speedBytesPerSec = 0L
+                            speedBytesPerSec = 0L,
+                            lastError = reason
                         )
                         downloads[finalIdx] = failed
                         store.saveDownloads(downloads)
-                        val reason = err.message.orEmpty().ifBlank { "Download failed" }
+                        CrashDiagnosticsLogger.logDownloadEvent("Failed", "${failed.fileName}: $reason", app.breeze.browser.data.LogSeverity.ERROR)
                         if (downloadSettings.showProgressNotification) {
                             DownloadNotificationManager.showFailed(context, failed, reason)
                         }
@@ -1606,6 +1797,7 @@ fun BreezeBrowserApp(
         }
         val privateIds = privateTabs.map { it.id }
         val privateWvs = privateIds.mapNotNull { webViews.remove(it) }
+        privateIds.forEach { tabRedirectTrackers.remove(it) }
         tabs.removeAll { it.isIncognito }
         if (tabs.isEmpty()) {
             val freshNormal = BrowserTab(
@@ -1646,6 +1838,21 @@ fun BreezeBrowserApp(
         store.saveHistory(history)
     }
 
+    fun trackerForTab(tab: BrowserTab): TabRedirectTracker {
+        return tabRedirectTrackers.getOrPut(tab.id) {
+            TabRedirectTracker(
+                tabId = tab.id,
+                provenance = tab.provenance,
+                openerTabId = tab.openerTabId ?: tab.parentTabId,
+                createdAtMs = tab.popupCreatedAtMs
+            )
+        }
+    }
+
+    lateinit var openPopupChildTabFn: (Long, String, String, Boolean) -> Unit
+    lateinit var createPopupChildWebViewFn: (Long, String, Boolean, Boolean) -> WebView?
+    lateinit var closeTabInternalFn: (Long) -> Unit
+
     fun getOrCreateWebView(tab: BrowserTab): WebView? {
         webViews[tab.id]?.let { return it }
         return try {
@@ -1659,7 +1866,8 @@ fun BreezeBrowserApp(
                 userAgentMode = if (tab.desktopMode) UserAgentMode.DESKTOP else extraSettings.userAgentMode,
                 customUserAgent = extraSettings.customUserAgent,
                 callbacksProvider = {
-                    val current = tabs.firstOrNull { it.id == tab.id }
+                    val current = tabs.firstOrNull { it.id == tab.id } ?: tab
+                    val tracker = trackerForTab(current)
                     WebViewCallbacks(
                         onPageStarted = { url ->
                             updateTab(tab.id) {
@@ -1794,8 +2002,44 @@ fun BreezeBrowserApp(
                         onBlockedSiteNavigation = { host ->
                             showMessage("Blocked $host from opening")
                         },
-                        onNewWindowRedirectRequest = { sourceUrl, targetUrl ->
-                            pendingRedirectPrompt = sourceUrl to targetUrl
+                        onNewWindowRedirectRequest = { sourceUrl, targetUrl, _ ->
+                            pendingRedirectPrompt = Triple(tab.id, sourceUrl, targetUrl)
+                        },
+                        onOpenPopupTab = { sourceUrl, targetUrl, isUserGesture ->
+                            openPopupChildTabFn(tab.id, sourceUrl, targetUrl, isUserGesture)
+                        },
+                        onCreatePopupChildWebView = { sourceUrl, isDialog, isUserGesture ->
+                            createPopupChildWebViewFn(tab.id, sourceUrl, isDialog, isUserGesture)
+                        },
+                        onCloseWindowRequested = {
+                            if (current.isPopupChild) {
+                                closeTabInternalFn(tab.id)
+                            }
+                        },
+                        onUserTouchInteraction = { nowMs ->
+                            tracker.onUserTouch(nowMs)
+                        },
+                        onMainFrameNavigationHop = { url, isRedirect, hasUserGesture, isKnownAdOrShortener ->
+                            tracker.onNavigationStarting(
+                                url = url,
+                                isRedirect = isRedirect,
+                                hasUserGesture = hasUserGesture,
+                                isKnownAdOrShortener = isKnownAdOrShortener,
+                                nowMs = System.currentTimeMillis()
+                            )
+                        },
+                        onMainFrameCommitted = { url, isSpaUpdate ->
+                            tracker.onPageCommitted(
+                                url = url,
+                                isSpaUpdate = isSpaUpdate,
+                                nowMs = System.currentTimeMillis()
+                            )
+                            if (isSpaUpdate && url.isNotBlank()) {
+                                updateTab(tab.id) { it.copy(url = url) }
+                            }
+                        },
+                        shouldSuppressAutoBounce = { url, hasUserGesture ->
+                            tracker.shouldSuppressAutoBounce(url, hasUserGesture, System.currentTimeMillis())
                         },
                         onPasswordFormSubmitted = { host, username, password ->
                             val active = tabs.firstOrNull { it.id == activeTabId }
@@ -2069,18 +2313,29 @@ fun BreezeBrowserApp(
         }
     }
 
-    fun openUrlInNewTab(rawInput: String) {
+    fun openUrlInNewTab(
+        rawInput: String,
+        provenance: TabProvenance = TabProvenance.USER_ENTERED,
+        openerTabId: Long? = null,
+        originSourceUrl: String = "",
+        isUserGesture: Boolean = true
+    ) {
         try {
             val resolved = UrlUtils.resolveInput(rawInput, searchEngine, extraSettings.customSearchUrlTemplate)
             val targetUrl = UrlUtils.upgradeToHttpsIfNeeded(resolved, httpsOnlyMode)
             if (targetUrl.isBlank()) return
             val host = UrlUtils.canonicalHost(targetUrl)
-            CrashDiagnosticsLogger.logBreadcrumb("Navigation", "Opening new tab for $host")
+            CrashDiagnosticsLogger.logBreadcrumb("Navigation", "Opening new tab ($provenance) for $host")
             if (host.isNotEmpty() && globalPrivacySnapshot.isSiteBlocked(host)) {
                 showMessage("Blocked $host from opening")
                 return
             }
             val current = tabs.firstOrNull { it.id == activeTabId }
+            val resolvedOpener = openerTabId ?: if (provenance == TabProvenance.CONTEXT_MENU_TAB) {
+                current?.takeIf { !it.isHome }?.id
+            } else null
+            val isPopup = provenance == TabProvenance.POPUP_WINDOW
+            val now = System.currentTimeMillis()
             val newTab = BrowserTab(
                 id = store.nextId(),
                 title = UrlUtils.displayHost(targetUrl),
@@ -2089,9 +2344,16 @@ fun BreezeBrowserApp(
                 isLoading = true,
                 progress = 0.08f,
                 desktopMode = globalDesktopMode,
-                parentTabId = current?.takeIf { !it.isHome }?.id
+                parentTabId = resolvedOpener,
+                provenance = provenance,
+                openerTabId = resolvedOpener,
+                originSourceUrl = originSourceUrl,
+                isUserGestureInitiated = isUserGesture,
+                popupCreatedAtMs = if (isPopup) now else 0L,
+                returnToOpenerOnClose = isPopup
             )
             tabs.add(newTab)
+            trackerForTab(newTab)
             activeTabId = newTab.id
             showElementPicker = false
             pickerState = ElementPickerState()
@@ -2111,6 +2373,91 @@ fun BreezeBrowserApp(
             showMessage("Could not open new tab")
         }
     }
+
+    fun openPopupChildTab(
+        sourceTabId: Long,
+        sourceUrl: String,
+        targetUrl: String,
+        isUserGesture: Boolean
+    ) {
+        val sourceTab = tabs.firstOrNull { it.id == sourceTabId }
+        val resolved = UrlUtils.resolveInput(targetUrl, searchEngine, extraSettings.customSearchUrlTemplate)
+        val upgraded = UrlUtils.upgradeToHttpsIfNeeded(resolved, httpsOnlyMode)
+        if (upgraded.isBlank()) return
+        val host = UrlUtils.canonicalHost(upgraded)
+        if (host.isNotEmpty() && globalPrivacySnapshot.isSiteBlocked(host)) {
+            showMessage("Blocked $host from opening")
+            return
+        }
+        val now = System.currentTimeMillis()
+        val popupTab = BrowserTab(
+            id = store.nextId(),
+            title = UrlUtils.displayHost(upgraded),
+            url = upgraded,
+            isIncognito = sourceTab?.isIncognito ?: activeTab.isIncognito,
+            isLoading = true,
+            progress = 0.08f,
+            desktopMode = globalDesktopMode,
+            parentTabId = sourceTab?.id,
+            provenance = TabProvenance.POPUP_WINDOW,
+            openerTabId = sourceTab?.id,
+            originSourceUrl = sourceUrl,
+            isUserGestureInitiated = isUserGesture,
+            popupCreatedAtMs = now,
+            returnToOpenerOnClose = true
+        )
+        tabs.add(popupTab)
+        trackerForTab(popupTab)
+        activeTabId = popupTab.id
+        showElementPicker = false
+        pickerState = ElementPickerState()
+        showFindBar = false
+        findQuery = ""
+        isScrollingDown = false
+        pageDetectedMedia = emptyList()
+        val wv = getOrCreateWebView(popupTab)
+        wv?.loadUrl(upgraded)
+        if (!isExpandedWidth) activePanel = ActivePanel.NONE
+    }
+    openPopupChildTabFn = ::openPopupChildTab
+
+    fun createPopupChildWebView(
+        sourceTabId: Long,
+        sourceUrl: String,
+        isDialog: Boolean,
+        isUserGesture: Boolean
+    ): WebView? {
+        val sourceTab = tabs.firstOrNull { it.id == sourceTabId } ?: return null
+        val now = System.currentTimeMillis()
+        val popupTab = BrowserTab(
+            id = store.nextId(),
+            title = UrlUtils.displayHost(sourceUrl).ifBlank { "New tab" },
+            url = "about:blank",
+            isIncognito = sourceTab.isIncognito,
+            isLoading = true,
+            progress = 0.08f,
+            desktopMode = globalDesktopMode,
+            parentTabId = sourceTab.id,
+            provenance = TabProvenance.POPUP_WINDOW,
+            openerTabId = sourceTab.id,
+            originSourceUrl = sourceUrl,
+            isUserGestureInitiated = isUserGesture,
+            popupCreatedAtMs = now,
+            returnToOpenerOnClose = true
+        )
+        tabs.add(popupTab)
+        trackerForTab(popupTab)
+        activeTabId = popupTab.id
+        showElementPicker = false
+        pickerState = ElementPickerState()
+        showFindBar = false
+        findQuery = ""
+        isScrollingDown = false
+        pageDetectedMedia = emptyList()
+        if (!isExpandedWidth) activePanel = ActivePanel.NONE
+        return getOrCreateWebView(popupTab)
+    }
+    createPopupChildWebViewFn = ::createPopupChildWebView
 
     val voiceSearchLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -2221,26 +2568,84 @@ fun BreezeBrowserApp(
     }
 
     fun closeTabInternal(tabId: Long) {
+        val closingTab = tabs.firstOrNull { it.id == tabId }
+        val wasActive = tabId == activeTabId
         val wv = webViews.remove(tabId)
+        tabRedirectTrackers.remove(tabId)
         if (wv != null) BreezeWebViewFactory.destroySafely(wv)
         tabs.removeAll { it.id == tabId }
         BreezeSoundEffects.play(context, BreezeSoundEvent.TAB_CLOSE)
+        val preferredNextId = BackNavigationController.resolveTabToActivateAfterClosing(
+            closedTab = closingTab,
+            wasActive = wasActive,
+            remainingTabs = tabs.toList(),
+            currentActiveTabId = activeTabId
+        )
+        if (preferredNextId != null) {
+            activeTabId = preferredNextId
+        }
         ensureActiveTabValid()
         pruneEmptyGroups()
     }
+    closeTabInternalFn = ::closeTabInternal
 
-    fun navigateBackOrParentTab(tab: BrowserTab): Boolean {
+    fun performBrowserBack(tab: BrowserTab = activeTab): Boolean {
+        if (tab.isHome) return false
         val wv = webViews[tab.id]
-        if (wv != null && BreezeWebViewFactory.skipAdRedirectBack(wv)) {
-            return true
+        val tracker = tabRedirectTrackers[tab.id]
+        val snapshot = BreezeWebViewFactory.buildHistorySnapshot(wv, tracker)
+        return when (
+            val action = BackNavigationController.resolveBackAction(
+                activeTab = tab,
+                allTabs = tabs.toList(),
+                history = snapshot,
+                tracker = tracker
+            )
+        ) {
+            is BackNavigationAction.GoBackInWebView -> {
+                val moved = if (wv != null) {
+                    BreezeWebViewFactory.executeGoBackSteps(
+                        webView = wv,
+                        steps = action.steps,
+                        targetUrl = action.targetUrl,
+                        skippedRedirectUrls = action.skippedRedirectUrls,
+                        tracker = tracker
+                    )
+                } else false
+                if (!moved) {
+                    val fallbackOpener = tab.openerTabId ?: tab.parentTabId
+                    if (fallbackOpener != null && tabs.any { it.id == fallbackOpener }) {
+                        activeTabId = fallbackOpener
+                        closeTabInternal(tab.id)
+                    } else {
+                        goHome()
+                    }
+                }
+                true
+            }
+            is BackNavigationAction.ClosePopupAndRestoreOpener -> {
+                activeTabId = action.openerTabId
+                closeTabInternal(action.popupTabId)
+                true
+            }
+            is BackNavigationAction.CloseOrphanedPopup -> {
+                if (action.fallbackTabId != null) {
+                    activeTabId = action.fallbackTabId
+                }
+                closeTabInternal(action.popupTabId)
+                true
+            }
+            is BackNavigationAction.ReturnToParentTab -> {
+                activeTabId = action.parentTabId
+                closeTabInternal(action.childTabId)
+                true
+            }
+            is BackNavigationAction.GoHome -> {
+                goHome()
+                true
+            }
+            is BackNavigationAction.NoOpAtRootHome -> false
         }
-        val parentId = tab.parentTabId
-        if (parentId != null && tabs.any { it.id == parentId }) {
-            activeTabId = parentId
-            closeTabInternal(tab.id)
-            return true
-        }
-        return false
     }
 
     fun toggleFavoriteCurrentPage(tab: BrowserTab) {
@@ -2468,6 +2873,7 @@ fun BreezeBrowserApp(
             downloadJobs.clear()
             webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
             webViews.clear()
+            tabRedirectTrackers.clear()
         }
     }
 
@@ -2512,7 +2918,7 @@ fun BreezeBrowserApp(
                 settingsScrollToVideoPlayer = false
                 activePanel = ActivePanel.NONE
             }
-            navigateBackOrParentTab(activeTab) -> Unit
+            performBrowserBack(activeTab) -> Unit
             !activeTab.isHome -> goHome()
         }
     }
@@ -2564,6 +2970,7 @@ fun BreezeBrowserApp(
             dataSaverEnabled = extraSettings.dataSaverEnabled,
             adBlockerEnabled = adBlockEnabled,
             isDarkTheme = isDarkThemeNow,
+            isNightModeEnabled = forceDarkWeb,
             isSiteBlockedFromOpening = isCurrentSiteBlocked,
             isDataSaverDisabledForSite = isCurrentSiteDataSaverDisabled,
             textZoomPercent = textZoomPercent,
@@ -2651,6 +3058,14 @@ fun BreezeBrowserApp(
                         store.saveThemeMode(next)
                         showMessage("Theme: ${next.label}")
                     }
+                    SideWindowOption.NIGHT_MODE -> {
+                        val next = !forceDarkWeb
+                        forceDarkWeb = next
+                        store.saveForceDarkWeb(next)
+                        syncEngineSnapshots()
+                        webViews.values.forEach { BreezeWebViewFactory.applyForceDark(it, next) }
+                        showMessage(if (next) "Night mode enabled for unsupported sites" else "Night mode disabled")
+                    }
                     SideWindowOption.EXIT -> (context as? Activity)?.finishAffinity()
                     SideWindowOption.OPEN_IN_APP -> {
                         if (!activeTab.isHome && activeTab.url.isNotBlank()) {
@@ -2700,7 +3115,8 @@ fun BreezeBrowserApp(
             },
             onOpenSettings = { openSettingsAt(null, false, null) },
             onEditSideWindow = { openSettingsAt(SettingsSection.CUSTOMIZATION, false, CustomizationSubSection.SIDE_WINDOW) },
-            onOpenProfileSwitcher = { showProfileSwitcher = true }
+            onOpenProfileSwitcher = { showProfileSwitcher = true },
+            onExitGuest = { exitGuestSession() }
         )
     }
 
@@ -2763,7 +3179,7 @@ fun BreezeBrowserApp(
                         matchesShortcut(event, sc[BrowserShortcutAction.HISTORY.id] ?: BrowserShortcutAction.HISTORY.defaultCombo) -> { activePanel = ActivePanel.HISTORY; true }
                         matchesShortcut(event, sc[BrowserShortcutAction.BOOKMARK.id] ?: BrowserShortcutAction.BOOKMARK.defaultCombo) -> { if (!activeTab.isHome) toggleBookmark(activeTab.title, activeTab.url); true }
                         matchesShortcut(event, sc[BrowserShortcutAction.FIND_IN_PAGE.id] ?: BrowserShortcutAction.FIND_IN_PAGE.defaultCombo) -> { if (!activeTab.isHome) showFindBar = true; true }
-                        matchesShortcut(event, sc[BrowserShortcutAction.BACK.id] ?: BrowserShortcutAction.BACK.defaultCombo) -> { if (!activeTab.isHome) webViews[activeTab.id]?.goBack(); true }
+                        matchesShortcut(event, sc[BrowserShortcutAction.BACK.id] ?: BrowserShortcutAction.BACK.defaultCombo) -> { if (!activeTab.isHome) performBrowserBack(activeTab); true }
                         matchesShortcut(event, sc[BrowserShortcutAction.FORWARD.id] ?: BrowserShortcutAction.FORWARD.defaultCombo) -> { if (!activeTab.isHome) webViews[activeTab.id]?.goForward(); true }
                         else -> false
                     }
@@ -2843,7 +3259,7 @@ fun BreezeBrowserApp(
                                         onSwipeBack = {
                                             if (!activeTab.isHome) {
                                                 animatePageSwipe(-1) {
-                                                    if (!navigateBackOrParentTab(activeTab)) goHome()
+                                                    performBrowserBack(activeTab)
                                                 }
                                             }
                                         },
@@ -2857,10 +3273,10 @@ fun BreezeBrowserApp(
                                         },
                                         onToolbarLongPress = { runToolbarLongPressAction() },
                                         toolbarCustomization = toolbarCustomization,
-                                        canGoBack = activeTab.canGoBack || activeTab.parentTabId != null,
+                                        canGoBack = activeTab.canGoBack || activeTab.openerTabId != null || activeTab.parentTabId != null || activeTab.isPopupChild,
                                         canGoForward = activeTab.canGoForward,
                                         onBackClick = {
-                                            if (!activeTab.isHome) navigateBackOrParentTab(activeTab)
+                                            if (!activeTab.isHome) performBrowserBack(activeTab)
                                         },
                                         onForwardClick = { if (!activeTab.isHome) webViews[activeTab.id]?.goForward() },
                                         onDownloadsClick = { activePanel = ActivePanel.DOWNLOADS },
@@ -2908,7 +3324,7 @@ fun BreezeBrowserApp(
                                         onSwipeBack = {
                                             if (!activeTab.isHome) {
                                                 animatePageSwipe(-1) {
-                                                    if (!navigateBackOrParentTab(activeTab)) goHome()
+                                                    performBrowserBack(activeTab)
                                                 }
                                             }
                                         },
@@ -2922,10 +3338,10 @@ fun BreezeBrowserApp(
                                         },
                                         onToolbarLongPress = { runToolbarLongPressAction() },
                                         toolbarCustomization = toolbarCustomization,
-                                        canGoBack = activeTab.canGoBack || activeTab.parentTabId != null,
+                                        canGoBack = activeTab.canGoBack || activeTab.openerTabId != null || activeTab.parentTabId != null || activeTab.isPopupChild,
                                         canGoForward = activeTab.canGoForward,
                                         onBackClick = {
-                                            if (!activeTab.isHome) navigateBackOrParentTab(activeTab)
+                                            if (!activeTab.isHome) performBrowserBack(activeTab)
                                         },
                                         onForwardClick = { if (!activeTab.isHome) webViews[activeTab.id]?.goForward() },
                                         onDownloadsClick = { activePanel = ActivePanel.DOWNLOADS },
@@ -3012,7 +3428,7 @@ fun BreezeBrowserApp(
                                     onSwipeBack = {
                                         if (!activeTab.isHome) {
                                             animatePageSwipe(-1) {
-                                                if (!navigateBackOrParentTab(activeTab)) goHome()
+                                                performBrowserBack(activeTab)
                                             }
                                         }
                                     },
@@ -3026,10 +3442,10 @@ fun BreezeBrowserApp(
                                     },
                                     onToolbarLongPress = { runToolbarLongPressAction() },
                                     toolbarCustomization = toolbarCustomization,
-                                    canGoBack = activeTab.canGoBack || activeTab.parentTabId != null,
+                                    canGoBack = activeTab.canGoBack || activeTab.openerTabId != null || activeTab.parentTabId != null || activeTab.isPopupChild,
                                     canGoForward = activeTab.canGoForward,
                                     onBackClick = {
-                                        if (!activeTab.isHome) navigateBackOrParentTab(activeTab)
+                                        if (!activeTab.isHome) performBrowserBack(activeTab)
                                     },
                                     onForwardClick = { if (!activeTab.isHome) webViews[activeTab.id]?.goForward() },
                                     onDownloadsClick = { activePanel = ActivePanel.DOWNLOADS },
@@ -3043,13 +3459,13 @@ fun BreezeBrowserApp(
                             }
                             ToolbarStyle.BOTH -> {
                                 BreezeSplitBottomToolbar(
-                                    canGoBack = activeTab.canGoBack || activeTab.parentTabId != null,
+                                    canGoBack = activeTab.canGoBack || activeTab.openerTabId != null || activeTab.parentTabId != null || activeTab.isPopupChild,
                                     canGoForward = activeTab.canGoForward,
                                     isHome = activeTab.isHome,
                                     isIncognito = activeTab.isIncognito,
                                     tabCount = tabs.size,
                                     onBackClick = {
-                                        if (!activeTab.isHome) navigateBackOrParentTab(activeTab)
+                                        if (!activeTab.isHome) performBrowserBack(activeTab)
                                     },
                                     onForwardClick = { if (!activeTab.isHome) webViews[activeTab.id]?.goForward() },
                                     onHomeClick = { goHome() },
@@ -3388,7 +3804,7 @@ fun BreezeBrowserApp(
                                                 },
                                                 onDragEnd = {
                                                     if (leftDrag >= triggerPx) {
-                                                        if (!navigateBackOrParentTab(activeTab)) goHome()
+                                                        performBrowserBack(activeTab)
                                                     }
                                                     leftDrag = 0f
                                                 },
@@ -3608,6 +4024,7 @@ fun BreezeBrowserApp(
                                     result.tabs?.takeIf { it.isNotEmpty() }?.let { imported ->
                                         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
                                         webViews.clear()
+                                        tabRedirectTrackers.clear()
                                         tabs.clear()
                                         tabs.addAll(imported)
                                         activeTabId = imported.first().id
@@ -3901,8 +4318,9 @@ fun BreezeBrowserApp(
                                 store.saveExtraSettings(es)
                                 syncEngineSnapshots()
                                 try {
-                                    WebView.setWebContentsDebuggingEnabled(es.webDebuggingEnabled)
-                                    webDebuggingApplied = es.webDebuggingEnabled
+                                    val debugAllowed = isDebuggableBuild && es.webDebuggingEnabled
+                                    WebView.setWebContentsDebuggingEnabled(debugAllowed)
+                                    webDebuggingApplied = debugAllowed
                                 } catch (_: Throwable) {}
                                 webViews.values.forEach { wv ->
                                     BreezeWebViewFactory.applyDataSaverForHost(wv, UrlUtils.canonicalHost(wv.url.orEmpty()))
@@ -4261,7 +4679,7 @@ fun BreezeBrowserApp(
                                 val idx = downloads.indexOfFirst { it.id == id }
                                 if (idx >= 0) {
                                     val existing = downloads[idx]
-                                    if (!existing.resumable) {
+                                    if (existing.effectiveResumeState == ResumeSupportState.UNSUPPORTED) {
                                         showMessage("Cannot change parts — resume not supported by server")
                                     } else {
                                         val wasRunning = existing.status == DownloadItem.STATUS_DOWNLOADING
@@ -4446,6 +4864,7 @@ fun BreezeBrowserApp(
                     onClearAllTabs = {
                         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
                         webViews.clear()
+                        tabRedirectTrackers.clear()
                         TabPreviewCache.clear()
                         tabs.clear()
                         tabGroups.clear()
@@ -4565,7 +4984,10 @@ fun BreezeBrowserApp(
                 },
                 onManageProfiles = {
                     openSettingsAt(SettingsSection.PROFILES, false, null)
-                }
+                },
+                isGuestSession = isGuestSession,
+                onEnterGuest = { enterGuestSession() },
+                onExitGuest = { exitGuestSession() }
             )
         }
 
@@ -4601,24 +5023,33 @@ fun BreezeBrowserApp(
                                     title = target.linkText.ifBlank { UrlUtils.displayHost(target.linkUrl) },
                                     url = target.linkUrl,
                                     isIncognito = activeTab.isIncognito,
-                                    desktopMode = globalDesktopMode
+                                    desktopMode = globalDesktopMode,
+                                    parentTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    provenance = TabProvenance.CONTEXT_MENU_TAB,
+                                    openerTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    originSourceUrl = activeTab.url
                                 )
                                 tabs.add(nt)
+                                trackerForTab(nt)
                                 activeTabId = nt.id
                                 activePanel = ActivePanel.NONE
                             }
                         }
                         ContextMenuOption.OPEN_IN_BACKGROUND -> {
                             if (target.linkUrl.isNotBlank()) {
-                                tabs.add(
-                                    BrowserTab(
-                                        id = store.nextId(),
-                                        title = target.linkText.ifBlank { UrlUtils.displayHost(target.linkUrl) },
-                                        url = target.linkUrl,
-                                        isIncognito = activeTab.isIncognito,
-                                        desktopMode = globalDesktopMode
-                                    )
+                                val nt = BrowserTab(
+                                    id = store.nextId(),
+                                    title = target.linkText.ifBlank { UrlUtils.displayHost(target.linkUrl) },
+                                    url = target.linkUrl,
+                                    isIncognito = activeTab.isIncognito,
+                                    desktopMode = globalDesktopMode,
+                                    parentTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    provenance = TabProvenance.CONTEXT_MENU_TAB,
+                                    openerTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    originSourceUrl = activeTab.url
                                 )
+                                tabs.add(nt)
+                                trackerForTab(nt)
                                 showMessage("Opened in background tab")
                             }
                         }
@@ -4634,9 +5065,14 @@ fun BreezeBrowserApp(
                                     url = target.linkUrl,
                                     isIncognito = activeTab.isIncognito,
                                     desktopMode = globalDesktopMode,
-                                    groupId = groupId
+                                    groupId = groupId,
+                                    parentTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    provenance = TabProvenance.CONTEXT_MENU_TAB,
+                                    openerTabId = activeTab.takeIf { !it.isHome }?.id,
+                                    originSourceUrl = activeTab.url
                                 )
                                 tabs.add(nt)
+                                trackerForTab(nt)
                                 activeTabId = nt.id
                                 activePanel = ActivePanel.NONE
                                 showMessage("Opened in group \"$groupName\"")
@@ -4766,11 +5202,18 @@ fun BreezeBrowserApp(
 
         // Media Grabber rounded popup window
         if (showMediaSheet && !isProfileLockGateVisible) {
+            val previewPageUrl = if (activeTab.isHome) "" else activeTab.url
+            val previewUa = webViews[activeTab.id]?.settings?.userAgentString.orEmpty()
+            val previewHeaders = buildMap {
+                if (previewPageUrl.isNotBlank()) put("Referer", previewPageUrl)
+                if (previewUa.isNotBlank()) put("User-Agent", previewUa)
+            }
             MediaGrabberSheet(
                 items = grabberItems,
                 isScanning = isScanningMedia,
                 settings = downloadSettings,
-                initialUrl = if (activeTab.isHome) "" else activeTab.url,
+                initialUrl = previewPageUrl,
+                requestHeaders = previewHeaders,
                 onDismiss = { showMediaSheet = false },
                 onOpenGrabberSettings = {
                     showMediaSheet = false
@@ -4823,12 +5266,19 @@ fun BreezeBrowserApp(
                     // Opens Breeze's existing round-and-pill NewDownloadDialog directly!
                     showMediaSheet = false
                     val pageUrl = if (activeTab.isHome) "" else activeTab.url
+                    val hintedMime = when {
+                        media.category == GrabberCategory.IMAGES && media.extension.isBlank() -> "image/*"
+                        media.category == GrabberCategory.VIDEO && media.extension.isBlank() -> "video/*"
+                        media.category == GrabberCategory.AUDIO && media.extension.isBlank() -> "audio/*"
+                        else -> ""
+                    }
                     newDownloadDraft = NewDownloadDraft(
                         url = media.url,
                         fileName = media.label.let {
                             if (media.extension.isNotBlank() && !it.endsWith(media.extension, true)) "$it${media.extension}" else it
                         },
                         fileExt = media.extension.removePrefix("."),
+                        mimeType = hintedMime,
                         estBytes = media.sizeBytes,
                         referer = pageUrl,
                         userAgent = webViews[activeTab.id]?.settings?.userAgentString.orEmpty(),
@@ -5038,7 +5488,7 @@ fun BreezeBrowserApp(
             )
         }
 
-        // Full-screen native Material 3 Video Player (immediately full screen!)
+        // Full-screen native Material 3 Video Player (Media3 ExoPlayer + SubtitleView)
         videoSession?.let { session ->
             FullScreenVideoPlayer(
                 session = session,
@@ -5058,7 +5508,9 @@ fun BreezeBrowserApp(
                     videoSession = null
                     playExternal(externalUrl)
                 },
-                onDismiss = { videoSession = null }
+                onDismiss = { videoSession = null },
+                preferredSubtitleLanguage = extraSettings.preferredSubtitleLanguage,
+                autoSelectSubtitles = extraSettings.autoSelectSubtitles
             )
         }
 
@@ -5481,10 +5933,7 @@ fun BreezeBrowserApp(
                         shape = CircleShape,
                         onClick = {
                             sslErrorPrompt = null
-                            val wv = webViews[activeTab.id]
-                            if (wv != null && wv.canGoBack()) {
-                                wv.goBack()
-                            } else {
+                            if (!performBrowserBack(activeTab)) {
                                 updateTab(activeTab.id) { it.copy(url = "", title = "New tab", isLoading = false, progress = 0f) }
                             }
                         }
@@ -5627,7 +6076,7 @@ fun BreezeBrowserApp(
         }
 
         // Redirect / New-Window popup confirmation alert
-        pendingRedirectPrompt?.let { (sourceUrl, targetUrl) ->
+        pendingRedirectPrompt?.let { (sourceTabId, sourceUrl, targetUrl) ->
             AlertDialog(
                 onDismissRequest = { pendingRedirectPrompt = null },
                 title = { Text("This page is trying to open a new window") },
@@ -5663,8 +6112,10 @@ fun BreezeBrowserApp(
                     Button(
                         onClick = {
                             val target = targetUrl
+                            val sId = sourceTabId
+                            val sUrl = sourceUrl
                             pendingRedirectPrompt = null
-                            openUrlInNewTab(target)
+                            openPopupChildTab(sId, sUrl, target, true)
                         }
                     ) {
                         Text("Yes")
@@ -5715,6 +6166,9 @@ fun BreezeBrowserApp(
                 },
                 onSwitchFallback = { alt ->
                     performProfileSwitch(alt)
+                },
+                onBrowseAsGuest = {
+                    enterGuestSession()
                 }
             )
         }

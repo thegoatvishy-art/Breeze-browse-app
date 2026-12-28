@@ -768,6 +768,24 @@ object BreezeIcons {
         }
     }
 
+    val Contrast: ImageVector by lazy {
+        simpleIcon("BreezeContrast") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 2f)
+                curveTo(6.48f, 2f, 2f, 6.48f, 2f, 12f)
+                reflectiveCurveTo(6.48f, 22f, 12f, 22f)
+                reflectiveCurveTo(22f, 17.52f, 22f, 12f)
+                reflectiveCurveTo(17.52f, 2f, 12f, 2f)
+                close()
+                moveTo(12f, 20f)
+                verticalLineTo(4f)
+                curveTo(16.41f, 4f, 20f, 7.59f, 20f, 12f)
+                reflectiveCurveTo(16.41f, 20f, 12f, 20f)
+                close()
+            }
+        }
+    }
+
     val TabGroup: ImageVector by lazy {
         simpleIcon("BreezeTabGroup") {
             path(fill = SolidColor(Color.Black)) {

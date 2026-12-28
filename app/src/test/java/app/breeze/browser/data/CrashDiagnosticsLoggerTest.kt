@@ -89,4 +89,18 @@ class CrashDiagnosticsLoggerTest {
         assertEquals(2, DiagnosticLogFormatter.countEvents(text))
         assertEquals(0, DiagnosticLogFormatter.countEvents(""))
     }
+
+    @Test
+    fun formatBreadcrumb_includesSeverityAndRedactsSecrets() {
+        val crumb = DiagnosticLogFormatter.formatBreadcrumb(
+            timestamp = "12:00:00",
+            module = "Download",
+            message = "GET https://cdn.example.com/file?token=supersecret",
+            severity = LogSeverity.WARN
+        )
+        assertTrue(crumb.contains("[WARN]"))
+        assertTrue(crumb.contains("[Download]"))
+        assertFalse(crumb.contains("supersecret"))
+        assertTrue(crumb.contains("[REDACTED]"))
+    }
 }

@@ -91,6 +91,7 @@ import app.breeze.browser.data.DownloadCategory
 import app.breeze.browser.data.DownloadItem
 import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.DownloadsViewMode
+import app.breeze.browser.data.ResumeSupportState
 import app.breeze.browser.ui.components.AnalogClockTimeDialog
 import app.breeze.browser.ui.components.BreezeIcons
 import app.breeze.browser.ui.components.formatTime12h
@@ -932,9 +933,26 @@ fun DownloadsPanel(
                         if (item.totalBytes > 0L) "${fmtBytes(item.downloadedBytes)} / ${fmtBytes(item.totalBytes)}"
                         else fmtBytes(item.downloadedBytes)
                     )
-                    PropertyRow("Parts", if (item.resumable) "${item.customParts} parallel parts" else "Single stream")
+                    PropertyRow(
+                        "Resume",
+                        item.effectiveResumeState.label
+                    )
+                    PropertyRow(
+                        "Parts",
+                        when {
+                            item.activeParts > 1 -> "${item.activeParts} active parts (configured ${item.customParts})"
+                            item.effectiveResumeState == ResumeSupportState.SUPPORTED -> "${item.customParts} parallel parts"
+                            else -> "Single stream"
+                        }
+                    )
+                    if (item.etag.isNotBlank()) {
+                        PropertyRow("ETag", item.etag)
+                    }
+                    if (item.lastError.isNotBlank()) {
+                        PropertyRow("Last Error", item.lastError)
+                    }
                     PropertyRow("Type", item.fileExt.ifBlank { item.category.label } + if (item.mimeType.isNotBlank()) " (${item.mimeType})" else "")
-                    PropertyRow("Path", item.filePath)
+                    PropertyRow("Path", item.tempFilePath.ifBlank { item.filePath })
                     PropertyRow("URL", item.url)
                     PropertyRow("Created", UrlUtils.formatRelativeTime(item.createdAt))
                 }
@@ -1010,7 +1028,8 @@ fun DownloadsPanel(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    ResumeSupportBadge(resumable = item.resumable)
+                    val canSplit = item.effectiveResumeState != ResumeSupportState.UNSUPPORTED
+                    ResumeSupportBadge(resumeState = item.effectiveResumeState)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(18.dp)
@@ -1027,14 +1046,20 @@ fun DownloadsPanel(
                         )
                         androidx.compose.material3.FilledTonalIconButton(
                             onClick = { if (targetParts < 16) targetParts++ },
-                            enabled = targetParts < 16 && item.resumable
+                            enabled = targetParts < 16 && canSplit
                         ) {
                             Text("+", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                         }
                     }
-                    if (!item.resumable) {
+                    if (!canSplit) {
                         Text(
                             text = "This server does not support HTTP Range requests, so multi-part splitting is unavailable.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (item.effectiveResumeState == ResumeSupportState.UNKNOWN) {
+                        Text(
+                            text = "Server resume support has not been verified yet. Parts will apply if Range requests are accepted.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1353,7 +1378,12 @@ private fun ActiveDownloadCard(
                 }
             }
 
-            val streamLabel = if (!item.resumable || parts.size == 1) "Single stream" else "${parts.size} parts"
+            val displayedParts = if (item.activeParts > 0) item.activeParts else parts.size
+            val streamLabel = if (item.effectiveResumeState == ResumeSupportState.UNSUPPORTED || displayedParts <= 1) {
+                "Single stream"
+            } else {
+                "$displayedParts parts"
+            }
             val speedText = if (showSpeedAndEta && item.speedBytesPerSec > 0L) {
                 " · ${fmtSpeed(item.speedBytesPerSec)}"
             } else ""
@@ -1364,6 +1394,15 @@ private fun ActiveDownloadCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+            if (item.status == DownloadItem.STATUS_FAILED && item.lastError.isNotBlank()) {
+                Text(
+                    text = item.lastError,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
 
             // Pause/Resume pill + Resume Supported/Not Supported badge (equal height & pill styling)
             if (!selectMode) {
@@ -1414,7 +1453,7 @@ private fun ActiveDownloadCard(
                     }
 
                     ResumeSupportBadge(
-                        resumable = item.resumable,
+                        resumeState = item.effectiveResumeState,
                         compact = compact,
                         pillHeight = actionPillHeight,
                         modifier = if (compact) Modifier.weight(1f) else Modifier
@@ -1787,12 +1826,16 @@ private fun LibraryDownloadsTab(
 
 @Composable
 private fun ResumeSupportBadge(
-    resumable: Boolean,
+    resumeState: ResumeSupportState,
     compact: Boolean = false,
     pillHeight: androidx.compose.ui.unit.Dp = 30.dp,
     modifier: Modifier = Modifier
 ) {
-    val badgeColor = if (resumable) Color(0xFF16A34A) else Color(0xFFDC2626)
+    val badgeColor = when (resumeState) {
+        ResumeSupportState.SUPPORTED -> Color(0xFF16A34A)
+        ResumeSupportState.UNSUPPORTED -> Color(0xFFDC2626)
+        ResumeSupportState.UNKNOWN -> Color(0xFFD97706)
+    }
     Surface(
         shape = CircleShape,
         color = badgeColor.copy(alpha = 0.14f),
@@ -1804,12 +1847,7 @@ private fun ResumeSupportBadge(
             contentAlignment = Alignment.Center
         ) {
             Text(
-                text = when {
-                    compact && resumable -> "Resumable"
-                    compact -> "No Resume"
-                    resumable -> "Resume Supported"
-                    else -> "Resume Not Supported"
-                },
+                text = if (compact) resumeState.compactLabel else resumeState.label,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 11.sp
@@ -2106,8 +2144,8 @@ private fun EmptyDownloadsState(title: String, subtitle: String) {
 }
 
 private fun buildPartsProgress(item: DownloadItem, ratio: Float): List<Float> {
-    if (!item.resumable) return listOf(ratio)
-    val count = item.customParts.coerceIn(1, 16)
+    if (item.effectiveResumeState == ResumeSupportState.UNSUPPORTED) return listOf(ratio)
+    val count = (if (item.activeParts > 0) item.activeParts else item.customParts).coerceIn(1, 16)
     if (item.partsProgress.isNotEmpty()) {
         return item.partsProgress.take(16)
     }

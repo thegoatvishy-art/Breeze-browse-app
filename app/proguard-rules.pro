@@ -22,3 +22,12 @@
 -keep class app.breeze.browser.browser.**$BreezeAdBlockBridge {
     <methods>;
 }
+
+# Media3 1.5.1 ExoPlayer, extractors, subtitle parsers, data sources, and SubtitleView.
+-keep class androidx.media3.exoplayer.** { *; }
+-keep class androidx.media3.extractor.** { *; }
+-keep class androidx.media3.datasource.** { *; }
+-keep class androidx.media3.ui.** { *; }
+-dontwarn com.google.android.exoplayer2.**
+-dontwarn androidx.media3.**
+

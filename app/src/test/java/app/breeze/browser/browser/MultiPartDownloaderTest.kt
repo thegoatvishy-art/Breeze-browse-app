@@ -614,5 +614,420 @@ class MultiPartDownloaderTest {
         assertFalse(File(tempDir, "clip (1).bin").exists())
         assertFalse(File(tempDir, "clip.bin.part0").exists())
     }
+
+    @Test
+    fun pauseAndResumeSingleStream_sendsRangeFromOffsetAndDoesNotRestartFromZero() = runBlocking {
+        val payload = makePayload(256 * 1024)
+        val partialBytes = 100_000
+        val tempPart = File(tempDir, "single.bin.part").apply {
+            writeBytes(payload.copyOfRange(0, partialBytes))
+        }
+        val requestedStarts = mutableListOf<Long>()
+
+        server.route("/single.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"v1-single\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                requestedStarts.add(parsed.first.toLong())
+                val slice = payload.copyOfRange(parsed.first, parsed.second + 1)
+                MiniResponse(
+                    206, "Partial Content", slice,
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}",
+                        "ETag" to "\"v1-single\""
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", payload)
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/single.bin"),
+            fileName = "single.bin",
+            partsRequested = 4,
+            retryLimit = 2,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            savedEtag = "\"v1-single\"",
+            savedTotalBytes = payload.size.toLong(),
+            onProgress = {}
+        )
+
+        assertTrue("Expected resume success: ${result.exceptionOrNull()}", result.isSuccess)
+        assertTrue("Expected Range request starting at exact offset $partialBytes, saw $requestedStarts", partialBytes.toLong() in requestedStarts)
+        assertArrayEquals(payload, result.getOrThrow().readBytes())
+        assertFalse("Temp .part file should be finalized", tempPart.exists())
+    }
+
+    @Test
+    fun missingAcceptRangesHeader_detectedAsSupportedViaBytes0To0Probe() = runBlocking {
+        val payload = makePayload(128 * 1024)
+        server.route("/no-accept-ranges.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString()
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                val slice = payload.copyOfRange(parsed.first, parsed.second + 1)
+                MiniResponse(
+                    206, "Partial Content", slice,
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}"
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", payload)
+            }
+        }
+
+        val probe = MultiPartDownloader.probeLink(baseUrl("/no-accept-ranges.bin"))
+        assertEquals(app.breeze.browser.data.ResumeSupportState.SUPPORTED, probe.resumeState)
+        assertTrue(probe.supportsRange)
+        assertEquals(payload.size.toLong(), probe.contentLength)
+    }
+
+    @Test
+    fun serverRejectingRangeReturns200_detectedAsUnsupported() = runBlocking {
+        val payload = makePayload(16 * 1024)
+        server.route("/no-range-200.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString()
+                    )
+                )
+            }
+            MiniResponse(
+                200, "OK", payload,
+                listOf("Content-Type" to "application/octet-stream")
+            )
+        }
+
+        val probe = MultiPartDownloader.probeLink(baseUrl("/no-range-200.bin"))
+        assertEquals(app.breeze.browser.data.ResumeSupportState.UNSUPPORTED, probe.resumeState)
+        assertFalse(probe.supportsRange)
+    }
+
+    @Test
+    fun resumeChangedEtag_failsSafelyAndPreservesPartialBytes() = runBlocking {
+        val payload = makePayload(96 * 1024)
+        val partialBytes = payload.copyOfRange(0, 40_000)
+        val partFile = File(tempDir, "changed.bin.part").apply { writeBytes(partialBytes) }
+
+        server.route("/changed.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"v2-new\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                MiniResponse(
+                    206, "Partial Content", payload.copyOfRange(parsed.first, parsed.second + 1),
+                    listOf(
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}",
+                        "ETag" to "\"v2-new\""
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", payload, listOf("ETag" to "\"v2-new\""))
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/changed.bin"),
+            fileName = "changed.bin",
+            partsRequested = 1,
+            retryLimit = 2,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            savedEtag = "\"v1-old\"",
+            savedTotalBytes = payload.size.toLong(),
+            onProgress = {}
+        )
+
+        assertTrue("Expected failure on changed ETag", result.isFailure)
+        assertTrue("Partial file must be preserved untouched", partFile.exists())
+        assertArrayEquals(partialBytes, partFile.readBytes())
+    }
+
+    @Test
+    fun resumeReceivingHttp200_neverAppendsOrTruncatesPartialFile() = runBlocking {
+        val payload = makePayload(80 * 1024)
+        val partialBytes = payload.copyOfRange(0, 25_000)
+        val partFile = File(tempDir, "ignore-range.bin.part").apply { writeBytes(partialBytes) }
+
+        server.route("/ignore-range.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes"
+                    )
+                )
+            }
+            MiniResponse(200, "OK", payload, listOf("Content-Type" to "application/octet-stream"))
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/ignore-range.bin"),
+            fileName = "ignore-range.bin",
+            partsRequested = 1,
+            retryLimit = 2,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = {}
+        )
+
+        assertTrue("Expected failure when server replies 200 to resume Range request", result.isFailure)
+        assertTrue("Partial file must remain intact", partFile.exists())
+        assertArrayEquals(partialBytes, partFile.readBytes())
+    }
+
+    @Test
+    fun parallelMultiPartRestartFromSidecar_resumesRemainingOffsetsWithoutResetting() = runBlocking {
+        val payload = makePayload(2 * 1024 * 1024) // 2 MB large file
+        val parts = 4
+        val chunkSize = (payload.size.toLong() + parts - 1) / parts
+        val prefilledOffsets = LongArray(parts)
+
+        // Pre-populate 50% of each part file + sidecar to simulate force-close / app restart.
+        for (i in 0 until parts) {
+            val start = i * chunkSize
+            val end = ((i + 1) * chunkSize - 1).coerceAtMost(payload.size.toLong() - 1)
+            val partLen = (end - start + 1)
+            val half = (partLen / 2).toInt()
+            File(tempDir, "large.bin.part$i").writeBytes(payload.copyOfRange(start.toInt(), start.toInt() + half))
+            prefilledOffsets[i] = start + half
+        }
+        MultiPartDownloader.writeMetadata(
+            File(tempDir, "large.bin"),
+            PartialDownloadMetadata(
+                url = baseUrl("/large.bin"),
+                destFileName = "large.bin",
+                totalBytes = payload.size.toLong(),
+                partsCount = parts,
+                downloadedBytes = payload.size.toLong() / 2L,
+                resumeState = app.breeze.browser.data.ResumeSupportState.SUPPORTED,
+                etag = "\"v1-2mb\""
+            )
+        )
+
+        val seenRanges = ConcurrentHashMap.newKeySet<Long>()
+        server.route("/large.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"v1-2mb\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                if (!(parsed.first == 0 && parsed.second == 0)) {
+                    seenRanges.add(parsed.first.toLong())
+                }
+                MiniResponse(
+                    206, "Partial Content", payload.copyOfRange(parsed.first, parsed.second + 1),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}",
+                        "ETag" to "\"v1-2mb\""
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", payload)
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/large.bin"),
+            fileName = "large.bin",
+            partsRequested = 8, // intentionally different from saved 4 to verify sidecar part count is preserved!
+            retryLimit = 2,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = {}
+        )
+
+        assertTrue("Expected large restart resume success: ${result.exceptionOrNull()}", result.isSuccess)
+        for (expectedStart in prefilledOffsets) {
+            assertTrue("Expected Range start $expectedStart, saw $seenRanges", seenRanges.contains(expectedStart))
+        }
+        val out = result.getOrThrow()
+        assertEquals(payload.size.toLong(), out.length())
+        assertEquals(sha256(payload), sha256(out.readBytes()))
+        assertFalse("Sidecar metadata should be deleted after completion", File(tempDir, "large.bin.breeze.meta").exists())
+    }
+
+    @Test
+    fun parallelThrottledAfterPartialBytes_fallsBackSequentiallyAndCompletes() = runBlocking {
+        val payload = makePayload(512 * 1024)
+        val activeConnections = AtomicInteger(0)
+
+        // Pre-seed part 0 so partial bytes exist before parallel rejection occurs.
+        File(tempDir, "seq-fallback.bin.part0").writeBytes(payload.copyOfRange(0, 64 * 1024))
+        MultiPartDownloader.writeMetadata(
+            File(tempDir, "seq-fallback.bin"),
+            PartialDownloadMetadata(
+                url = baseUrl("/seq-fallback.bin"),
+                destFileName = "seq-fallback.bin",
+                totalBytes = payload.size.toLong(),
+                partsCount = 4,
+                downloadedBytes = 65536L,
+                resumeState = app.breeze.browser.data.ResumeSupportState.SUPPORTED,
+                etag = "\"seq-v1\""
+            )
+        )
+
+        server.route("/seq-fallback.bin") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"seq-v1\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                if (parsed.first == 0 && parsed.second == 0) {
+                    return@route MiniResponse(
+                        206, "Partial Content", payload.copyOfRange(0, 1),
+                        listOf("Content-Range" to "bytes 0-0/${payload.size}", "ETag" to "\"seq-v1\"")
+                    )
+                }
+                val concurrent = activeConnections.incrementAndGet()
+                try {
+                    if (concurrent > 1) {
+                        return@route MiniResponse(503, "Too Many Connections")
+                    }
+                    Thread.sleep(25L)
+                    MiniResponse(
+                        206, "Partial Content", payload.copyOfRange(parsed.first, parsed.second + 1),
+                        listOf("Content-Range" to "bytes ${parsed.first}-${parsed.second}/${payload.size}", "ETag" to "\"seq-v1\"")
+                    )
+                } finally {
+                    activeConnections.decrementAndGet()
+                }
+            } else {
+                MiniResponse(200, "OK", payload)
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/seq-fallback.bin"),
+            fileName = "seq-fallback.bin",
+            partsRequested = 4,
+            retryLimit = 3,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = {}
+        )
+
+        assertTrue("Expected sequential fallback to succeed without wiping partial bytes: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals(sha256(payload), sha256(result.getOrThrow().readBytes()))
+    }
+
+    @Test
+    fun pureHelperTests_etagAndContentRangeValidation() {
+        assertTrue(MultiPartDownloader.isStrongEtag("\"abc123\""))
+        assertFalse(MultiPartDownloader.isStrongEtag("W/\"abc123\""))
+        assertFalse(MultiPartDownloader.isStrongEtag(""))
+
+        assertEquals("\"abc\"", MultiPartDownloader.selectIfRangeValidator("\"abc\"", "Wed, 21 Oct 2015 07:28:00 GMT"))
+        assertEquals("Wed, 21 Oct 2015 07:28:00 GMT", MultiPartDownloader.selectIfRangeValidator("W/\"weak\"", "Wed, 21 Oct 2015 07:28:00 GMT"))
+
+        assertTrue(MultiPartDownloader.isValidPartialRange("bytes 100-199/1000", expectedStart = 100L, expectedTotal = 1000L))
+        assertFalse(MultiPartDownloader.isValidPartialRange("bytes 0-199/1000", expectedStart = 100L, expectedTotal = 1000L))
+        assertFalse(MultiPartDownloader.isValidPartialRange("bytes 100-199/2000", expectedStart = 100L, expectedTotal = 1000L))
+        assertFalse(MultiPartDownloader.isValidPartialRange(null, expectedStart = 0L, expectedTotal = -1L))
+
+        assertTrue(MultiPartDownloader.isResourceModified("\"v1\"", "", "\"v2\"", ""))
+        assertFalse(MultiPartDownloader.isResourceModified("\"v1\"", "", "\"v1\"", ""))
+        assertTrue(MultiPartDownloader.isResourceModified("", "Mon, 01 Jan 2024 00:00:00 GMT", "", "Tue, 02 Jan 2024 00:00:00 GMT"))
+    }
+
+    @Test
+    fun probeLink_extractsRfc5987FilenameAndSniffsMp4AndMkvMagicBytes() = runBlocking {
+        val mp4Payload = ByteArray(1024).apply {
+            byteArrayOf(0x00, 0x00, 0x00, 0x20, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte(), 'i'.code.toByte(), 's'.code.toByte(), 'o'.code.toByte(), 'm'.code.toByte())
+                .copyInto(this)
+        }
+        server.route("/dl/stream-mp4") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Length" to mp4Payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "Content-Disposition" to "attachment; filename*=UTF-8''Cool%20Trailer"
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), mp4Payload.size)
+            if (parsed != null) {
+                MiniResponse(
+                    206, "Partial Content", mp4Payload.copyOfRange(parsed.first, parsed.second + 1),
+                    listOf(
+                        "Content-Type" to "application/octet-stream",
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${mp4Payload.size}",
+                        "Content-Disposition" to "attachment; filename*=UTF-8''Cool%20Trailer"
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", mp4Payload, listOf("Content-Type" to "application/octet-stream"))
+            }
+        }
+
+        val mp4Probe = MultiPartDownloader.probeLink(baseUrl("/dl/stream-mp4"))
+        assertTrue(mp4Probe.ok)
+        assertEquals("mp4", mp4Probe.extension)
+        assertEquals("Cool Trailer.mp4", mp4Probe.fileName)
+        assertEquals(mp4Payload.size.toLong(), mp4Probe.contentLength)
+    }
 }
+
 

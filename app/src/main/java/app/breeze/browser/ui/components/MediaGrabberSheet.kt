@@ -3,12 +3,14 @@ package app.breeze.browser.ui.components
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.Configuration
+import android.graphics.Bitmap
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -52,6 +55,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -60,7 +64,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -80,6 +86,7 @@ import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.GrabberCategory
 import app.breeze.browser.data.GrabberSortOrder
 import app.breeze.browser.data.MediaItem
+import app.breeze.browser.data.MediaPreviewLoader
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -97,6 +104,7 @@ fun MediaGrabberSheet(
     isScanning: Boolean,
     settings: DownloadSettingsState,
     initialUrl: String,
+    requestHeaders: Map<String, String> = emptyMap(),
     onDismiss: () -> Unit,
     onOpenGrabberSettings: () -> Unit,
     onScanUrl: (String) -> Unit,
@@ -457,6 +465,7 @@ fun MediaGrabberSheet(
                         items(visibleItems, key = { it.url }) { media ->
                             GrabberItemRow(
                                 item = media,
+                                requestHeaders = requestHeaders,
                                 onStream = { onStreamItem(media) },
                                 onDownload = { onDownloadItem(media) },
                                 onPlayExternal = { onPlayExternalItem(media) }
@@ -473,6 +482,7 @@ fun MediaGrabberSheet(
 @Composable
 private fun GrabberItemRow(
     item: MediaItem,
+    requestHeaders: Map<String, String>,
     onStream: () -> Unit,
     onDownload: () -> Unit,
     onPlayExternal: () -> Unit
@@ -485,7 +495,15 @@ private fun GrabberItemRow(
         GrabberCategory.DOCUMENTS -> Color(DownloadCategory.DOC.accentHex)
         else -> Color(DownloadCategory.ARCHIVE.accentHex)
     }
-    val extText = item.extension.ifBlank { ".file" }
+    val extText = item.extension.ifBlank {
+        when (item.category) {
+            GrabberCategory.IMAGES -> "img"
+            GrabberCategory.VIDEO -> "video"
+            GrabberCategory.AUDIO -> "audio"
+            GrabberCategory.DOCUMENTS -> "doc"
+            else -> ".file"
+        }
+    }
     val sizeText = if (item.sizeBytes > 0L) formatGrabberSize(item.sizeBytes) else "Size unknown"
 
     Surface(
@@ -502,19 +520,55 @@ private fun GrabberItemRow(
                 .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val isImagePreview = MediaPreviewLoader.isRasterImageMedia(item)
+            val previewBitmap by produceState<Bitmap?>(
+                initialValue = if (isImagePreview) MediaPreviewLoader.getCached(item.url) else null,
+                item.url,
+                isImagePreview,
+                requestHeaders
+            ) {
+                if (!isImagePreview) {
+                    value = null
+                    return@produceState
+                }
+                val cached = MediaPreviewLoader.getCached(item.url)
+                if (cached != null) {
+                    value = cached
+                    return@produceState
+                }
+                value = MediaPreviewLoader.loadPreview(item.url, requestHeaders)
+            }
+
             Box(
                 modifier = Modifier
-                    .size(40.dp)
+                    .size(44.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(catColor.copy(alpha = 0.18f)),
                 contentAlignment = Alignment.Center
             ) {
-                Text(
-                    text = extText.removePrefix(".").uppercase(Locale.ROOT).take(4),
-                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
-                    color = catColor,
-                    maxLines = 1
-                )
+                val bmp = previewBitmap
+                if (isImagePreview && bmp != null) {
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = item.label,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else if (item.category == GrabberCategory.IMAGES && item.extension.isBlank()) {
+                    Icon(
+                        imageVector = BreezeIcons.ImageFile,
+                        contentDescription = item.label,
+                        tint = catColor,
+                        modifier = Modifier.size(22.dp)
+                    )
+                } else {
+                    Text(
+                        text = extText.removePrefix(".").uppercase(Locale.ROOT).take(4),
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold, fontSize = 10.sp),
+                        color = catColor,
+                        maxLines = 1
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -536,8 +590,7 @@ private fun GrabberItemRow(
             // Compact 3-dot menu with EXACT 3 options: Stream, Download, Play
             Box {
                 IconButton(
-                    onClick = { menuExpanded = true },
-                    modifier = Modifier.size(36.dp)
+                    onClick = { menuExpanded = true }
                 ) {
                     Icon(
                         imageVector = Icons.Rounded.MoreVert,

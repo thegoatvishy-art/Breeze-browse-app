@@ -1,16 +1,12 @@
 package app.breeze.browser.ui.components
 
-import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.pm.ActivityInfo
-import android.media.AudioAttributes
 import android.media.AudioManager
-import android.media.MediaExtractor
-import android.media.MediaFormat
-import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.util.Rational
 import android.view.SurfaceHolder
 import android.view.SurfaceView
@@ -18,6 +14,7 @@ import android.view.WindowManager
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -52,12 +49,12 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Check
@@ -65,15 +62,12 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -96,9 +90,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -107,7 +104,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -115,16 +111,33 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
+import androidx.media3.common.text.Cue
+import androidx.media3.common.text.CueGroup
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.ui.CaptionStyleCompat
+import androidx.media3.ui.SubtitleView
 import app.breeze.browser.browser.VerifiedVideoQuality
 import app.breeze.browser.browser.VideoQualityMatcher
 import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.VideoPlaybackSession
+import app.breeze.browser.player.AdaptiveVideoVariant
+import app.breeze.browser.player.AudioTrackModel
+import app.breeze.browser.player.ExternalSubtitleDescriptor
+import app.breeze.browser.player.SafeExoPlayerController
+import app.breeze.browser.player.SafePlayerErrorClassifier
+import app.breeze.browser.player.SubtitleEngine
+import app.breeze.browser.player.SubtitleSelectionMode
+import app.breeze.browser.player.SubtitleTrackModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -137,26 +150,17 @@ private enum class VideoZoomMode(val label: String) {
     RATIO_16_9("16:9")
 }
 
-private data class VideoTrackOption(
-    val index: Int,
-    val label: String,
-    val language: String
-)
-
-private data class SubtitleCue(
-    val startMs: Long,
-    val endMs: Long,
-    val text: String
-)
-
 private enum class PlayerSheet {
     NONE, QUALITY, AUDIO, SUBTITLE, OPTIONS
 }
 
 /**
- * Full-screen native Material 3 video player powered by Android MediaPlayer + SurfaceView.
- * Zero ExoPlayer/Media3 dependencies.
+ * Full-screen native Material 3 video player powered by AndroidX Media3 ExoPlayer + SubtitleView.
+ * Supports progressive MP4/MKV/WebM, HLS, DASH, embedded text & closed-caption tracks
+ * (VTT, SRT, ASS/SSA, TTML, TX3G, CEA-608/708), external subtitles with session header forwarding,
+ * and Breeze's gesture & Material 3 control HUD.
  */
+@OptIn(UnstableApi::class)
 @Composable
 fun FullScreenVideoPlayer(
     session: VideoPlaybackSession,
@@ -169,7 +173,9 @@ fun FullScreenVideoPlayer(
     backgroundPlayback: Boolean,
     onToggleBackgroundPlayback: (Boolean) -> Unit,
     onPlayExternal: (String) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    preferredSubtitleLanguage: String = "en",
+    autoSelectSubtitles: Boolean = true
 ) {
     val context = LocalContext.current
     val activity = remember(context) { ProfileAuthHelper.findActivity(context) }
@@ -181,7 +187,7 @@ fun FullScreenVideoPlayer(
     }
 
     var activeUrl by remember(session.url) { mutableStateOf(session.url) }
-    var pendingSeekMs by remember(session.url) { mutableLongStateOf(session.startPositionMs) }
+    var pendingSeekMs by remember(session.url) { mutableLongStateOf(session.startPositionMs.coerceAtLeast(0L)) }
     var isBuffering by remember { mutableStateOf(true) }
     var isPrepared by remember { mutableStateOf(false) }
     var isPlaying by remember { mutableStateOf(false) }
@@ -201,7 +207,6 @@ fun FullScreenVideoPlayer(
     var baseSpeed by remember { mutableFloatStateOf(defaultSpeed.coerceIn(0.5f, 2.5f)) }
     var isFastForward2x by remember { mutableStateOf(false) }
 
-    // Brightness & volume HUD state
     var volumeHud by remember { mutableStateOf<Float?>(null) }
     var brightnessHud by remember { mutableStateOf<Float?>(null) }
     var seekHudText by remember { mutableStateOf<String?>(null) }
@@ -211,47 +216,98 @@ fun FullScreenVideoPlayer(
         )
     }
 
-    // Tracks & verified qualities
-    var audioTracks by remember { mutableStateOf<List<VideoTrackOption>>(emptyList()) }
-    var selectedAudioTrack by remember { mutableIntStateOf(-1) }
-    var subtitleTracks by remember { mutableStateOf<List<VideoTrackOption>>(emptyList()) }
-    var selectedSubtitleTrack by remember { mutableIntStateOf(-1) }
-    var embeddedSubtitleText by remember { mutableStateOf<String?>(null) }
-    var detectedContainerSubtitles by remember { mutableStateOf<List<String>>(emptyList()) }
-    var externalSubtitles by remember { mutableStateOf<List<SubtitleCue>>(emptyList()) }
-    var externalSubtitleName by remember { mutableStateOf<String?>(null) }
+    // Tracks, subtitles, and qualities
+    var audioTracks by remember { mutableStateOf<List<AudioTrackModel>>(emptyList()) }
+    var subtitleTracks by remember { mutableStateOf<List<SubtitleTrackModel>>(emptyList()) }
+    var adaptiveQualities by remember { mutableStateOf<List<AdaptiveVideoVariant>>(emptyList()) }
+    var subtitleSelectionMode by remember(session.url, autoSelectSubtitles) {
+        mutableStateOf<SubtitleSelectionMode>(
+            if (autoSelectSubtitles) SubtitleSelectionMode.AutoPreferred else SubtitleSelectionMode.Off
+        )
+    }
+    var externalSubtitle by remember(session.url) { mutableStateOf<ExternalSubtitleDescriptor?>(null) }
+    var activeCues by remember { mutableStateOf<List<Cue>>(emptyList()) }
     var verifiedQualities by remember { mutableStateOf<List<VerifiedVideoQuality>>(emptyList()) }
     var isLoadingQualities by remember { mutableStateOf(false) }
 
-    var surfaceHolderRef by remember { mutableStateOf<SurfaceHolder?>(null) }
-    var mediaPlayerRef by remember { mutableStateOf<MediaPlayer?>(null) }
+    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var controllerRef by remember { mutableStateOf<SafeExoPlayerController?>(null) }
+    val dismissGuard = remember { AtomicBoolean(false) }
     var isLandscapeLocked by remember { mutableStateOf(false) }
     var reloadNonce by remember { mutableIntStateOf(0) }
     var autoRetryUsed by remember(session.url) { mutableStateOf(false) }
     var preparedOnce by remember(session.url) { mutableStateOf(false) }
+
+    var subtitleUrlInput by remember { mutableStateOf("") }
+    var subtitleLoadError by remember { mutableStateOf<String?>(null) }
+    var isLoadingSubUrl by remember { mutableStateOf(false) }
+    var trackSwitchFeedback by remember { mutableStateOf<String?>(null) }
+    var externalAttachNonce by remember { mutableIntStateOf(0) }
 
     val subtitlePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
             scope.launch {
-                val parsed = runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
-                        ?.let { parseSubtitles(it) }
-                        .orEmpty()
-                }.getOrDefault(emptyList())
-                if (parsed.isNotEmpty()) {
-                    externalSubtitles = parsed
-                    externalSubtitleName = uri.lastPathSegment?.substringAfterLast('/') ?: "Subtitle"
-                    selectedSubtitleTrack = -2
+                val loadResult = withContext(Dispatchers.IO) {
+                    runCatching {
+                        val displayName = resolveOpenableDisplayName(context, uri)
+                        val bytes = context.contentResolver.openInputStream(uri)?.use { stream ->
+                            app.breeze.browser.data.BoundedStreamReader.readBytesOrNull(stream, 8 * 1024 * 1024)
+                        } ?: throw IllegalArgumentException("Unable to read subtitle file or file exceeds 8 MB limit")
+                        val rawText = bytes.toString(Charsets.UTF_8)
+                        val validation = SubtitleEngine.validateSubtitleContent(rawText, displayName)
+                        if (!validation.isValid || validation.format == null) {
+                            throw IllegalArgumentException(validation.errorReason ?: "Invalid subtitle file")
+                        }
+                        val cachedFile = SubtitleEngine.persistExternalSubtitleToCache(
+                            cacheDir = context.cacheDir,
+                            fileNameHint = displayName,
+                            content = validation.normalizedText,
+                            format = validation.format
+                        )
+                        val seq = ++externalAttachNonce
+                        ExternalSubtitleDescriptor(
+                            cacheFilePath = cachedFile.absolutePath,
+                            displayName = displayName.ifBlank { "External.${validation.format.fileExtension}" },
+                            mimeType = validation.format.mimeType,
+                            formatBadge = validation.format.badge,
+                            language = preferredSubtitleLanguage.ifBlank { "und" },
+                            trackId = "${SubtitleEngine.EXTERNAL_TRACK_ID_PREFIX}$seq"
+                        )
+                    }
+                }
+                loadResult.onSuccess { desc ->
+                    externalSubtitle = desc
+                    subtitleLoadError = null
+                    val nextMode = SubtitleSelectionMode.Specific(
+                        trackKey = "ext:${desc.trackId}",
+                        trackId = desc.trackId,
+                        language = desc.language,
+                        mimeType = desc.mimeType,
+                        isExternal = true
+                    )
+                    subtitleSelectionMode = nextMode
+                    val ctrl = controllerRef
+                    if (ctrl != null && !ctrl.isReleased) {
+                        val resumePos = ctrl.withPlayer { it.currentPosition } ?: currentPosMs
+                        val shouldPlay = ctrl.withPlayer { it.playWhenReady } ?: isPlaying
+                        ctrl.updateSubtitleConfigurationInPlace(
+                            videoUrl = activeUrl,
+                            externalSubtitle = desc,
+                            preservePositionMs = resumePos,
+                            preservePlayWhenReady = shouldPlay
+                        )
+                    }
+                    trackSwitchFeedback = "Loaded ${desc.formatBadge}: ${desc.displayName}"
+                    activeSheet = PlayerSheet.NONE
+                }.onFailure { err ->
+                    subtitleLoadError = err.message ?: "Could not load selected subtitle file"
+                    CrashDiagnosticsLogger.logError("VideoPlayer", "Local subtitle load failed", err)
                 }
             }
         }
     }
-    var subtitleUrlInput by remember { mutableStateOf("") }
-    var subtitleLoadError by remember { mutableStateOf<String?>(null) }
-    var isLoadingSubUrl by remember { mutableStateOf(false) }
-    var trackSwitchFeedback by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(trackSwitchFeedback) {
         if (trackSwitchFeedback != null) {
@@ -260,7 +316,7 @@ fun FullScreenVideoPlayer(
         }
     }
 
-    // Full-screen immersive system bars; restore on exit
+    // Full-screen immersive system bars; restore cleanly on exit
     DisposableEffect(activity, view) {
         val window = activity?.window
         val controller = window?.let { WindowCompat.getInsetsController(it, view) }
@@ -271,10 +327,12 @@ fun FullScreenVideoPlayer(
         controller?.hide(WindowInsetsCompat.Type.systemBars())
         if (keepScreenOn) window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         onDispose {
-            controller?.show(WindowInsetsCompat.Type.systemBars())
-            if (keepScreenOn) window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            activity?.requestedOrientation = prevOrientation
-            window?.attributes = window?.attributes?.apply { screenBrightness = prevBrightness }
+            runCatching { controller?.show(WindowInsetsCompat.Type.systemBars()) }
+            if (keepScreenOn) runCatching { window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) }
+            runCatching { activity?.requestedOrientation = prevOrientation }
+            runCatching {
+                window?.attributes = window?.attributes?.apply { screenBrightness = prevBrightness }
+            }
         }
     }
 
@@ -288,10 +346,11 @@ fun FullScreenVideoPlayer(
                     } else false
                     isInPip = inPip
                     if (!backgroundPlayback && !inPip) {
-                        runCatching {
-                            if (mediaPlayerRef?.isPlaying == true) {
-                                mediaPlayerRef?.pause()
+                        controllerRef?.withPlayer { p ->
+                            if (p.isPlaying) {
+                                p.pause()
                                 isPlaying = false
+                                CrashDiagnosticsLogger.logPlayerEvent("exo_paused_on_lifecycle")
                             }
                         }
                     }
@@ -309,250 +368,233 @@ fun FullScreenVideoPlayer(
     }
 
     fun applySpeed(speed: Float) {
-        val mp = mediaPlayerRef ?: return
-        runCatching {
-            val clamped = speed.coerceIn(0.5f, 2.5f)
-            mp.playbackParams = mp.playbackParams.setSpeed(clamped)
+        val clamped = speed.coerceIn(0.5f, 2.5f)
+        controllerRef?.withPlayer { p ->
+            p.playbackParameters = PlaybackParameters(clamped)
         }
     }
 
-    fun releasePlayer() {
-        val mp = mediaPlayerRef
-        mediaPlayerRef = null
-        if (mp != null) {
-            runCatching { mp.setOnErrorListener(null) }
-            runCatching { mp.setOnPreparedListener(null) }
-            runCatching { mp.setOnCompletionListener(null) }
-            runCatching { mp.setOnInfoListener(null) }
-            runCatching { mp.setOnVideoSizeChangedListener(null) }
-            runCatching { mp.setDisplay(null) }
-            // Release off the main thread so Back navigation is instant and never ANRs/crashes.
-            Thread({
-                runCatching { mp.stop() }
-                runCatching { mp.reset() }
-                runCatching { mp.release() }
-            }, "breeze-mp-release").apply {
-                isDaemon = true
-                start()
+    fun releaseController(reason: String) {
+        val ctrl = controllerRef
+        controllerRef = null
+        ctrl?.release(reason)
+    }
+
+    fun dismissPlayer(source: String) {
+        if (!dismissGuard.compareAndSet(false, true)) return
+        CrashDiagnosticsLogger.logPlayerEvent("dismiss_requested", "source=$source")
+        releaseController("dismiss_$source")
+        onDismiss()
+    }
+
+    fun syncTracksAndPreserveSelection(ctrl: SafeExoPlayerController, tracks: Tracks) {
+        val mappedAudio = SubtitleEngine.mapAudioTracks(tracks)
+        val mappedSubs = SubtitleEngine.mapTextTracks(tracks)
+        val mappedVideo = SubtitleEngine.mapVideoQualities(tracks)
+        audioTracks = mappedAudio
+        subtitleTracks = mappedSubs
+        adaptiveQualities = mappedVideo
+        val subSig = mappedSubs.joinToString(",") {
+            "${it.formatBadge}:${it.normalizedLanguage}:${if (it.isSupported) "ok" else "no"}:${if (it.isSelected) "sel" else "off"}"
+        }
+        if (subSig.isNotEmpty()) {
+            CrashDiagnosticsLogger.logPlayerEvent(
+                "exo_sub_tracks",
+                "count=${mappedSubs.size} [$subSig]"
+            )
+        }
+
+        // Keep user's explicit subtitle selection or preferred language auto-selection enforced without resetting on audio/quality updates
+        val modeNow = subtitleSelectionMode
+        val shouldApply = when (modeNow) {
+            is SubtitleSelectionMode.Off -> {
+                mappedSubs.any { it.isSelected }
+            }
+            is SubtitleSelectionMode.Specific -> {
+                val activeSelected = mappedSubs.firstOrNull { it.isSelected }
+                activeSelected == null || (
+                    activeSelected.trackKey != modeNow.trackKey &&
+                        (modeNow.trackId.isNullOrBlank() || activeSelected.trackId != modeNow.trackId)
+                    )
+            }
+            is SubtitleSelectionMode.AutoPreferred -> {
+                autoSelectSubtitles && mappedSubs.any { it.isSupported } && mappedSubs.none { it.isSelected }
             }
         }
-    }
-
-    fun formatPlayerError(what: Int, extra: Int, url: String): String {
-        val isMkv = url.contains(".mkv", ignoreCase = true) || session.title.contains(".mkv", ignoreCase = true)
-        return when {
-            what == MediaPlayer.MEDIA_ERROR_SERVER_DIED ->
-                "Media service restarted during playback. Tap Retry to resume from ${formatDurationMs(currentPosMs)}."
-            extra == MediaPlayer.MEDIA_ERROR_IO ->
-                "Connection to the video server was interrupted (IO error). Tap Retry to resume, or open in an external player."
-            extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT ->
-                "The video server timed out while streaming. Tap Retry to resume."
-            extra == MediaPlayer.MEDIA_ERROR_MALFORMED ->
-                "The stream data couldn't be read properly. Tap Retry or try an external player."
-            extra == MediaPlayer.MEDIA_ERROR_UNSUPPORTED ->
-                if (isMkv) {
-                    "This MKV video uses a codec or audio track unsupported by Android's built-in player. Try an external player like VLC/MPV."
-                } else {
-                    "This video or audio codec isn't supported by Android's built-in player. Try opening in an external player."
-                }
-            else ->
-                if (isMkv) {
-                    "Playback stopped (code $what/$extra). Built-in player has limited MKV/multi-audio support — tap Retry to resume or open in an external player."
-                } else {
-                    "Playback stopped (code $what/$extra). Tap Retry to resume or try an external player."
-                }
+        if (shouldApply) {
+            ctrl.applySubtitleSelection(
+                mode = modeNow,
+                preferredLanguage = preferredSubtitleLanguage,
+                autoSelectEnabled = autoSelectSubtitles
+            )
+            // Refresh selected flags immediately from updated snapshot
+            subtitleTracks = SubtitleEngine.mapTextTracks(ctrl.currentTracksSnapshot())
         }
     }
 
-    fun refreshEmbeddedTracks(player: MediaPlayer) {
-        val (discoveredAudio, discoveredSubs) = discoverPlayerTracks(player)
-        if (discoveredAudio.isNotEmpty()) {
-            audioTracks = discoveredAudio
-            if (selectedAudioTrack < 0) selectedAudioTrack = discoveredAudio.first().index
-        }
-        if (discoveredSubs.isNotEmpty()) {
-            subtitleTracks = discoveredSubs
-        }
-    }
-
-    fun preparePlayer(holder: SurfaceHolder, targetUrl: String, seekToMs: Long) {
-        releasePlayer()
+    fun prepareExoPlayer(targetUrl: String, seekToMs: Long) {
+        if (dismissGuard.get()) return
+        releaseController("reprepare")
         isBuffering = true
         isPrepared = false
         errorMessage = null
+        activeCues = emptyList()
         audioTracks = emptyList()
         subtitleTracks = emptyList()
-        embeddedSubtitleText = null
-        detectedContainerSubtitles = emptyList()
-        selectedAudioTrack = -1
-        if (selectedSubtitleTrack != -2) selectedSubtitleTrack = -1
+        adaptiveQualities = emptyList()
 
         try {
-            val mp = MediaPlayer()
-            mediaPlayerRef = mp
-            mp.apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                        .build()
-                )
-                setDisplay(holder)
-                setScreenOnWhilePlaying(keepScreenOn)
-                isLooping = looping
-                val vol = if (mutedByDefault) 0f else 1f
-                setVolume(vol, vol)
-
-                val uri = Uri.parse(targetUrl)
-                val isHttp = targetUrl.startsWith("http://", true) || targetUrl.startsWith("https://", true)
-                if (isHttp && session.headers.isNotEmpty()) {
-                    setDataSource(context, uri, session.headers)
-                } else {
-                    setDataSource(context, uri)
-                }
-
-                setOnVideoSizeChangedListener { player, w, h ->
-                    if (mediaPlayerRef !== player) return@setOnVideoSizeChangedListener
-                    if (w > 0 && h > 0) {
-                        videoWidth = w
-                        videoHeight = h
-                    }
-                }
-                setOnInfoListener { player, what, _ ->
-                    if (mediaPlayerRef !== player) return@setOnInfoListener false
-                    when (what) {
-                        MediaPlayer.MEDIA_INFO_BUFFERING_START -> {
+            lateinit var ctrl: SafeExoPlayerController
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (controllerRef !== ctrl || ctrl.isReleased || dismissGuard.get()) return
+                    when (playbackState) {
+                        Player.STATE_BUFFERING -> {
                             isBuffering = true
-                            true
                         }
-                        MediaPlayer.MEDIA_INFO_BUFFERING_END,
-                        MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
+                        Player.STATE_READY -> {
                             isBuffering = false
-                            if (subtitleTracks.isEmpty() || audioTracks.isEmpty()) {
-                                refreshEmbeddedTracks(player)
-                            }
-                            true
+                            isPrepared = true
+                            preparedOnce = true
+                            autoRetryUsed = false
+                            val dur = ctrl.withPlayer { it.duration } ?: -1L
+                            if (dur > 0L) durationMs = dur.coerceAtLeast(durationMs)
+                            syncTracksAndPreserveSelection(ctrl, ctrl.currentTracksSnapshot())
                         }
-                        else -> false
+                        Player.STATE_ENDED -> {
+                            isBuffering = false
+                            if (!looping) {
+                                isPlaying = false
+                                controlsVisible = true
+                            }
+                        }
+                        Player.STATE_IDLE -> Unit
                     }
                 }
-                setOnTimedTextListener { player, text ->
-                    if (mediaPlayerRef !== player) return@setOnTimedTextListener
-                    embeddedSubtitleText = text?.text?.trim()?.takeIf { it.isNotEmpty() }
+
+                override fun onIsPlayingChanged(playing: Boolean) {
+                    if (controllerRef !== ctrl || ctrl.isReleased) return
+                    isPlaying = playing
                 }
-                setOnCompletionListener { player ->
-                    if (mediaPlayerRef !== player) return@setOnCompletionListener
-                    if (!looping) {
-                        isPlaying = false
-                        controlsVisible = true
+
+                override fun onVideoSizeChanged(size: VideoSize) {
+                    if (controllerRef !== ctrl || ctrl.isReleased) return
+                    if (size.width > 0 && size.height > 0) {
+                        videoWidth = size.width
+                        videoHeight = size.height
                     }
                 }
-                setOnErrorListener { player, what, extra ->
-                    if (mediaPlayerRef !== player) return@setOnErrorListener true
+
+                override fun onTracksChanged(tracks: Tracks) {
+                    if (controllerRef !== ctrl || ctrl.isReleased) return
+                    syncTracksAndPreserveSelection(ctrl, tracks)
+                }
+
+                override fun onCues(cueGroup: CueGroup) {
+                    if (controllerRef !== ctrl || ctrl.isReleased) return
+                    activeCues = cueGroup.cues
+                }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    if (controllerRef !== ctrl || ctrl.isReleased) return
                     CrashDiagnosticsLogger.logError(
                         "VideoPlayer",
-                        "MediaPlayer error what=$what extra=$extra url=${targetUrl.take(120)}"
+                        "ExoPlayer error code=${error.errorCodeName} msg=${error.message.orEmpty()}",
+                        error
                     )
-                    val isTransient = extra == MediaPlayer.MEDIA_ERROR_IO ||
-                        extra == MediaPlayer.MEDIA_ERROR_TIMED_OUT ||
-                        what == MediaPlayer.MEDIA_ERROR_SERVER_DIED
-                    if (isTransient && preparedOnce && !autoRetryUsed && currentPosMs > 0L) {
+                    val posNow = (ctrl.withPlayer { it.currentPosition } ?: currentPosMs).coerceAtLeast(0L)
+                    if (SafePlayerErrorClassifier.isTransientNetworkError(error.errorCode) &&
+                        preparedOnce &&
+                        !autoRetryUsed &&
+                        posNow > 0L
+                    ) {
                         autoRetryUsed = true
-                        pendingSeekMs = currentPosMs
+                        pendingSeekMs = posNow
                         reloadNonce++
-                        return@setOnErrorListener true
+                        return
                     }
                     isBuffering = false
                     isPlaying = false
-                    errorMessage = formatPlayerError(what, extra, targetUrl)
-                    true
+                    errorMessage = SafePlayerErrorClassifier.formatPlaybackError(
+                        error = error,
+                        currentPosMs = posNow,
+                        titleOrUrl = "${session.title} $targetUrl"
+                    )
                 }
-                setOnPreparedListener { player ->
-                    if (mediaPlayerRef !== player) return@setOnPreparedListener
-                    runCatching {
-                        isPrepared = true
-                        preparedOnce = true
-                        autoRetryUsed = false
-                        isBuffering = false
-                        val dur = runCatching { player.duration.toLong() }.getOrDefault(0L)
-                        durationMs = dur.coerceAtLeast(durationMs).coerceAtLeast(0L)
-                        val vw = runCatching { player.videoWidth }.getOrDefault(0)
-                        val vh = runCatching { player.videoHeight }.getOrDefault(0)
-                        if (vw > 0 && vh > 0) {
-                            videoWidth = vw
-                            videoHeight = vh
-                        }
-                        // Discover embedded audio and subtitle tracks
-                        refreshEmbeddedTracks(player)
-
-                        if (seekToMs > 0L) {
-                            runCatching { player.seekTo(seekToMs, MediaPlayer.SEEK_CLOSEST_SYNC) }
-                                .onFailure { runCatching { player.seekTo(seekToMs.toInt()) } }
-                            currentPosMs = seekToMs
-                        }
-                        if (autoPlay) {
-                            runCatching { player.start() }
-                                .onSuccess { isPlaying = true }
-                                .onFailure { err ->
-                                    CrashDiagnosticsLogger.logError("VideoPlayer", "start() failed", err)
-                                    isPlaying = false
-                                }
-                        }
-                        if (abs(baseSpeed - 1.0f) > 0.05f) {
-                            applySpeed(baseSpeed)
-                        }
-                    }.onFailure { err ->
-                        CrashDiagnosticsLogger.logError("VideoPlayer", "onPrepared handler failed", err)
-                        isBuffering = false
-                        errorMessage = "Couldn't finish loading video. Tap Retry or try an external player."
-                    }
-                }
-                prepareAsync()
             }
+
+            ctrl = SafeExoPlayerController(
+                context = context,
+                headers = session.headers,
+                preferredSubtitleLanguage = preferredSubtitleLanguage,
+                autoSelectSubtitles = autoSelectSubtitles,
+                keepScreenOn = keepScreenOn,
+                looping = looping,
+                mutedByDefault = mutedByDefault,
+                initialSpeed = baseSpeed,
+                listener = listener
+            )
+            controllerRef = ctrl
+            surfaceViewRef?.let { sv ->
+                if (sv.holder.surface?.isValid == true) {
+                    ctrl.attachSurfaceView(sv)
+                }
+            }
+            ctrl.prepareMedia(
+                videoUrl = targetUrl,
+                externalSubtitle = externalSubtitle,
+                seekToMs = seekToMs,
+                playWhenReady = autoPlay
+            )
         } catch (err: Throwable) {
-            CrashDiagnosticsLogger.logError("VideoPlayer", "preparePlayer failed for ${targetUrl.take(120)}", err)
-            releasePlayer()
+            CrashDiagnosticsLogger.logError("VideoPlayer", "prepareExoPlayer failed", err)
+            releaseController("prepare_exception")
             isBuffering = false
-            errorMessage = "Couldn't open video stream. Check the link or try an external player."
+            val errType = err.javaClass.simpleName.ifBlank { "Error" }
+            val errDetail = app.breeze.browser.data.DiagnosticLogFormatter.redact(
+                err.message.orEmpty().trim()
+            ).take(140)
+            errorMessage = if (errDetail.isNotBlank()) {
+                "Couldn't open video stream ($errType: $errDetail). Check the link or try an external player."
+            } else {
+                "Couldn't open video stream ($errType). Check the link or try an external player."
+            }
         }
     }
 
-    // Prepare only when URL or explicit reload changes — do NOT destroy & reset playback on rotation/resize!
+    // Prepare only when stream URL or explicit reload changes — rotation/resize reuses the live controller!
     LaunchedEffect(activeUrl, reloadNonce) {
-        while (surfaceHolderRef == null) {
-            delay(40L)
-        }
-        val holder = surfaceHolderRef ?: return@LaunchedEffect
-        preparePlayer(holder, activeUrl, pendingSeekMs)
+        prepareExoPlayer(activeUrl, pendingSeekMs)
     }
 
-    // Re-attach display surface cleanly on rotation/resize without restarting playback
-    LaunchedEffect(surfaceHolderRef) {
-        val mp = mediaPlayerRef ?: return@LaunchedEffect
-        runCatching { mp.setDisplay(surfaceHolderRef) }
+    // Re-attach SurfaceView cleanly after rotation without restarting playback
+    LaunchedEffect(surfaceViewRef) {
+        val sv = surfaceViewRef ?: return@LaunchedEffect
+        controllerRef?.attachSurfaceView(sv)
+    }
+
+    // Sync subtitle preference changes made live from the sheet
+    LaunchedEffect(preferredSubtitleLanguage, autoSelectSubtitles) {
+        val ctrl = controllerRef ?: return@LaunchedEffect
+        if (!ctrl.isReleased && subtitleSelectionMode is SubtitleSelectionMode.AutoPreferred) {
+            ctrl.applySubtitleSelection(
+                mode = SubtitleSelectionMode.AutoPreferred,
+                preferredLanguage = preferredSubtitleLanguage,
+                autoSelectEnabled = autoSelectSubtitles
+            )
+            subtitleTracks = SubtitleEngine.mapTextTracks(ctrl.currentTracksSnapshot())
+        }
     }
 
     DisposableEffect(Unit) {
-        onDispose { releasePlayer() }
-    }
-
-    // Retry embedded track discovery once rendering settles, and fallback to MediaExtractor scan
-    LaunchedEffect(activeUrl, isPrepared) {
-        if (!isPrepared) return@LaunchedEffect
-        delay(600L)
-        mediaPlayerRef?.let { mp ->
-            if (subtitleTracks.isEmpty() || audioTracks.isEmpty()) {
-                refreshEmbeddedTracks(mp)
-            }
-        }
-        if (subtitleTracks.isEmpty()) {
-            detectedContainerSubtitles = withContext(Dispatchers.IO) {
-                scanContainerSubtitleTracks(context, activeUrl, session.headers)
-            }
+        CrashDiagnosticsLogger.logPlayerEvent("screen_open", "title=${session.title.take(40)}")
+        onDispose {
+            CrashDiagnosticsLogger.logPlayerEvent("screen_dispose")
+            releaseController("dispose")
         }
     }
 
-    // Verify available quality streams only once prepared (avoids concurrent HTTP hits during stream startup)
+    // Verify alternate HTTP quality URLs only after stream is ready
     LaunchedEffect(activeUrl, session.qualityCandidates, isPrepared) {
         if (!isPrepared || isLoadingQualities) return@LaunchedEffect
         isLoadingQualities = true
@@ -567,14 +609,14 @@ fun FullScreenVideoPlayer(
 
     // Live position polling
     LaunchedEffect(isPrepared, isPlaying) {
-        while (isPrepared) {
-            val mp = mediaPlayerRef
-            if (mp != null) {
-                runCatching {
-                    currentPosMs = mp.currentPosition.toLong().coerceAtLeast(0L)
-                    if (durationMs <= 0L && mp.duration > 0) {
-                        durationMs = mp.duration.toLong()
-                    }
+        while (isPrepared && !dismissGuard.get()) {
+            val ctrl = controllerRef
+            if (ctrl != null && !ctrl.isReleased) {
+                ctrl.withPlayer { p ->
+                    val pos = p.currentPosition
+                    if (pos >= 0L) currentPosMs = pos
+                    val dur = p.duration
+                    if (dur > 0L && dur != durationMs) durationMs = dur
                 }
             }
             delay(250L)
@@ -589,7 +631,6 @@ fun FullScreenVideoPlayer(
         }
     }
 
-    // Clear transient gesture HUD pills
     LaunchedEffect(volumeHud) {
         if (volumeHud != null) {
             delay(900L)
@@ -610,29 +651,29 @@ fun FullScreenVideoPlayer(
     }
 
     fun seekBy(deltaMs: Long) {
-        val mp = mediaPlayerRef ?: return
+        val ctrl = controllerRef ?: return
+        if (!isPrepared || ctrl.isReleased) return
         val maxDur = durationMs.coerceAtLeast(0L)
         val next = (currentPosMs + deltaMs).coerceIn(0L, if (maxDur > 0L) maxDur else Long.MAX_VALUE)
-        runCatching {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                mp.seekTo(next, MediaPlayer.SEEK_CLOSEST_SYNC)
-            } else {
-                mp.seekTo(next.toInt())
-            }
+        ctrl.withPlayer { p ->
+            p.seekTo(next)
         }
         currentPosMs = next
         seekHudText = if (deltaMs > 0) "+${deltaMs / 1000}s" else "${deltaMs / 1000}s"
     }
 
     fun togglePlayPause() {
-        val mp = mediaPlayerRef ?: return
-        if (!isPrepared) return
-        if (mp.isPlaying) {
-            runCatching { mp.pause() }
-            isPlaying = false
-        } else {
-            runCatching { mp.start() }
-            isPlaying = true
+        val ctrl = controllerRef ?: return
+        if (!isPrepared || ctrl.isReleased) return
+        val currentlyPlaying = ctrl.withPlayer { it.isPlaying } ?: return
+        ctrl.withPlayer { p ->
+            if (currentlyPlaying) {
+                p.pause()
+                isPlaying = false
+            } else {
+                p.play()
+                isPlaying = true
+            }
         }
     }
 
@@ -662,21 +703,14 @@ fun FullScreenVideoPlayer(
         }
     }
 
-    val activeSubtitleText = remember(currentPosMs, externalSubtitles, embeddedSubtitleText, selectedSubtitleTrack) {
-        when {
-            selectedSubtitleTrack == -2 && externalSubtitles.isNotEmpty() -> {
-                externalSubtitles.firstOrNull { currentPosMs in it.startMs..it.endMs }?.text
-            }
-            selectedSubtitleTrack >= 0 -> embeddedSubtitleText
-            else -> null
-        }
-    }
+    val isSubtitlesActive = subtitleSelectionMode !is SubtitleSelectionMode.Off &&
+        (subtitleTracks.any { it.isSelected } || (subtitleSelectionMode is SubtitleSelectionMode.Specific && externalSubtitle != null))
 
     BackHandler {
         when {
             activeSheet != PlayerSheet.NONE -> activeSheet = PlayerSheet.NONE
             isLocked -> controlsVisible = !controlsVisible
-            else -> onDismiss()
+            else -> dismissPlayer("system_back")
         }
     }
 
@@ -720,6 +754,7 @@ fun FullScreenVideoPlayer(
             with(density) { pxH.toDp() }
         }
 
+        // Video surface layer
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -732,15 +767,20 @@ fun FullScreenVideoPlayer(
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
+                        val sv = this
                         holder.addCallback(object : SurfaceHolder.Callback {
                             override fun surfaceCreated(holder: SurfaceHolder) {
-                                surfaceHolderRef = holder
+                                CrashDiagnosticsLogger.logPlayerEvent("exo_surface_created")
+                                surfaceViewRef = sv
+                                controllerRef?.attachSurfaceView(sv)
                             }
                             override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
-                                surfaceHolderRef = holder
+                                surfaceViewRef = sv
+                                controllerRef?.attachSurfaceView(sv)
                             }
                             override fun surfaceDestroyed(holder: SurfaceHolder) {
-                                if (surfaceHolderRef == holder) surfaceHolderRef = null
+                                controllerRef?.detachSurfaceView(sv)
+                                if (surfaceViewRef === sv) surfaceViewRef = null
                             }
                         })
                     }
@@ -749,8 +789,7 @@ fun FullScreenVideoPlayer(
             )
         }
 
-        // Gesture layer: pinch-to-zoom (no dragging), double-tap ±10s, long-press 2x speed,
-        // left vertical drag = brightness, right vertical drag = volume
+        // Gesture layer: pinch-to-zoom, double-tap ±10s, long-press 2x speed, left brightness / right volume
         Box(
             modifier = Modifier
                 .fillMaxSize()
@@ -820,7 +859,6 @@ fun FullScreenVideoPlayer(
                                 }
                                 brightnessHud = dragBrightnessFloat
                             } else {
-                                // Smooth float accumulation eliminates integer truncation stalling
                                 val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
                                 dragVolumeFloat = (dragVolumeFloat + delta).coerceIn(0f, 1f)
                                 val targetInt = (dragVolumeFloat * maxVol).roundToInt().coerceIn(0, maxVol)
@@ -835,23 +873,39 @@ fun FullScreenVideoPlayer(
                 }
         )
 
-        // External subtitle overlay
-        activeSubtitleText?.let { subText ->
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = Color.Black.copy(alpha = 0.68f),
+        // Media3 SubtitleView layer: rendered ABOVE video surface and BELOW player controls,
+        // dynamically padded above bottom controls so UI never occludes captions.
+        if (subtitleSelectionMode !is SubtitleSelectionMode.Off) {
+            AndroidView(
+                factory = { ctx ->
+                    SubtitleView(ctx).apply {
+                        setApplyEmbeddedStyles(true)
+                        setApplyEmbeddedFontSizes(true)
+                        setFractionalTextSize(SubtitleView.DEFAULT_TEXT_SIZE_FRACTION)
+                        setStyle(
+                            CaptionStyleCompat(
+                                android.graphics.Color.WHITE,
+                                android.graphics.Color.argb(172, 0, 0, 0),
+                                android.graphics.Color.TRANSPARENT,
+                                CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                android.graphics.Color.BLACK,
+                                null
+                            )
+                        )
+                    }
+                },
+                update = { subView ->
+                    subView.setCues(if (subtitleSelectionMode is SubtitleSelectionMode.Off) emptyList() else activeCues)
+                },
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = if (controlsVisible && !isLocked && !isInPip) 110.dp else 28.dp, start = 24.dp, end = 24.dp)
-            ) {
-                Text(
-                    text = subText,
-                    color = Color.White,
-                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                    textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
+                    .fillMaxSize()
+                    .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
+                    .padding(
+                        start = 18.dp,
+                        end = 18.dp,
+                        bottom = if (controlsVisible && !isLocked && !isInPip) 114.dp else 22.dp
+                    )
+            )
         }
 
         // Loading / Error indicator
@@ -952,7 +1006,7 @@ fun FullScreenVideoPlayer(
             }
         }
 
-        // Brightness HUD (opposite side of left swipe -> shown on RIGHT)
+        // Brightness HUD
         brightnessHud?.let { level ->
             VerticalGestureHud(
                 label = "Brightness",
@@ -964,7 +1018,7 @@ fun FullScreenVideoPlayer(
             )
         }
 
-        // Volume HUD (opposite side of right swipe -> shown on LEFT)
+        // Volume HUD
         volumeHud?.let { level ->
             VerticalGestureHud(
                 label = "Volume",
@@ -976,7 +1030,7 @@ fun FullScreenVideoPlayer(
             )
         }
 
-        // Locked overlay: only an unlock pill
+        // Locked overlay
         if (isLocked && controlsVisible && !isInPip) {
             Surface(
                 shape = CircleShape,
@@ -1020,7 +1074,7 @@ fun FullScreenVideoPlayer(
                     )
                     .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
             ) {
-                // Top bar: Back, Title | Right side: Audio Track, Subtitle, Quality, MoreVert
+                // Top bar
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -1028,7 +1082,7 @@ fun FullScreenVideoPlayer(
                         .padding(horizontal = 8.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(onClick = onDismiss) {
+                    IconButton(onClick = { dismissPlayer("top_back_arrow") }) {
                         Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Exit player", tint = Color.White)
                     }
                     Text(
@@ -1039,7 +1093,6 @@ fun FullScreenVideoPlayer(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
                     )
-                    // Top-right requested icons: Audio Track, Subtitle, Quality (+ MoreVert)
                     IconButton(onClick = { activeSheet = PlayerSheet.AUDIO }) {
                         Icon(
                             imageVector = PlayerIcons.Audiotrack,
@@ -1051,14 +1104,16 @@ fun FullScreenVideoPlayer(
                         Icon(
                             imageVector = PlayerIcons.ClosedCaption,
                             contentDescription = "Subtitles",
-                            tint = if (selectedSubtitleTrack != -1) MaterialTheme.colorScheme.primary else Color.White
+                            tint = if (isSubtitlesActive) MaterialTheme.colorScheme.primary else Color.White
                         )
                     }
                     IconButton(onClick = { activeSheet = PlayerSheet.QUALITY }) {
                         Icon(
                             imageVector = PlayerIcons.HighQuality,
                             contentDescription = "Video quality",
-                            tint = if (verifiedQualities.size > 1) MaterialTheme.colorScheme.primary else Color.White
+                            tint = if (verifiedQualities.size > 1 || adaptiveQualities.size > 1) {
+                                MaterialTheme.colorScheme.primary
+                            } else Color.White
                         )
                     }
                     IconButton(onClick = { activeSheet = PlayerSheet.OPTIONS }) {
@@ -1066,7 +1121,7 @@ fun FullScreenVideoPlayer(
                     }
                 }
 
-                // Center controls: Fast Rewind | Play/Pause | Fast Forward
+                // Center controls
                 if (errorMessage == null) {
                     Row(
                         modifier = Modifier.align(Alignment.Center),
@@ -1135,7 +1190,7 @@ fun FullScreenVideoPlayer(
                     }
                 }
 
-                // Bottom area: Wavy Seekbar + times + left-aligned icon controls (Zoom, Rotate, PiP, Lock, Background Playback)
+                // Bottom seekbar & tool icons
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
@@ -1159,13 +1214,7 @@ fun FullScreenVideoPlayer(
                             onSeek = { frac ->
                                 if (durationMs > 0L) {
                                     val target = (frac * durationMs).toLong().coerceIn(0L, durationMs)
-                                    runCatching {
-                                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                            mediaPlayerRef?.seekTo(target, MediaPlayer.SEEK_CLOSEST_SYNC)
-                                        } else {
-                                            mediaPlayerRef?.seekTo(target.toInt())
-                                        }
-                                    }
+                                    controllerRef?.withPlayer { p -> p.seekTo(target) }
                                     currentPosMs = target
                                 }
                             },
@@ -1180,7 +1229,6 @@ fun FullScreenVideoPlayer(
                         )
                     }
 
-                    // Below seek bar, left side: Zoom, Rotate, PiP, Lock, Background Playback
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.Start),
@@ -1257,7 +1305,7 @@ fun FullScreenVideoPlayer(
         }
     }
 
-    // Quality picker (verified variants only)
+    // Quality picker (Adaptive ABR stream variants + verified candidate URLs)
     if (activeSheet == PlayerSheet.QUALITY) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
@@ -1270,13 +1318,60 @@ fun FullScreenVideoPlayer(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (verifiedQualities.isEmpty()) {
+                    if (adaptiveQualities.size > 1) {
                         Text(
-                            text = if (isLoadingQualities) "Verifying available qualities…" else "Only the current stream is verified for this video.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            text = "Adaptive Stream Qualities",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary
                         )
-                    } else {
+                        val anyOverride = controllerRef?.withPlayer {
+                            it.trackSelectionParameters.overrides.keys.any { g -> g.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+                        } == true
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (!anyOverride) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .clickable {
+                                    controllerRef?.applyVideoQualityVariant(null)
+                                    trackSwitchFeedback = "Quality: Auto"
+                                    activeSheet = PlayerSheet.NONE
+                                }
+                        ) {
+                            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Auto (Adaptive)", modifier = Modifier.weight(1f))
+                                if (!anyOverride) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                            }
+                        }
+                        adaptiveQualities.forEach { variant ->
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (variant.isSelected && anyOverride) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable {
+                                        controllerRef?.applyVideoQualityVariant(variant)
+                                        trackSwitchFeedback = "Quality: ${variant.label}"
+                                        activeSheet = PlayerSheet.NONE
+                                    }
+                            ) {
+                                Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    Text(variant.label, modifier = Modifier.weight(1f))
+                                    if (variant.isSelected && anyOverride) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                }
+                            }
+                        }
+                    }
+
+                    if (verifiedQualities.isNotEmpty()) {
+                        Text(
+                            text = "Alternate Stream Sources",
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(top = if (adaptiveQualities.size > 1) 6.dp else 0.dp)
+                        )
                         verifiedQualities.forEach { q ->
                             val selected = q.url == activeUrl
                             Surface(
@@ -1309,6 +1404,12 @@ fun FullScreenVideoPlayer(
                                 }
                             }
                         }
+                    } else if (adaptiveQualities.size <= 1) {
+                        Text(
+                            text = if (isLoadingQualities) "Verifying available qualities…" else "Only the current stream is verified for this video.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             },
@@ -1316,7 +1417,7 @@ fun FullScreenVideoPlayer(
         )
     }
 
-    // Audio Track picker
+    // Audio Track picker (Media3 multi-audio; switching preserves active subtitle selection!)
     if (activeSheet == PlayerSheet.AUDIO) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
@@ -1331,39 +1432,26 @@ fun FullScreenVideoPlayer(
                 ) {
                     if (audioTracks.isEmpty()) {
                         Text(
-                            "No alternate audio tracks detected in this stream. Note: Android's built-in MediaPlayer supports multi-audio mainly in local MP4/MKV containers and may not expose separate HLS/DASH audio tracks.",
+                            "No alternate audio tracks detected in this stream.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     } else {
                         audioTracks.forEach { track ->
-                            val selected = selectedAudioTrack == track.index
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
-                                color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                                color = if (track.isSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable {
-                                        val mp = mediaPlayerRef
-                                        if (mp == null || !isPrepared) {
+                                    .clickable(enabled = track.isSupported) {
+                                        val ctrl = controllerRef
+                                        if (ctrl == null || !isPrepared || ctrl.isReleased) {
                                             trackSwitchFeedback = "Player not ready to switch audio track"
                                         } else {
-                                            val savedPos = runCatching { mp.currentPosition }.getOrDefault(currentPosMs.toInt())
-                                            val ok = runCatching { mp.selectTrack(track.index) }.isSuccess
-                                            if (ok) {
-                                                selectedAudioTrack = track.index
-                                                runCatching {
-                                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                                                        mp.seekTo(savedPos.toLong(), MediaPlayer.SEEK_CLOSEST_SYNC)
-                                                    } else {
-                                                        mp.seekTo(savedPos)
-                                                    }
-                                                }
-                                                trackSwitchFeedback = "Audio: ${track.label}"
-                                            } else {
-                                                trackSwitchFeedback = "Codec doesn't support switching to ${track.label}"
-                                            }
+                                            ctrl.applyAudioTrackSelection(track.groupIndex, track.trackIndex)
+                                            audioTracks = SubtitleEngine.mapAudioTracks(ctrl.currentTracksSnapshot())
+                                            trackSwitchFeedback = "Audio: ${track.label}"
                                         }
                                         activeSheet = PlayerSheet.NONE
                                     }
@@ -1372,8 +1460,17 @@ fun FullScreenVideoPlayer(
                                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(track.label, modifier = Modifier.weight(1f))
-                                    if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(track.label)
+                                        if (!track.isSupported) {
+                                            Text(
+                                                "Audio codec unsupported on this device",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                    if (track.isSelected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                                 }
                             }
                         }
@@ -1384,11 +1481,11 @@ fun FullScreenVideoPlayer(
         )
     }
 
-    // Subtitle picker (embedded + external .srt/.vtt)
+    // Subtitle picker (Embedded VTT/SRT/ASS/TTML/CEA-608/708 + Local/URL External only)
     if (activeSheet == PlayerSheet.SUBTITLE) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
-            modifier = Modifier.widthIn(max = 420.dp),
+            modifier = Modifier.widthIn(max = 440.dp),
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
             title = { Text("Subtitles") },
@@ -1397,115 +1494,124 @@ fun FullScreenVideoPlayer(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
+                    // Off
+                    val isOffSelected = subtitleSelectionMode is SubtitleSelectionMode.Off
                     Surface(
                         shape = RoundedCornerShape(14.dp),
-                        color = if (selectedSubtitleTrack == -1) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                        color = if (isOffSelected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
                             .clickable {
-                                if (selectedSubtitleTrack >= 0) runCatching { mediaPlayerRef?.deselectTrack(selectedSubtitleTrack) }
-                                embeddedSubtitleText = null
-                                selectedSubtitleTrack = -1
+                                subtitleSelectionMode = SubtitleSelectionMode.Off
+                                activeCues = emptyList()
+                                controllerRef?.applySubtitleSelection(
+                                    mode = SubtitleSelectionMode.Off,
+                                    preferredLanguage = preferredSubtitleLanguage,
+                                    autoSelectEnabled = autoSelectSubtitles
+                                )
+                                controllerRef?.let {
+                                    subtitleTracks = SubtitleEngine.mapTextTracks(it.currentTracksSnapshot())
+                                }
+                                trackSwitchFeedback = "Subtitles off"
                                 activeSheet = PlayerSheet.NONE
                             }
                     ) {
                         Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
                             Text("Off", modifier = Modifier.weight(1f))
-                            if (selectedSubtitleTrack == -1) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                            if (isOffSelected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                         }
                     }
-                    subtitleTracks.forEach { track ->
-                        val selected = selectedSubtitleTrack == track.index
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    embeddedSubtitleText = null
-                                    runCatching { mediaPlayerRef?.selectTrack(track.index) }
-                                    selectedSubtitleTrack = track.index
-                                    activeSheet = PlayerSheet.NONE
-                                }
-                        ) {
-                            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(track.label, modifier = Modifier.weight(1f))
-                                if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
-                            }
-                        }
-                    }
-                    if (subtitleTracks.isEmpty() && detectedContainerSubtitles.isNotEmpty()) {
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "Embedded tracks detected in file:",
-                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                                detectedContainerSubtitles.forEach { desc ->
-                                    Text(
-                                        text = "• $desc",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                                Text(
-                                    text = "This format can't be rendered directly by the built-in decoder. Load a .srt/.vtt file below or open in an external player.",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    } else if (subtitleTracks.isEmpty() && externalSubtitleName == null) {
+
+                    if (subtitleTracks.isEmpty()) {
                         Text(
-                            text = "No embedded subtitles detected",
+                            text = "No embedded subtitles detected in this video.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
                         )
-                    }
-                    externalSubtitleName?.let { name ->
-                        val selected = selectedSubtitleTrack == -2
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = if (selected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(14.dp))
-                                .clickable {
-                                    embeddedSubtitleText = null
-                                    selectedSubtitleTrack = -2
-                                    activeSheet = PlayerSheet.NONE
+                    } else {
+                        subtitleTracks.forEach { track ->
+                            val selected = !isOffSelected && track.isSelected
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = when {
+                                    selected -> MaterialTheme.colorScheme.primaryContainer
+                                    !track.isSupported -> MaterialTheme.colorScheme.surfaceContainerLow
+                                    else -> MaterialTheme.colorScheme.surfaceContainer
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .clickable(enabled = track.isSupported) {
+                                        val mode = SubtitleSelectionMode.Specific(
+                                            trackKey = track.trackKey,
+                                            trackId = track.trackId,
+                                            language = track.language,
+                                            mimeType = track.mimeType,
+                                            isExternal = track.isExternal
+                                        )
+                                        subtitleSelectionMode = mode
+                                        controllerRef?.applySubtitleSelection(
+                                            mode = mode,
+                                            preferredLanguage = preferredSubtitleLanguage,
+                                            autoSelectEnabled = autoSelectSubtitles
+                                        )
+                                        controllerRef?.let {
+                                            subtitleTracks = SubtitleEngine.mapTextTracks(it.currentTracksSnapshot())
+                                        }
+                                        trackSwitchFeedback = "Subtitle: ${track.label}"
+                                        activeSheet = PlayerSheet.NONE
+                                    }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = track.label,
+                                            color = if (track.isSupported) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        track.supportNote?.let { note ->
+                                            Text(
+                                                text = note,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.error
+                                            )
+                                        }
+                                    }
+                                    if (selected) {
+                                        Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
+                                    }
                                 }
-                        ) {
-                            Row(Modifier.padding(horizontal = 14.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Text(name, modifier = Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                if (selected) Icon(Icons.Rounded.Check, null, tint = MaterialTheme.colorScheme.primary)
                             }
                         }
                     }
+
                     Text(
-                        text = "Add External Subtitle",
+                        text = "Add External Subtitle (.srt / .vtt / .ass / .ttml)",
                         style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(top = 6.dp)
                     )
                     TextButton(
                         onClick = {
-                            subtitlePicker.launch(arrayOf("text/*", "application/x-subrip", "*/*"))
+                            subtitleLoadError = null
+                            subtitlePicker.launch(
+                                arrayOf(
+                                    "text/*",
+                                    "application/x-subrip",
+                                    "application/ttml+xml",
+                                    "*/*"
+                                )
+                            )
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
-                        Text("Pick local .srt / .vtt file")
+                        Text("Pick local subtitle file")
                     }
                     OutlinedTextField(
                         value = subtitleUrlInput,
@@ -1513,7 +1619,7 @@ fun FullScreenVideoPlayer(
                             subtitleUrlInput = it
                             subtitleLoadError = null
                         },
-                        label = { Text("Subtitle URL (.srt / .vtt)") },
+                        label = { Text("Subtitle URL (.srt / .vtt / .ass / .ttml)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -1521,38 +1627,62 @@ fun FullScreenVideoPlayer(
                         Text(err, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error)
                     }
                     TextButton(
-                        enabled = subtitleUrlInput.trim().startsWith("http") && !isLoadingSubUrl,
+                        enabled = subtitleUrlInput.trim().startsWith("http", ignoreCase = true) && !isLoadingSubUrl,
                         onClick = {
                             val url = subtitleUrlInput.trim()
                             isLoadingSubUrl = true
                             subtitleLoadError = null
                             scope.launch {
-                                val text = withContext(Dispatchers.IO) {
-                                    runCatching {
-                                        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
-                                            connectTimeout = 5000
-                                            readTimeout = 5000
-                                        }
-                                        try {
-                                            if (conn.responseCode in 200..299) {
-                                                conn.inputStream.bufferedReader().use { it.readText() }
-                                            } else ""
-                                        } finally {
-                                            conn.disconnect()
-                                        }
-                                    }.getOrDefault("")
+                                val res = withContext(Dispatchers.IO) {
+                                    SubtitleEngine.fetchRemoteSubtitlePayload(
+                                        url = url,
+                                        headers = session.headers
+                                    ).map { fetched ->
+                                        val cachedFile = SubtitleEngine.persistExternalSubtitleToCache(
+                                            cacheDir = context.cacheDir,
+                                            fileNameHint = fetched.displayName,
+                                            content = fetched.content,
+                                            format = fetched.format
+                                        )
+                                        val seq = ++externalAttachNonce
+                                        ExternalSubtitleDescriptor(
+                                            cacheFilePath = cachedFile.absolutePath,
+                                            displayName = fetched.displayName,
+                                            mimeType = fetched.format.mimeType,
+                                            formatBadge = fetched.format.badge,
+                                            language = preferredSubtitleLanguage.ifBlank { "und" },
+                                            trackId = "${SubtitleEngine.EXTERNAL_TRACK_ID_PREFIX}$seq"
+                                        )
+                                    }
                                 }
                                 isLoadingSubUrl = false
-                                val parsed = parseSubtitles(text)
-                                if (parsed.isNotEmpty()) {
-                                    externalSubtitles = parsed
-                                    externalSubtitleName = url.substringAfterLast('/').substringBefore('?').ifBlank { "URL subtitle" }
-                                    selectedSubtitleTrack = -2
+                                res.onSuccess { desc ->
+                                    externalSubtitle = desc
+                                    val mode = SubtitleSelectionMode.Specific(
+                                        trackKey = "ext:${desc.trackId}",
+                                        trackId = desc.trackId,
+                                        language = desc.language,
+                                        mimeType = desc.mimeType,
+                                        isExternal = true
+                                    )
+                                    subtitleSelectionMode = mode
+                                    val ctrl = controllerRef
+                                    if (ctrl != null && !ctrl.isReleased) {
+                                        val resumePos = ctrl.withPlayer { it.currentPosition } ?: currentPosMs
+                                        val shouldPlay = ctrl.withPlayer { it.playWhenReady } ?: isPlaying
+                                        ctrl.updateSubtitleConfigurationInPlace(
+                                            videoUrl = activeUrl,
+                                            externalSubtitle = desc,
+                                            preservePositionMs = resumePos,
+                                            preservePlayWhenReady = shouldPlay
+                                        )
+                                    }
                                     subtitleUrlInput = ""
                                     activeSheet = PlayerSheet.NONE
-                                    trackSwitchFeedback = "Loaded ${parsed.size} subtitle cues"
-                                } else {
-                                    subtitleLoadError = "Could not parse .srt/.vtt cues from URL"
+                                    trackSwitchFeedback = "Loaded ${desc.formatBadge}: ${desc.displayName}"
+                                }.onFailure { err ->
+                                    subtitleLoadError = err.message ?: "Could not load subtitle URL"
+                                    CrashDiagnosticsLogger.logError("VideoPlayer", "Remote subtitle load failed", err)
                                 }
                             }
                         },
@@ -1566,7 +1696,7 @@ fun FullScreenVideoPlayer(
         )
     }
 
-    // More options (Background Playback, Speed, Reset Pinch Zoom, External Player)
+    // Player Options
     if (activeSheet == PlayerSheet.OPTIONS) {
         AlertDialog(
             onDismissRequest = { activeSheet = PlayerSheet.NONE },
@@ -1653,6 +1783,21 @@ fun FullScreenVideoPlayer(
     }
 }
 
+private fun resolveOpenableDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val name = cursor.getString(idx).orEmpty().trim()
+                    if (name.isNotEmpty()) return name
+                }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "subtitle.srt" } ?: "subtitle.srt"
+}
+
 @Composable
 private fun WavySeekbar(
     progress: Float,
@@ -1693,7 +1838,6 @@ private fun WavySeekbar(
         val thumbX = (size.width * progress).coerceIn(0f, size.width)
         val strokeW = 3.5.dp.toPx()
 
-        // Remaining flat track
         drawLine(
             color = trackColor,
             start = Offset(thumbX, cy),
@@ -1702,7 +1846,6 @@ private fun WavySeekbar(
             cap = StrokeCap.Round
         )
 
-        // Played wavy track (animated Material 3 sine wave while playing, flat when paused)
         if (thumbX > 1f) {
             val amp = if (isPlaying) 3.2.dp.toPx() else 0f
             val wavelength = 28.dp.toPx()
@@ -1724,7 +1867,6 @@ private fun WavySeekbar(
             )
         }
 
-        // Thumb circle
         drawCircle(
             color = activeColor,
             radius = 7.dp.toPx(),
@@ -1780,28 +1922,6 @@ private fun VerticalGestureHud(
     }
 }
 
-@Composable
-private fun PlayerBottomChip(
-    label: String,
-    onClick: () -> Unit
-) {
-    Surface(
-        shape = CircleShape,
-        color = Color.White.copy(alpha = 0.14f),
-        modifier = Modifier
-            .clip(CircleShape)
-            .clickable(onClick = onClick)
-    ) {
-        Text(
-            text = label,
-            color = Color.White,
-            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium, fontSize = 11.sp),
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp)
-        )
-    }
-}
-
 private fun formatDurationMs(ms: Long): String {
     if (ms <= 0L) return "0:00"
     val totalSec = ms / 1000L
@@ -1810,36 +1930,6 @@ private fun formatDurationMs(ms: Long): String {
     val s = totalSec % 60L
     return if (h > 0L) String.format("%d:%02d:%02d", h, m, s)
     else String.format("%d:%02d", m, s)
-}
-
-private fun parseSubtitles(raw: String): List<SubtitleCue> {
-    val normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
-    val blocks = normalized.split(Regex("""\n\n+"""))
-    val timeRegex = Regex("""(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})\s*-->\s*(\d{1,2}:)?(\d{2}):(\d{2})[.,](\d{3})""")
-    return buildList {
-        for (block in blocks) {
-            val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
-            val timeIdx = lines.indexOfFirst { timeRegex.containsMatchIn(it) }
-            if (timeIdx < 0) continue
-            val m = timeRegex.find(lines[timeIdx]) ?: continue
-            val startMs = toMs(m.groupValues[1], m.groupValues[2], m.groupValues[3], m.groupValues[4])
-            val endMs = toMs(m.groupValues[5], m.groupValues[6], m.groupValues[7], m.groupValues[8])
-            val text = lines.drop(timeIdx + 1).joinToString("\n")
-                .replace(Regex("""<[^>]+>"""), "")
-                .trim()
-            if (text.isNotEmpty() && endMs > startMs) {
-                add(SubtitleCue(startMs, endMs, text))
-            }
-        }
-    }
-}
-
-private fun toMs(hRaw: String, mRaw: String, sRaw: String, msRaw: String): Long {
-    val h = hRaw.removeSuffix(":").toLongOrNull() ?: 0L
-    val m = mRaw.toLongOrNull() ?: 0L
-    val s = sRaw.toLongOrNull() ?: 0L
-    val ms = msRaw.toLongOrNull() ?: 0L
-    return (h * 3600L + m * 60L + s) * 1000L + ms
 }
 
 private object PlayerIcons {
@@ -1965,92 +2055,3 @@ private object PlayerIcons {
         }.build()
     }
 }
-
-private fun isSubtitleMime(mime: String?): Boolean {
-    val m = mime?.lowercase().orEmpty()
-    if (m.isBlank()) return false
-    return m.startsWith("text/") ||
-        m.contains("subrip") ||
-        m.contains("ssa") ||
-        m.contains("ass") ||
-        m.contains("vtt") ||
-        m.contains("cea-608") ||
-        m.contains("cea-708") ||
-        m.contains("dvb") ||
-        m.contains("pgs") ||
-        m.contains("tx3g") ||
-        m.contains("ttml") ||
-        m.contains("subtitle")
-}
-
-private fun discoverPlayerTracks(player: MediaPlayer): Pair<List<VideoTrackOption>, List<VideoTrackOption>> {
-    val discoveredAudio = mutableListOf<VideoTrackOption>()
-    val discoveredSubs = mutableListOf<VideoTrackOption>()
-    runCatching {
-        val tracks = player.trackInfo
-        tracks.forEachIndexed { idx, info ->
-            val lang = info.language.orEmpty().ifBlank { "und" }
-            val mime = runCatching { info.format?.getString(MediaFormat.KEY_MIME) }.getOrNull()
-            when {
-                info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_AUDIO ||
-                    mime?.startsWith("audio/", ignoreCase = true) == true -> {
-                    discoveredAudio.add(
-                        VideoTrackOption(
-                            index = idx,
-                            label = "Audio ${discoveredAudio.size + 1} (${lang.uppercase()})",
-                            language = lang
-                        )
-                    )
-                }
-                info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_TIMEDTEXT ||
-                    info.trackType == MediaPlayer.TrackInfo.MEDIA_TRACK_TYPE_SUBTITLE ||
-                    isSubtitleMime(mime) -> {
-                    val mimeTag = mime?.substringAfter('/')?.uppercase()?.takeIf { it.isNotBlank() }
-                    val suffix = if (mimeTag != null) " • $mimeTag" else ""
-                    discoveredSubs.add(
-                        VideoTrackOption(
-                            index = idx,
-                            label = "Subtitle ${discoveredSubs.size + 1} (${lang.uppercase()})$suffix",
-                            language = lang
-                        )
-                    )
-                }
-            }
-        }
-    }
-    return discoveredAudio to discoveredSubs
-}
-
-private fun scanContainerSubtitleTracks(
-    context: Context,
-    url: String,
-    headers: Map<String, String>
-): List<String> {
-    val extractor = MediaExtractor()
-    return try {
-        val uri = Uri.parse(url)
-        val isHttp = url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true)
-        if (isHttp && headers.isNotEmpty()) {
-            extractor.setDataSource(context, uri, headers)
-        } else {
-            extractor.setDataSource(context, uri, null)
-        }
-        val results = mutableListOf<String>()
-        for (i in 0 until extractor.trackCount) {
-            val fmt = runCatching { extractor.getTrackFormat(i) }.getOrNull() ?: continue
-            val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
-            if (isSubtitleMime(mime)) {
-                val lang = runCatching { fmt.getString(MediaFormat.KEY_LANGUAGE) }.getOrNull().orEmpty().ifBlank { "und" }
-                val codec = mime.substringAfter('/').uppercase()
-                results.add("Subtitle ${results.size + 1} (${lang.uppercase()} • $codec)")
-            }
-        }
-        results
-    } catch (_: Throwable) {
-        emptyList()
-    } finally {
-        runCatching { extractor.release() }
-    }
-}
-
-

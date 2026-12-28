@@ -1334,7 +1334,13 @@ private fun SettingsSubScreen(
     ) { uri: Uri? ->
         if (uri != null) {
             try {
-                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
+                    app.breeze.browser.data.BoundedStreamReader.readText(it, maxChars = 10 * 1024 * 1024, truncateIfExceeded = false)
+                }
+                if (raw == null) {
+                    Toast.makeText(context, "Backup file is too large (max 10 MB)", Toast.LENGTH_SHORT).show()
+                    return@rememberLauncherForActivityResult
+                }
                 val found = onInspectBackupCategories(raw)
                 if (found == null) {
                     Toast.makeText(context, "Invalid backup file format", Toast.LENGTH_SHORT).show()
@@ -1764,6 +1770,47 @@ private fun SettingsSubScreen(
                                 onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(videoKeepScreenOn = it)) },
                                 showDivider = true
                             )
+                            SettingsSwitchRow(
+                                title = "Default subtitle auto-select",
+                                subtitle = "Automatically enable embedded subtitles matching your default language",
+                                checked = extraSettings.autoSelectSubtitles,
+                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(autoSelectSubtitles = it)) },
+                                showDivider = true
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text("Default subtitle language", style = MaterialTheme.typography.bodyLarge)
+                                val subLanguages = listOf(
+                                    "en" to "English",
+                                    "hi" to "Hindi",
+                                    "es" to "Spanish",
+                                    "fr" to "French",
+                                    "de" to "German",
+                                    "ja" to "Japanese",
+                                    "ar" to "Arabic"
+                                )
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    subLanguages.forEach { (code, lbl) ->
+                                        FilterChip(
+                                            selected = extraSettings.preferredSubtitleLanguage.equals(code, ignoreCase = true),
+                                            onClick = { onUpdateExtraSettings(extraSettings.copy(preferredSubtitleLanguage = code)) },
+                                            label = { Text(lbl) },
+                                            shape = CircleShape
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(
+                                modifier = Modifier.padding(horizontal = 16.dp),
+                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                            )
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2180,8 +2227,8 @@ private fun SettingsSubScreen(
                                         modifier = Modifier.padding(horizontal = 16.dp)
                                     )
                                     SettingsSwitchRow(
-                                        title = "Force Dark for web pages",
-                                        subtitle = "Darken light websites automatically",
+                                        title = "Night mode for websites",
+                                        subtitle = "Shift unsupported light websites into Night mode (separate from Dark mode)",
                                         checked = forceDarkWeb,
                                         onCheckedChange = onToggleForceDarkWeb,
                                         showDivider = false
@@ -2638,7 +2685,7 @@ private fun SettingsSubScreen(
                                 }
                             }
                             item {
-                                SettingsGroup("Side Window Options (19)") {
+                                SettingsGroup("Side Window Options (${SideWindowOption.entries.size})") {
                                     SideWindowOption.entries.forEachIndexed { idx, opt ->
                                         val isVisible = opt !in sideWindowCustomization.hiddenOptions
                                         SettingsSwitchRow(
@@ -4198,13 +4245,15 @@ private fun SettingsSubScreen(
                                 showDivider = true,
                                 onClick = onOpenSavedPages
                             )
-                            SettingsSwitchRow(
-                                title = "WebView remote debugging",
-                                subtitle = "Inspect tabs from chrome://inspect",
-                                checked = extraSettings.webDebuggingEnabled,
-                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(webDebuggingEnabled = it)) },
-                                showDivider = true
-                            )
+                            if (app.breeze.browser.data.CrashDiagnosticsLogger.isDebugBuild(context)) {
+                                SettingsSwitchRow(
+                                    title = "WebView remote debugging",
+                                    subtitle = "Inspect tabs from chrome://inspect (debug builds only)",
+                                    checked = extraSettings.webDebuggingEnabled,
+                                    onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(webDebuggingEnabled = it)) },
+                                    showDivider = true
+                                )
+                            }
                             SettingsInfoRow(
                                 title = "SSL certificate protection",
                                 value = "Always on (never bypassed)",
