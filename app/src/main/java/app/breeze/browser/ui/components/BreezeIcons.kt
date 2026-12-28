@@ -768,6 +768,26 @@ object BreezeIcons {
         }
     }
 
+    val LightMode: ImageVector by lazy {
+        simpleIcon("BreezeLightMode") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 7f)
+                curveTo(9.24f, 7f, 7f, 9.24f, 7f, 12f)
+                reflectiveCurveTo(9.24f, 17f, 12f, 17f)
+                reflectiveCurveTo(17f, 14.76f, 17f, 12f)
+                reflectiveCurveTo(14.76f, 7f, 12f, 7f); close()
+                moveTo(11f, 1f); horizontalLineTo(13f); verticalLineTo(4f); horizontalLineTo(11f); close()
+                moveTo(11f, 20f); horizontalLineTo(13f); verticalLineTo(23f); horizontalLineTo(11f); close()
+                moveTo(1f, 11f); horizontalLineTo(4f); verticalLineTo(13f); horizontalLineTo(1f); close()
+                moveTo(20f, 11f); horizontalLineTo(23f); verticalLineTo(13f); horizontalLineTo(20f); close()
+                moveTo(4.22f, 5.64f); lineTo(5.64f, 4.22f); lineTo(7.76f, 6.34f); lineTo(6.34f, 7.76f); close()
+                moveTo(16.24f, 17.66f); lineTo(17.66f, 16.24f); lineTo(19.78f, 18.36f); lineTo(18.36f, 19.78f); close()
+                moveTo(18.36f, 4.22f); lineTo(19.78f, 5.64f); lineTo(17.66f, 7.76f); lineTo(16.24f, 6.34f); close()
+                moveTo(6.34f, 16.24f); lineTo(7.76f, 17.66f); lineTo(5.64f, 19.78f); lineTo(4.22f, 18.36f); close()
+            }
+        }
+    }
+
     val Contrast: ImageVector by lazy {
         simpleIcon("BreezeContrast") {
             path(fill = SolidColor(Color.Black)) {

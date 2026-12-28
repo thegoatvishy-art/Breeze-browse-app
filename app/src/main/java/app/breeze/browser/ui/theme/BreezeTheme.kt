@@ -52,6 +52,15 @@ object ThemeTintMath {
     }
 }
 
+/**
+ * Pure helper ensuring Incognito chrome and WebView dark state stay synchronized
+ * even when global user theme mode is Light.
+ */
+object ThemeSyncHelper {
+    fun resolveEffectiveDarkTheme(baseIsDark: Boolean, isIncognitoChromeActive: Boolean): Boolean =
+        baseIsDark || isIncognitoChromeActive
+}
+
 @Composable
 fun BreezeTheme(
     themeMode: ThemeMode,
@@ -76,10 +85,10 @@ fun BreezeTheme(
     val supportsDynamic = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
     val bgDark = if (usePureAmoled) PureBlack else Color(0xFF16181E)
-    val surfaceLowDark = if (usePureAmoled) Color(0xFF0A0A0C) else Color(0xFF1D2028)
-    val surfaceDark = if (usePureAmoled) Color(0xFF121216) else Color(0xFF242832)
-    val surfaceHighDark = if (usePureAmoled) Color(0xFF1A1A20) else Color(0xFF2E3340)
-    val surfaceHighestDark = if (usePureAmoled) Color(0xFF23232B) else Color(0xFF393F4E)
+    val surfaceLowDark = if (usePureAmoled) PureBlack else Color(0xFF1D2028)
+    val surfaceDark = if (usePureAmoled) Color(0xFF0A0A0A) else Color(0xFF242832)
+    val surfaceHighDark = if (usePureAmoled) Color(0xFF121212) else Color(0xFF2E3340)
+    val surfaceHighestDark = if (usePureAmoled) Color(0xFF1A1A1A) else Color(0xFF393F4E)
 
     val tintIntensity = if (dynamicBgTintEnabled) dynamicBgTintIntensity.coerceIn(0f, 1f) else 0f
     val bgTintAlpha = ThemeTintMath.backgroundTintAlpha(tintIntensity, useDark, usePureAmoled)

@@ -42,6 +42,8 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PagerDefaults
+import androidx.compose.foundation.pager.PagerSnapDistance
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -527,6 +529,10 @@ fun RecentStyleTabSwitcher(
                         key = { idx -> visibleTabs.getOrNull(idx)?.id ?: -idx - 1 },
                         contentPadding = PaddingValues(horizontal = sidePad),
                         pageSpacing = 18.dp,
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = pagerState,
+                            pagerSnapDistance = PagerSnapDistance.atMost(5)
+                        ),
                         userScrollEnabled = closingTabIds.isEmpty(),
                         modifier = Modifier
                             .fillMaxSize()
@@ -587,6 +593,10 @@ fun RecentStyleTabSwitcher(
                         key = { idx -> visibleTabs.getOrNull(idx)?.id ?: -idx - 1 },
                         contentPadding = PaddingValues(horizontal = sidePad),
                         pageSpacing = 12.dp,
+                        flingBehavior = PagerDefaults.flingBehavior(
+                            state = pagerState,
+                            pagerSnapDistance = PagerSnapDistance.atMost(5)
+                        ),
                         userScrollEnabled = closingTabIds.isEmpty(),
                         modifier = Modifier
                             .fillMaxSize()

@@ -50,6 +50,7 @@ const val BREEZE_BUY_ME_COFFEE_URL = "https://buymeacoffee.com/thegoatvishy"
 const val BREEZE_UPI_ID = "thegoatvishy@ybl"
 const val BREEZE_TELEGRAM_URL = "https://t.me/Breeze_browser"
 const val BREEZE_GITHUB_PROFILE_URL = "https://github.com/$BREEZE_GITHUB_OWNER"
+const val BREEZE_PRODUCTION_PACKAGE_ID = "app.breeze.browser"
 
 @Immutable
 data class AppUpdateInfo(
@@ -768,8 +769,16 @@ object AppUpdater {
         val archiveInfo = runCatching { pm.getPackageArchiveInfo(apkFile.absolutePath, flags) }.getOrNull()
             ?: return Result.failure(IllegalStateException("Downloaded file is not a valid Android package."))
 
-        if (archiveInfo.packageName != context.packageName) {
-            return Result.failure(SecurityException("Downloaded APK package name does not match Breeze Browser."))
+        val archiveCerts = extractCertFingerprints(archiveInfo)
+        val isDebug = CrashDiagnosticsLogger.isDebugBuild(context)
+        val packageCheck = resolveApkPackageAcceptance(
+            archivePackageName = archiveInfo.packageName,
+            installedPackageName = context.packageName,
+            archiveCerts = archiveCerts,
+            isDebugBuild = isDebug
+        )
+        if (packageCheck.isFailure) {
+            return packageCheck
         }
 
         val installedVersionCode = currentVersionCode(context)
@@ -783,16 +792,10 @@ object AppUpdater {
             return Result.failure(IllegalStateException("Downloaded update is not newer than the installed app."))
         }
 
-        // Verify signing certificate against the expected production fingerprint (and installed app cert).
-        val archiveCerts = extractCertFingerprints(archiveInfo)
         if (archiveCerts.isEmpty()) {
             return Result.failure(SecurityException("Unable to read signing certificate from downloaded APK."))
         }
-        val isDebug = CrashDiagnosticsLogger.isDebugBuild(context)
         if (!isDebug) {
-            if (EXPECTED_PRODUCTION_CERT_SHA256 !in archiveCerts) {
-                return Result.failure(SecurityException("Update signature does not match the official Breeze Browser key."))
-            }
             val installedInfo = runCatching { pm.getPackageInfo(context.packageName, flags) }.getOrNull()
             val installedCerts = installedInfo?.let(::extractCertFingerprints).orEmpty()
             if (installedCerts.isNotEmpty() && installedCerts.none { it in archiveCerts }) {
@@ -800,6 +803,39 @@ object AppUpdater {
             }
         }
         return Result.success(Unit)
+    }
+
+    internal fun resolveApkPackageAcceptance(
+        archivePackageName: String?,
+        installedPackageName: String,
+        archiveCerts: Set<String>,
+        isDebugBuild: Boolean
+    ): Result<Unit> {
+        val cleanArchivePkg = archivePackageName.orEmpty().trim()
+        if (cleanArchivePkg.isEmpty()) {
+            return Result.failure(IllegalStateException("Downloaded file is not a valid Android package."))
+        }
+        if (!isDebugBuild) {
+            if (cleanArchivePkg != installedPackageName) {
+                return Result.failure(SecurityException("Downloaded APK package name does not match Breeze Browser."))
+            }
+            if (EXPECTED_PRODUCTION_CERT_SHA256 !in archiveCerts) {
+                return Result.failure(SecurityException("Update signature does not match the official Breeze Browser key."))
+            }
+            return Result.success(Unit)
+        }
+        // Debug builds append ".debug" while GitHub Releases ships the official APK under "app.breeze.browser".
+        // Allow same package or official production package ONLY if signed with the trusted Breeze release key.
+        if (cleanArchivePkg == installedPackageName) {
+            return Result.success(Unit)
+        }
+        if (cleanArchivePkg == BREEZE_PRODUCTION_PACKAGE_ID) {
+            if (EXPECTED_PRODUCTION_CERT_SHA256 !in archiveCerts) {
+                return Result.failure(SecurityException("Update signature does not match the official Breeze Browser key."))
+            }
+            return Result.success(Unit)
+        }
+        return Result.failure(SecurityException("Downloaded APK package name does not match Breeze Browser."))
     }
 
     private fun extractCertFingerprints(pkgInfo: android.content.pm.PackageInfo): Set<String> {
@@ -833,12 +869,28 @@ object AppUpdater {
             return LaunchInstallerResult.Failed("Update file path is invalid.")
         }
 
+        val pmFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            PackageManager.GET_SIGNATURES
+        }
         val archiveInfo = runCatching {
-            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, 0)
+            context.packageManager.getPackageArchiveInfo(apkFile.absolutePath, pmFlags)
         }.getOrNull()
-        if (archiveInfo != null && archiveInfo.packageName != context.packageName) {
-            runCatching { apkFile.delete() }
-            return LaunchInstallerResult.Failed("Update package does not match Breeze Browser.")
+        if (archiveInfo != null) {
+            val pkgCheck = resolveApkPackageAcceptance(
+                archivePackageName = archiveInfo.packageName,
+                installedPackageName = context.packageName,
+                archiveCerts = extractCertFingerprints(archiveInfo),
+                isDebugBuild = CrashDiagnosticsLogger.isDebugBuild(context)
+            )
+            if (pkgCheck.isFailure) {
+                runCatching { apkFile.delete() }
+                return LaunchInstallerResult.Failed(
+                    pkgCheck.exceptionOrNull()?.message ?: "Update package does not match Breeze Browser."
+                )
+            }
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&

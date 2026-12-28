@@ -334,4 +334,90 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.verifyApkIntegrity(context, corrupt, null, 0L).isFailure)
         assertNotNull(AppUpdater.verifyApkIntegrity(context, corrupt, "0".repeat(64), 0L).exceptionOrNull())
     }
+
+    @Test
+    fun resolveApkPackageAcceptance_allowsOfficialProductionApkOnDebugWhenSignedWithOfficialKey() {
+        val officialCert = setOf(AppUpdater.EXPECTED_PRODUCTION_CERT_SHA256)
+        val untrustedCert = setOf("deadbeef".repeat(8))
+
+        // Debug build downloading official GitHub release ("app.breeze.browser" signed by Breeze release key) -> ACCEPTED
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                installedPackageName = "app.breeze.browser.debug",
+                archiveCerts = officialCert,
+                isDebugBuild = true
+            ).isSuccess
+        )
+
+        // Debug build downloading same debug package -> ACCEPTED
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = "app.breeze.browser.debug",
+                installedPackageName = "app.breeze.browser.debug",
+                archiveCerts = emptySet(),
+                isDebugBuild = true
+            ).isSuccess
+        )
+
+        // Debug build must REJECT "app.breeze.browser" if cert does not match official key or is missing
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                installedPackageName = "app.breeze.browser.debug",
+                archiveCerts = untrustedCert,
+                isDebugBuild = true
+            ).isFailure
+        )
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                installedPackageName = "app.breeze.browser.debug",
+                archiveCerts = emptySet(),
+                isDebugBuild = true
+            ).isFailure
+        )
+
+        // Debug build must strictly REJECT third-party packages even with anything else
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = "com.evil.spoof",
+                installedPackageName = "app.breeze.browser.debug",
+                archiveCerts = officialCert,
+                isDebugBuild = true
+            ).isFailure
+        )
+    }
+
+    @Test
+    fun resolveApkPackageAcceptance_releaseRequiresExactPackageAndOfficialSignature() {
+        val officialCert = setOf(AppUpdater.EXPECTED_PRODUCTION_CERT_SHA256)
+        val untrustedCert = setOf("cafebabe".repeat(8))
+
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                installedPackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                archiveCerts = officialCert,
+                isDebugBuild = false
+            ).isSuccess
+        )
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = "app.breeze.browser.debug",
+                installedPackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                archiveCerts = officialCert,
+                isDebugBuild = false
+            ).isFailure
+        )
+        assertTrue(
+            AppUpdater.resolveApkPackageAcceptance(
+                archivePackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                installedPackageName = BREEZE_PRODUCTION_PACKAGE_ID,
+                archiveCerts = untrustedCert,
+                isDebugBuild = false
+            ).isFailure
+        )
+    }
 }
+

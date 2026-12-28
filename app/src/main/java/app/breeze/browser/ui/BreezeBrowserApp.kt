@@ -52,6 +52,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -71,12 +72,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -93,6 +97,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.windowsizeclass.WindowSizeClass
 import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
@@ -129,12 +134,16 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -146,10 +155,14 @@ import app.breeze.browser.browser.adblock.AdBlockPreset
 import app.breeze.browser.browser.adblock.AdBlockSubscriptionSource
 import app.breeze.browser.browser.adblock.FilterSubscriptionManager
 import app.breeze.browser.browser.BreezeWebViewFactory
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicInteger
 import app.breeze.browser.browser.DownloadNotificationManager
 import app.breeze.browser.browser.MultiPartDownloader
 import app.breeze.browser.browser.BackNavigationAction
@@ -174,6 +187,8 @@ import app.breeze.browser.browser.privacy.SiteSettingsManager
 import app.breeze.browser.browser.privacy.SiteSettingsPolicyConfig
 import app.breeze.browser.browser.privacy.SiteSettingsSubSection
 import app.breeze.browser.browser.privacy.WebViewPrivacyManager
+import app.breeze.browser.browser.security.AutofillAnchorRect
+import app.breeze.browser.browser.security.CredentialUpsertOutcome
 import app.breeze.browser.browser.security.PasswordSecurityHelper
 import app.breeze.browser.browser.security.VaultStatus
 import app.breeze.browser.ui.components.PerSitePrivacyDashboardDialog
@@ -255,6 +270,7 @@ import app.breeze.browser.ui.components.UserAgentDialog
 import app.breeze.browser.ui.components.VideoPlayerLauncherDialog
 import app.breeze.browser.ui.components.WebContextMenuDialog
 import app.breeze.browser.ui.components.formatTime12h
+import app.breeze.browser.ui.components.resolveClampedTargetTabIndex
 import app.breeze.browser.ui.home.HomePage
 import app.breeze.browser.ui.panels.AboutPanel
 import app.breeze.browser.ui.panels.BookmarksPanel
@@ -263,11 +279,19 @@ import app.breeze.browser.ui.panels.HistoryPanel
 import app.breeze.browser.ui.panels.SavedPagesPanel
 import app.breeze.browser.ui.panels.SettingsPanel
 import app.breeze.browser.ui.theme.BreezeTheme
+import app.breeze.browser.ui.theme.ThemeSyncHelper
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.Locale
+
+private data class AutofillPromptState(
+    val tabId: Long,
+    val host: String,
+    val pageUrl: String,
+    val anchor: AutofillAnchorRect
+)
 
 @Composable
 fun BreezeBrowserApp(
@@ -346,14 +370,16 @@ fun BreezeBrowserApp(
     var remoteSubscriptions by remember { mutableStateOf(store.loadRemoteSubscriptions()) }
     val cachedSubscriptionRules = remember { mutableStateMapOf<String, List<String>>() }
     var temporaryAdBlockDisabledHosts by remember { mutableStateOf(emptySet<String>()) }
-    var isUpdatingSubscriptions by remember { mutableStateOf(false) }
-    var subscriptionUpdateProgress by remember { mutableStateOf<FilterSubscriptionManager.UpdateProgress?>(null) }
+    val subscriptionDownloadJobs = remember { mutableStateMapOf<String, Job>() }
+    val subscriptionDownloadProgress = remember { mutableStateMapOf<String, FilterSubscriptionManager.UpdateProgress>() }
+    val isUpdatingSubscriptions = subscriptionDownloadJobs.isNotEmpty()
+    val subscriptionUpdateProgress = subscriptionDownloadProgress.values.firstOrNull()
     var antiAdblockPrompt by remember { mutableStateOf<Pair<String, String>?>(null) }
     val dismissedAntiAdblockHosts = remember { mutableSetOf<String>() }
     val adBlockCache = remember(context) {
         FilterSubscriptionManager.SnapshotFileCache(java.io.File(context.filesDir, "adblock_cache"))
     }
-    val subscriptionUpdateMutex = remember { Mutex() }
+    val subscriptionSemaphore = remember { Semaphore(4) }
     var blockedAdsCount by remember { mutableLongStateOf(store.loadBlockedAdsCount()) }
     var downloadSettings by remember { mutableStateOf(store.loadDownloadSettings()) }
     var extraSettings by remember { mutableStateOf(store.loadExtraSettings()) }
@@ -469,6 +495,9 @@ fun BreezeBrowserApp(
     var settingsInitialSiteHost by remember { mutableStateOf<String?>(null) }
     var settingsScrollToGrabber by remember { mutableStateOf(false) }
     var settingsScrollToVideoPlayer by remember { mutableStateOf(false) }
+    var settingsScrollToTranslate by remember { mutableStateOf(false) }
+    var aboutScrollToDonateToken by remember { mutableIntStateOf(0) }
+    val translatedOriginalUrls = remember { mutableStateMapOf<Long, String>() }
     var overflowExpanded by remember { mutableStateOf(false) }
     var showTabManager by remember { mutableStateOf(false) }
     var showProfileSwitcher by remember { mutableStateOf(false) }
@@ -504,8 +533,29 @@ fun BreezeBrowserApp(
 
     // Password save offer & autofill suggestion state
     var pendingPasswordSave by remember { mutableStateOf<PasswordSaveRequest?>(null) }
-    var autofillHostPrompt by remember { mutableStateOf<String?>(null) }
+    var autofillPrompt by remember { mutableStateOf<AutofillPromptState?>(null) }
     var pendingAutofillCred by remember { mutableStateOf<SavedCredential?>(null) }
+    val autofilledTabs = remember { mutableStateMapOf<Long, Boolean>() }
+    var lastSubmittedCredKey by remember { mutableStateOf<Pair<String, Long>?>(null) }
+    var tabMomentumJob by remember { mutableStateOf<Job?>(null) }
+    var webViewportSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun captureTabPreview(tab: BrowserTab?) {
+        if (tab == null || tab.isHome) return
+        TabPreviewCache.capture(
+            tabId = tab.id,
+            webView = webViews[tab.id],
+            isIncognito = tab.isIncognito || activeProfile.isGuest,
+            context = context.applicationContext,
+            profileId = activeProfile.id
+        )
+    }
+
+    LaunchedEffect(activeProfile.id) {
+        if (!activeProfile.isGuest) {
+            TabPreviewCache.preloadProfile(context.applicationContext, activeProfile.id, tabs.toList())
+        }
+    }
 
     LaunchedEffect(Unit) {
         AppUpdateManager.hydratePreferences(context)
@@ -537,6 +587,38 @@ fun BreezeBrowserApp(
     var webPullOffsetPx by remember { mutableFloatStateOf(0f) }
     var webPullRefreshing by remember { mutableStateOf(false) }
     var showLaunchSplash by remember { mutableStateOf(initialExternalUrl == null && openDownloadsToken == 0) }
+
+    LaunchedEffect(
+        activeTabId,
+        activeTab.url,
+        activeTab.isHome,
+        activeTab.isIncognito,
+        activePanel,
+        showTabManager,
+        showSearchOverlay,
+        showMediaSheet,
+        showNewDownloadDialog,
+        showVideoLauncherDialog,
+        videoSession,
+        isProfileLockGateVisible
+    ) {
+        val cur = autofillPrompt ?: return@LaunchedEffect
+        if (cur.tabId != activeTabId ||
+            cur.pageUrl != activeTab.url ||
+            activeTab.isHome ||
+            activeTab.isIncognito ||
+            activePanel != ActivePanel.NONE ||
+            showTabManager ||
+            showSearchOverlay ||
+            showMediaSheet ||
+            showNewDownloadDialog ||
+            showVideoLauncherDialog ||
+            videoSession != null ||
+            isProfileLockGateVisible
+        ) {
+            autofillPrompt = null
+        }
+    }
 
     var isMeteredNetwork by remember { mutableStateOf(MultiPartDownloader.isActiveNetworkMetered(context)) }
     val isExpandedWidth = windowSizeClass.widthSizeClass == WindowWidthSizeClass.Expanded
@@ -722,67 +804,112 @@ fun BreezeBrowserApp(
     fun runSubscriptionUpdates(
         targetId: String? = null,
         onlyEnabled: Boolean = false,
-        isAuto: Boolean = false
+        isAuto: Boolean = false,
+        onlyMissing: Boolean = false
     ) {
-        scope.launch {
-            subscriptionUpdateMutex.withLock {
-                val snapshotList = remoteSubscriptions.toList()
-                val targets = when {
-                    targetId != null -> snapshotList.filter { it.id == targetId }
-                    onlyEnabled -> snapshotList.filter { it.enabled && it.isRemote }
-                    else -> snapshotList.filter { it.isRemote }
-                }
-                if (targets.isEmpty()) {
-                    if (!isAuto) showMessage("Enable at least one filter subscription first")
-                    return@withLock
-                }
-                isUpdatingSubscriptions = true
-                var updatedAny = 0
-                var failedCount = 0
-                val updatedMap = LinkedHashMap<String, AdBlockSubscriptionSource>(snapshotList.size)
-                snapshotList.forEach { updatedMap[it.id] = it }
+        val currentList = remoteSubscriptions
+        val candidates = when {
+            targetId != null -> currentList.filter { it.id == targetId }
+            onlyEnabled -> currentList.filter { it.enabled && it.isRemote }
+            else -> currentList.filter { it.isRemote }
+        }.let { list ->
+            if (onlyMissing) {
+                list.filter { it.lastUpdatedMs == 0L && !adBlockCache.hasCurrent(it.id) }
+            } else {
+                list
+            }
+        }
+        if (candidates.isEmpty()) {
+            if (!isAuto && !onlyMissing) showMessage("Enable at least one filter subscription first")
+            return
+        }
+        val targets = candidates.filter { it.id !in subscriptionDownloadJobs }
+        if (targets.isEmpty()) {
+            return
+        }
 
-                targets.forEachIndexed { idx, sub ->
-                    val enabledSub = if (targetId != null && !sub.enabled) sub.copy(enabled = true) else sub
-                    val outcome = withContext(Dispatchers.IO) {
-                        FilterSubscriptionManager.updateSubscription(
-                            subscription = enabledSub,
-                            cache = adBlockCache,
-                            index = idx,
-                            total = targets.size,
-                            onProgress = { prog ->
-                                scope.launch { subscriptionUpdateProgress = prog }
-                            }
-                        )
+        val isBatchSummary = targets.size > 1
+        val remaining = AtomicInteger(targets.size)
+        val updatedAny = AtomicInteger(0)
+        val failedCount = AtomicInteger(0)
+
+        targets.forEachIndexed { idx, subSnapshot ->
+            val subId = subSnapshot.id
+            // Seed an initial queued/starting progress entry immediately so the row reflects activity right away.
+            subscriptionDownloadProgress[subId] = FilterSubscriptionManager.UpdateProgress(
+                subscriptionId = subId,
+                subscriptionName = subSnapshot.name,
+                currentIndex = idx,
+                totalCount = targets.size,
+                bytesRead = 0L,
+                totalBytes = -1L
+            )
+            lateinit var job: Job
+            job = scope.launch {
+                try {
+                    val outcome = subscriptionSemaphore.withPermit {
+                        withContext(Dispatchers.IO) {
+                            FilterSubscriptionManager.updateSubscription(
+                                subscription = subSnapshot,
+                                cache = adBlockCache,
+                                index = idx,
+                                total = targets.size,
+                                onProgress = { prog ->
+                                    scope.launch {
+                                        if (subscriptionDownloadJobs[subId] === job) {
+                                            subscriptionDownloadProgress[subId] = prog
+                                        }
+                                    }
+                                }
+                            )
+                        }
                     }
-                    updatedMap[enabledSub.id] = outcome.subscription
-                    if (outcome.updated && outcome.cachedRules != null) {
-                        cachedSubscriptionRules[enabledSub.id] = outcome.cachedRules
-                        updatedAny++
+                    // Merge into the LATEST remoteSubscriptions so concurrent toggles never revert.
+                    val merged = FilterSubscriptionManager.mergeSubscriptionOutcome(
+                        currentList = remoteSubscriptions,
+                        outcome = outcome
+                    )
+                    remoteSubscriptions = merged
+                    store.saveRemoteSubscriptions(merged)
+
+                    val latestEntry = merged.firstOrNull { it.id == subId }
+                    if (outcome.updated && outcome.cachedRules != null && latestEntry?.enabled == true) {
+                        cachedSubscriptionRules[subId] = outcome.cachedRules
+                        updatedAny.incrementAndGet()
+                    } else if (outcome.updated && outcome.cachedRules != null && latestEntry != null) {
+                        updatedAny.incrementAndGet()
                     } else if (outcome.error != null) {
-                        failedCount++
+                        failedCount.incrementAndGet()
                     }
-                }
 
-                remoteSubscriptions = updatedMap.values.toList()
-                store.saveRemoteSubscriptions(remoteSubscriptions)
-                if (isAuto) {
-                    val cfg = adBlockCustomConfig.copy(lastAutoUpdateCheckMs = System.currentTimeMillis())
-                    adBlockCustomConfig = cfg
-                    store.saveAdBlockCustomConfig(cfg)
-                }
-                isUpdatingSubscriptions = false
-                subscriptionUpdateProgress = null
-                syncEngineSnapshots(asyncCompile = true)
-                refreshOpenWebViewsCosmeticCss()
-                if (!isAuto) {
-                    when {
-                        updatedAny > 0 && failedCount == 0 -> showMessage("Updated $updatedAny filter list(s)")
-                        updatedAny > 0 && failedCount > 0 -> showMessage("Updated $updatedAny list(s); $failedCount failed")
-                        failedCount > 0 -> showMessage("Subscription update failed (cached rules preserved)")
+                    if (isAuto && remaining.get() == 1) {
+                        val cfg = adBlockCustomConfig.copy(lastAutoUpdateCheckMs = System.currentTimeMillis())
+                        adBlockCustomConfig = cfg
+                        store.saveAdBlockCustomConfig(cfg)
+                    }
+                    syncEngineSnapshots(asyncCompile = true)
+                    refreshOpenWebViewsCosmeticCss()
+                } catch (ce: CancellationException) {
+                    throw ce
+                } finally {
+                    subscriptionDownloadProgress.remove(subId)
+                    if (subscriptionDownloadJobs[subId] === job) {
+                        subscriptionDownloadJobs.remove(subId)
+                    }
+                    val left = remaining.decrementAndGet()
+                    if (!isAuto && left == 0) {
+                        val up = updatedAny.get()
+                        val fail = failedCount.get()
+                        when {
+                            isBatchSummary && up > 0 && fail == 0 -> showMessage("Updated $up filter list(s)")
+                            isBatchSummary && up > 0 && fail > 0 -> showMessage("Updated $up list(s); $fail failed")
+                            !isBatchSummary && up > 0 && fail == 0 -> showMessage("Installed ${subSnapshot.name}")
+                            fail > 0 -> showMessage("Subscription update failed (cached rules preserved)")
+                        }
                     }
                 }
             }
+            subscriptionDownloadJobs[subId] = job
         }
     }
 
@@ -829,19 +956,27 @@ fun BreezeBrowserApp(
         privacyStats = WebViewPrivacyManager.readStatsSnapshot()
         CrashDiagnosticsLogger.logBreadcrumb("Startup", "BreezeBrowserApp mounted")
         val loaded = withContext(Dispatchers.IO) {
-            val map = HashMap<String, List<String>>()
-            val updatedMeta = remoteSubscriptions.map { sub ->
+            val rulesMap = HashMap<String, List<String>>()
+            val rollbackMap = HashMap<String, Boolean>()
+            val startupSnapshot = remoteSubscriptions.toList()
+            startupSnapshot.forEach { sub ->
                 val rules = if (sub.enabled && adBlockCache.hasCurrent(sub.id)) {
                     adBlockCache.loadCachedRules(sub.id)
                 } else emptyList()
-                if (rules.isNotEmpty()) map[sub.id] = rules
-                sub.copy(hasRollbackSnapshot = adBlockCache.hasRollback(sub.id))
+                if (rules.isNotEmpty()) rulesMap[sub.id] = rules
+                rollbackMap[sub.id] = adBlockCache.hasRollback(sub.id)
             }
-            updatedMeta to map
+            rollbackMap to rulesMap
         }
-        remoteSubscriptions = loaded.first
-        cachedSubscriptionRules.clear()
-        cachedSubscriptionRules.putAll(loaded.second)
+        // Merge only rollback metadata into the latest list so startup IO never reverts user toggles.
+        remoteSubscriptions = remoteSubscriptions.map { sub ->
+            sub.copy(hasRollbackSnapshot = loaded.first[sub.id] ?: sub.hasRollbackSnapshot)
+        }
+        loaded.second.forEach { (id, rules) ->
+            if (id !in cachedSubscriptionRules) {
+                cachedSubscriptionRules[id] = rules
+            }
+        }
         AdBlocker.updateConfigurationAsync(buildAdBlockConfig(initialCount = blockedAdsCount))
 
         // Background 24h auto-update check for enabled remote subscriptions
@@ -942,9 +1077,10 @@ fun BreezeBrowserApp(
         if (res.resultCode == Activity.RESULT_OK && cred != null) {
             webViews[activeTab.id]?.let { wv ->
                 BreezeWebViewFactory.fillCredentials(wv, cred.username, cred.password)
+                autofilledTabs[activeTab.id] = true
                 showMessage("Filled login for ${cred.username}")
             }
-            autofillHostPrompt = null
+            autofillPrompt = null
         }
     }
 
@@ -1069,6 +1205,10 @@ fun BreezeBrowserApp(
         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
         webViews.clear()
         tabRedirectTrackers.clear()
+        autofillPrompt = null
+        pendingPasswordSave = null
+        autofilledTabs.clear()
+        tabMomentumJob?.cancel()
         TabPreviewCache.clear()
 
         store.switchProfile(profile)
@@ -1119,6 +1259,10 @@ fun BreezeBrowserApp(
         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
         webViews.clear()
         tabRedirectTrackers.clear()
+        autofillPrompt = null
+        pendingPasswordSave = null
+        autofilledTabs.clear()
+        tabMomentumJob?.cancel()
         TabPreviewCache.clear()
 
         val handle = GuestSessionManager.startSession(context)
@@ -1185,7 +1329,11 @@ fun BreezeBrowserApp(
         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
         webViews.clear()
         tabRedirectTrackers.clear()
-        TabPreviewCache.clear()
+        autofillPrompt = null
+        pendingPasswordSave = null
+        autofilledTabs.clear()
+        tabMomentumJob?.cancel()
+        TabPreviewCache.clear(context.applicationContext, BrowserProfile.GUEST.id)
 
         GuestSessionManager.endSession(context, handle)
         guestSessionHandle = null
@@ -1867,6 +2015,8 @@ fun BreezeBrowserApp(
                             updateTab(tab.id) {
                                 it.copy(url = url, isLoading = true, progress = 0.08f)
                             }
+                            if (autofillPrompt?.tabId == tab.id) autofillPrompt = null
+                            autofilledTabs.remove(tab.id)
                             if (tab.id == activeTabId) pageDetectedMedia = emptyList()
                         },
                         onPageFinished = { url, title, back, forward ->
@@ -1917,7 +2067,14 @@ fun BreezeBrowserApp(
                                     wv.settings.loadsImagesAutomatically = false
                                 }
                                 autoScanPageMedia(wv, tab.id)
-                                TabPreviewCache.capture(tab.id, wv)
+                                val latestTab = tabs.firstOrNull { it.id == tab.id } ?: current
+                                captureTabPreview(latestTab)
+                                mainHandler.postDelayed({
+                                    val settled = tabs.firstOrNull { it.id == tab.id }
+                                    if (settled != null && !settled.isHome) {
+                                        captureTabPreview(settled)
+                                    }
+                                }, 450L)
                             }
                         },
                         onProgressChanged = { p ->
@@ -2035,26 +2192,94 @@ fun BreezeBrowserApp(
                         shouldSuppressAutoBounce = { url, hasUserGesture ->
                             tracker.shouldSuppressAutoBounce(url, hasUserGesture, System.currentTimeMillis())
                         },
-                        onPasswordFormSubmitted = { host, username, password ->
+                        onPasswordFormSubmitted = { rawHost, rawUsername, password ->
                             val active = tabs.firstOrNull { it.id == activeTabId }
-                            if (active != null && !active.isIncognito && extraSettings.autofillEnabled) {
-                                val exactExists = credentials.any {
-                                    UrlUtils.canonicalHost(it.host) == host &&
-                                        it.username == username &&
-                                        it.password == password
-                                }
-                                if (!exactExists) {
-                                    pendingPasswordSave = PasswordSaveRequest(host, username, password)
+                            val normHost = PasswordSecurityHelper.normalizeCredentialHost(rawHost)
+                                .ifBlank { rawHost.trim().lowercase() }
+                            val cleanUser = rawUsername.trim()
+                            if (active != null && !active.isIncognito && extraSettings.autofillEnabled &&
+                                normHost.isNotBlank() && password.isNotEmpty()
+                            ) {
+                                val nowMs = System.currentTimeMillis()
+                                val dedupKey = "$normHost\u0000$cleanUser\u0000${password.hashCode()}"
+                                val prev = lastSubmittedCredKey
+                                if (prev == null || prev.first != dedupKey || nowMs - prev.second > 2000L) {
+                                    lastSubmittedCredKey = dedupKey to nowMs
+                                    autofillPrompt = null
+                                    val result = PasswordSecurityHelper.upsertOrDetectDuplicate(
+                                        credentials = credentials.toList(),
+                                        hostOrUrl = normHost,
+                                        rawUsername = cleanUser,
+                                        password = password,
+                                        idGenerator = { "cred_${store.nextId()}" },
+                                        nowMs = nowMs
+                                    )
+                                    if (result.outcome == CredentialUpsertOutcome.ALREADY_SAVED) {
+                                        pendingPasswordSave = null
+                                        showMessage("This password is already saved for this website.")
+                                    } else {
+                                        pendingPasswordSave = PasswordSaveRequest(normHost, cleanUser, password)
+                                    }
                                 }
                             }
                         },
-                        onPasswordFieldFocused = { _ ->
+                        onPasswordFieldFocusedRect = { _, leftRatio, topRatio, rightRatio, bottomRatio ->
                             val active = tabs.firstOrNull { it.id == activeTabId }
-                            if (active != null && !active.isIncognito && extraSettings.autofillEnabled && UrlUtils.isSecureUrl(active.url)) {
-                                val hasMatch = credentials.any {
-                                    PasswordSecurityHelper.isStrictOriginMatch(it.host, active.url)
+                            if (active != null &&
+                                !active.isHome &&
+                                !active.isIncognito &&
+                                extraSettings.autofillEnabled &&
+                                UrlUtils.isSecureUrl(active.url) &&
+                                PasswordSecurityHelper.findMatchingCredentials(credentials.toList(), active.url).isNotEmpty()
+                            ) {
+                                val normHost = PasswordSecurityHelper.normalizeCredentialHost(active.url)
+                                if (normHost.isNotEmpty()) {
+                                    autofillPrompt = AutofillPromptState(
+                                        tabId = active.id,
+                                        host = normHost,
+                                        pageUrl = active.url,
+                                        anchor = AutofillAnchorRect(leftRatio, topRatio, rightRatio, bottomRatio)
+                                    )
                                 }
-                                if (hasMatch) autofillHostPrompt = UrlUtils.canonicalHost(active.url)
+                            }
+                        },
+                        onPasswordFieldRectUpdated = { _, leftRatio, topRatio, rightRatio, bottomRatio ->
+                            val currentPrompt = autofillPrompt
+                            val active = tabs.firstOrNull { it.id == activeTabId }
+                            if (currentPrompt != null && active != null && currentPrompt.tabId == active.id) {
+                                autofillPrompt = currentPrompt.copy(
+                                    anchor = AutofillAnchorRect(leftRatio, topRatio, rightRatio, bottomRatio)
+                                )
+                            }
+                        },
+                        onPasswordFocusLost = { _ ->
+                            if (autofillPrompt?.tabId == tab.id) {
+                                autofillPrompt = null
+                            }
+                        },
+                        onCredentialEditedAfterFill = { _, leftRatio, topRatio, rightRatio, bottomRatio ->
+                            val active = tabs.firstOrNull { it.id == activeTabId }
+                            val matches = if (active != null) {
+                                PasswordSecurityHelper.findMatchingCredentials(credentials.toList(), active.url)
+                            } else emptyList()
+                            if (active != null &&
+                                PasswordSecurityHelper.shouldReappearAfterEdit(
+                                    hasPreviouslyAutofilledInTab = autofilledTabs[active.id] == true,
+                                    isHttpsActivePage = UrlUtils.isSecureUrl(active.url),
+                                    isIncognito = active.isIncognito,
+                                    autofillEnabled = extraSettings.autofillEnabled,
+                                    hasMatchingCredentials = matches.isNotEmpty()
+                                )
+                            ) {
+                                val normHost = PasswordSecurityHelper.normalizeCredentialHost(active.url)
+                                if (normHost.isNotEmpty()) {
+                                    autofillPrompt = AutofillPromptState(
+                                        tabId = active.id,
+                                        host = normHost,
+                                        pageUrl = active.url,
+                                        anchor = AutofillAnchorRect(leftRatio, topRatio, rightRatio, bottomRatio)
+                                    )
+                                }
                             }
                         },
                         onEnterWebsiteFullscreen = { customView, callback, videoUrl, title, posMs, durMs, referer, ua ->
@@ -2241,19 +2466,89 @@ fun BreezeBrowserApp(
         }
     }
 
-    fun switchToRelativeTab(delta: Int) {
+    fun switchToRelativeTab(delta: Int, wrapAround: Boolean = true) {
         if (tabs.size <= 1) return
         val idx = tabs.indexOfFirst { it.id == activeTabId }
         if (idx < 0) return
-        val nextIdx = ((idx + delta) % tabs.size + tabs.size) % tabs.size
+        captureTabPreview(tabs[idx])
+        val nextIdx = if (wrapAround) {
+            ((idx + delta) % tabs.size + tabs.size) % tabs.size
+        } else {
+            resolveClampedTargetTabIndex(
+                currentIndex = idx,
+                direction = if (delta >= 0) 1 else -1,
+                steps = abs(delta),
+                tabCount = tabs.size
+            )
+        }
+        if (nextIdx == idx || nextIdx !in tabs.indices) return
         val nextTab = tabs[nextIdx]
         activeTabId = nextTab.id
+        autofillPrompt = null
         isScrollingDown = false
         showFindBar = false
         findQuery = ""; findActiveMatch = 0; findTotalMatches = 0
         showElementPicker = false; pickerState = ElementPickerState()
         BreezeSoundEffects.play(context, BreezeSoundEvent.TAB_SWIPE)
         webViews[nextTab.id]?.let { autoScanPageMedia(it, nextTab.id) } ?: run { pageDetectedMedia = emptyList() }
+    }
+
+    fun animateMomentumTabSwitch(direction: Int, requestedSteps: Int) {
+        if (tabs.size <= 1 || direction == 0 || requestedSteps <= 0) return
+        val currentIdx = tabs.indexOfFirst { it.id == activeTabId }
+        if (currentIdx < 0) return
+        val dir = if (direction > 0) 1 else -1
+        val targetIdx = resolveClampedTargetTabIndex(currentIdx, dir, requestedSteps, tabs.size)
+        val actualSteps = abs(targetIdx - currentIdx)
+        tabMomentumJob?.cancel()
+        tabMomentumJob = scope.launch {
+            if (actualSteps == 0) {
+                pageSwipeOffsetX.snapTo(0f)
+                pageSwipeOffsetX.animateTo(
+                    targetValue = -dir * 24f,
+                    animationSpec = tween(durationMillis = 70, easing = FastOutSlowInEasing)
+                )
+                pageSwipeOffsetX.animateTo(
+                    targetValue = 0f,
+                    animationSpec = spring(dampingRatio = 0.78f, stiffness = Spring.StiffnessMedium)
+                )
+                return@launch
+            }
+            if (actualSteps == 1) {
+                animatePageSwipe(dir) { switchToRelativeTab(dir, wrapAround = false) }
+                return@launch
+            }
+            for (step in 1..actualSteps) {
+                val t = step.toFloat() / actualSteps.toFloat()
+                val stepMs = (42 + (54f * t * t).toInt()).coerceIn(40, 105)
+                pageSwipeOffsetX.snapTo(0f)
+                pageSwipeOffsetX.animateTo(
+                    targetValue = -dir * 64f,
+                    animationSpec = tween(durationMillis = stepMs, easing = FastOutSlowInEasing)
+                )
+                pageSwipeAlpha.snapTo(0.86f)
+                switchToRelativeTab(dir, wrapAround = false)
+                pageSwipeOffsetX.snapTo(dir * 88f)
+                if (step < actualSteps) {
+                    pageSwipeAlpha.snapTo(0.95f)
+                    pageSwipeOffsetX.animateTo(
+                        targetValue = 0f,
+                        animationSpec = tween(durationMillis = stepMs, easing = FastOutSlowInEasing)
+                    )
+                } else {
+                    launch {
+                        pageSwipeAlpha.animateTo(1f, animationSpec = tween(durationMillis = 170, easing = FastOutSlowInEasing))
+                    }
+                    pageSwipeOffsetX.animateTo(
+                        targetValue = 0f,
+                        animationSpec = spring(
+                            dampingRatio = 0.84f,
+                            stiffness = Spring.StiffnessMediumLow
+                        )
+                    )
+                }
+            }
+        }
     }
 
     fun navigateActiveTab(rawInput: String) {
@@ -2325,6 +2620,7 @@ fun BreezeBrowserApp(
                 return
             }
             val current = tabs.firstOrNull { it.id == activeTabId }
+            current?.takeIf { !it.isHome }?.let { captureTabPreview(it) }
             val resolvedOpener = openerTabId ?: if (provenance == TabProvenance.CONTEXT_MENU_TAB) {
                 current?.takeIf { !it.isHome }?.id
             } else null
@@ -2349,6 +2645,7 @@ fun BreezeBrowserApp(
             tabs.add(newTab)
             trackerForTab(newTab)
             activeTabId = newTab.id
+            autofillPrompt = null
             showElementPicker = false
             pickerState = ElementPickerState()
             showFindBar = false
@@ -2375,6 +2672,7 @@ fun BreezeBrowserApp(
         isUserGesture: Boolean
     ) {
         val sourceTab = tabs.firstOrNull { it.id == sourceTabId }
+        sourceTab?.takeIf { !it.isHome }?.let { captureTabPreview(it) }
         val resolved = UrlUtils.resolveInput(targetUrl, searchEngine, extraSettings.customSearchUrlTemplate)
         val upgraded = UrlUtils.upgradeToHttpsIfNeeded(resolved, httpsOnlyMode)
         if (upgraded.isBlank()) return
@@ -2403,6 +2701,7 @@ fun BreezeBrowserApp(
         tabs.add(popupTab)
         trackerForTab(popupTab)
         activeTabId = popupTab.id
+        autofillPrompt = null
         showElementPicker = false
         pickerState = ElementPickerState()
         showFindBar = false
@@ -2422,6 +2721,7 @@ fun BreezeBrowserApp(
         isUserGesture: Boolean
     ): WebView? {
         val sourceTab = tabs.firstOrNull { it.id == sourceTabId } ?: return null
+        if (!sourceTab.isHome) captureTabPreview(sourceTab)
         val now = System.currentTimeMillis()
         val popupTab = BrowserTab(
             id = store.nextId(),
@@ -2442,6 +2742,7 @@ fun BreezeBrowserApp(
         tabs.add(popupTab)
         trackerForTab(popupTab)
         activeTabId = popupTab.id
+        autofillPrompt = null
         showElementPicker = false
         pickerState = ElementPickerState()
         showFindBar = false
@@ -2509,6 +2810,7 @@ fun BreezeBrowserApp(
 
     fun goHome() {
         val tab = tabs.firstOrNull { it.id == activeTabId } ?: return
+        autofillPrompt = null
         showFindBar = false
         showElementPicker = false
         pickerState = ElementPickerState()
@@ -2517,6 +2819,7 @@ fun BreezeBrowserApp(
         activePanel = ActivePanel.NONE
 
         if (!tab.isHome) {
+            captureTabPreview(tab)
             // Preserve the currently opened website tab by switching to or opening a Home tab.
             val existingHome = tabs.firstOrNull { it.isHome && it.isIncognito == tab.isIncognito }
             if (existingHome != null) {
@@ -2534,6 +2837,7 @@ fun BreezeBrowserApp(
             return
         }
 
+        TabPreviewCache.remove(tab.id, context.applicationContext, activeProfile.id)
         webViews[tab.id]?.stopLoading()
         updateTab(tab.id) {
             it.copy(
@@ -2548,6 +2852,7 @@ fun BreezeBrowserApp(
     }
 
     fun createNewTab(incognito: Boolean) {
+        captureTabPreview(tabs.firstOrNull { it.id == activeTabId })
         val newTab = BrowserTab(
             id = store.nextId(),
             title = if (incognito) "Incognito" else "New tab",
@@ -2556,6 +2861,7 @@ fun BreezeBrowserApp(
         )
         tabs.add(newTab)
         activeTabId = newTab.id
+        autofillPrompt = null
         activePanel = ActivePanel.NONE
         showFindBar = false
         pageDetectedMedia = emptyList()
@@ -2566,6 +2872,9 @@ fun BreezeBrowserApp(
         val wasActive = tabId == activeTabId
         val wv = webViews.remove(tabId)
         tabRedirectTrackers.remove(tabId)
+        autofilledTabs.remove(tabId)
+        if (autofillPrompt?.tabId == tabId) autofillPrompt = null
+        TabPreviewCache.remove(tabId, context.applicationContext, activeProfile.id)
         if (wv != null) BreezeWebViewFactory.destroySafely(wv)
         tabs.removeAll { it.id == tabId }
         BreezeSoundEffects.play(context, BreezeSoundEvent.TAB_CLOSE)
@@ -2777,13 +3086,21 @@ fun BreezeBrowserApp(
         showMessage("Orientation: $label")
     }
 
+    fun cycleThemeMode() {
+        val next = themeMode.nextThemeMode()
+        themeMode = next
+        store.saveThemeMode(next)
+        showMessage(next.toastLabel)
+    }
+
     fun openSettingsAt(
         section: SettingsSection? = null,
         scrollGrabber: Boolean = false,
         customSub: CustomizationSubSection? = null,
         scrollVideoPlayer: Boolean = false,
         siteSub: SiteSettingsSubSection? = null,
-        siteHost: String? = null
+        siteHost: String? = null,
+        scrollTranslate: Boolean = false
     ) {
         settingsInitialSection = section
         settingsInitialCustomSub = customSub
@@ -2791,23 +3108,37 @@ fun BreezeBrowserApp(
         settingsInitialSiteHost = siteHost
         settingsScrollToGrabber = scrollGrabber
         settingsScrollToVideoPlayer = scrollVideoPlayer
+        settingsScrollToTranslate = scrollTranslate
         activePanel = ActivePanel.SETTINGS
     }
 
     fun triggerTranslatePageOrSelection() {
         if (activeTab.isHome) return
+        if (BreezeWebViewFactory.isTranslatedPageUrl(activeTab.url)) {
+            val originalUrl = translatedOriginalUrls.remove(activeTab.id)
+                ?: BreezeWebViewFactory.extractOriginalUrlFromTranslate(activeTab.url)
+            if (!originalUrl.isNullOrBlank()) {
+                navigateActiveTab(originalUrl)
+                showMessage("Showing original page")
+            } else {
+                showMessage("Could not determine original page URL")
+            }
+            return
+        }
         val wv = webViews[activeTab.id]
         if (extraSettings.selectedTextTranslateEnabled && wv != null) {
             BreezeWebViewFactory.getSelectedText(wv) { selected ->
                 if (selected.isNotBlank()) {
                     selectedTextTranslateTarget = selected
                 } else if (extraSettings.fullPageTranslateEnabled) {
+                    translatedOriginalUrls[activeTab.id] = activeTab.url
                     navigateActiveTab(BreezeWebViewFactory.buildTranslateUrl(activeTab.url, extraSettings.translateTargetLang))
                 } else {
                     showMessage("Select text on the page to translate")
                 }
             }
         } else if (extraSettings.fullPageTranslateEnabled) {
+            translatedOriginalUrls[activeTab.id] = activeTab.url
             navigateActiveTab(BreezeWebViewFactory.buildTranslateUrl(activeTab.url, extraSettings.translateTargetLang))
         } else {
             showMessage("Translation is disabled in Settings > General")
@@ -2818,7 +3149,7 @@ fun BreezeBrowserApp(
         if (isProfileLockGateVisible) return
         when (extraSettings.longPressToolbarAction) {
             "Tab manager" -> {
-                if (!activeTab.isHome) TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
+                captureTabPreview(activeTab)
                 showTabManager = true
             }
             "New tab" -> createNewTab(false)
@@ -2841,14 +3172,23 @@ fun BreezeBrowserApp(
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                clearedOnExitThisFinish = false
-            } else if (event == Lifecycle.Event.ON_STOP) {
-                val act = context as? Activity
-                if (act?.isFinishing == true && sitePolicy.clearOnExit.anySelected && !clearedOnExitThisFinish) {
-                    clearedOnExitThisFinish = true
-                    runClearBrowsingData(sitePolicy.clearOnExit, silent = true)
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    clearedOnExitThisFinish = false
                 }
+                Lifecycle.Event.ON_PAUSE -> {
+                    captureTabPreview(tabs.firstOrNull { it.id == activeTabId })
+                    autofillPrompt = null
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    captureTabPreview(tabs.firstOrNull { it.id == activeTabId })
+                    val act = context as? Activity
+                    if (act?.isFinishing == true && sitePolicy.clearOnExit.anySelected && !clearedOnExitThisFinish) {
+                        clearedOnExitThisFinish = true
+                        runClearBrowsingData(sitePolicy.clearOnExit, silent = true)
+                    }
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -2865,6 +3205,9 @@ fun BreezeBrowserApp(
             pendingGeoPermission = null
             downloadJobs.values.forEach { it.cancel() }
             downloadJobs.clear()
+            subscriptionDownloadJobs.values.forEach { it.cancel() }
+            subscriptionDownloadJobs.clear()
+            subscriptionDownloadProgress.clear()
             webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
             webViews.clear()
             tabRedirectTrackers.clear()
@@ -2910,6 +3253,7 @@ fun BreezeBrowserApp(
                 settingsInitialSiteHost = null
                 settingsScrollToGrabber = false
                 settingsScrollToVideoPlayer = false
+                settingsScrollToTranslate = false
                 activePanel = ActivePanel.NONE
             }
             performBrowserBack(activeTab) -> Unit
@@ -2945,8 +3289,14 @@ fun BreezeBrowserApp(
         ThemeMode.LIGHT -> false
         ThemeMode.SYSTEM -> systemDark
     }
+    val isIncognitoChromeActive = activeTab.isIncognito && activePanel == ActivePanel.NONE
+    val effectiveDarkTheme = ThemeSyncHelper.resolveEffectiveDarkTheme(
+        baseIsDark = isDarkThemeNow,
+        isIncognitoChromeActive = isIncognitoChromeActive
+    )
     val isCurrentSiteBlocked = currentPageHost.isNotEmpty() && currentPageHost in blockedSites
     val isCurrentSiteDataSaverDisabled = currentPageHost.isNotEmpty() && currentPageHost in dataSaverDisabledSites
+    val isCurrentTabTranslated = !activeTab.isHome && BreezeWebViewFactory.isTranslatedPageUrl(activeTab.url)
 
     val overflowMenuSlot: @Composable (Boolean, () -> Unit) -> Unit = { expanded, onDismiss ->
         ChromeStyleOverflowMenu(
@@ -2963,7 +3313,9 @@ fun BreezeBrowserApp(
             builtInVideoPlayerEnabled = extraSettings.builtInVideoPlayerForWebsites,
             dataSaverEnabled = extraSettings.dataSaverEnabled,
             adBlockerEnabled = adBlockEnabled,
-            isDarkTheme = isDarkThemeNow,
+            isDarkTheme = effectiveDarkTheme,
+            themeMode = themeMode,
+            isPageTranslated = isCurrentTabTranslated,
             isNightModeEnabled = forceDarkWeb,
             isSiteBlockedFromOpening = isCurrentSiteBlocked,
             isDataSaverDisabledForSite = isCurrentSiteDataSaverDisabled,
@@ -3047,10 +3399,7 @@ fun BreezeBrowserApp(
                         findActiveMatch = 0; findTotalMatches = 0; showFindBar = true
                     }
                     SideWindowOption.DARK_LIGHT_MODE -> {
-                        val next = if (isDarkThemeNow) ThemeMode.LIGHT else ThemeMode.AMOLED
-                        themeMode = next
-                        store.saveThemeMode(next)
-                        showMessage("Theme: ${next.label}")
+                        cycleThemeMode()
                     }
                     SideWindowOption.NIGHT_MODE -> {
                         val next = !forceDarkWeb
@@ -3107,6 +3456,14 @@ fun BreezeBrowserApp(
                     SideWindowOption.ORIENTATION -> toggleOrientation()
                 }
             },
+            onOptionLongClick = { option ->
+                when (option) {
+                    SideWindowOption.AD_BLOCKER -> openSettingsAt(SettingsSection.AD_BLOCKING)
+                    SideWindowOption.DATA_SAVER -> openSettingsAt(SettingsSection.DATA_SAVER)
+                    SideWindowOption.TRANSLATE_PAGE -> openSettingsAt(SettingsSection.GENERAL, scrollTranslate = true)
+                    else -> Unit
+                }
+            },
             onOpenSettings = { openSettingsAt(null, false, null) },
             onEditSideWindow = { openSettingsAt(SettingsSection.CUSTOMIZATION, false, CustomizationSubSection.SIDE_WINDOW) },
             onOpenProfileSwitcher = { showProfileSwitcher = true },
@@ -3120,15 +3477,15 @@ fun BreezeBrowserApp(
         dynamicBgTintEnabled = dynamicBgTintEnabled,
         dynamicBgTintIntensity = dynamicBgTintIntensity,
         colorPalette = colorPalette,
-        isIncognito = activeTab.isIncognito && activePanel == ActivePanel.NONE
+        isIncognito = isIncognitoChromeActive
     ) {
         val surfaceColorInt = MaterialTheme.colorScheme.surface.toArgb()
-        LaunchedEffect(isDarkThemeNow, forceDarkWeb, surfaceColorInt, webViews.size) {
+        LaunchedEffect(effectiveDarkTheme, forceDarkWeb, surfaceColorInt, webViews.size) {
             globalPrivacySnapshot = globalPrivacySnapshot.copy(appSurfaceColorInt = surfaceColorInt)
             webViews.values.forEach { wv ->
                 BreezeWebViewFactory.applySmartTheme(
                     webView = wv,
-                    isDarkTheme = isDarkThemeNow,
+                    isDarkTheme = effectiveDarkTheme,
                     forceDarkWeb = forceDarkWeb,
                     surfaceColorInt = surfaceColorInt
                 )
@@ -3197,7 +3554,11 @@ fun BreezeBrowserApp(
                                     tabs = tabs,
                                     activeTabId = activeTab.id,
                                     onSelectTab = { id ->
+                                        if (activeTab.id != id) {
+                                            captureTabPreview(activeTab)
+                                        }
                                         activeTabId = id
+                                        autofillPrompt = null
                                         isScrollingDown = false
                                         webViews[id]?.let { autoScanPageMedia(it, id) } ?: run { pageDetectedMedia = emptyList() }
                                     },
@@ -3237,7 +3598,7 @@ fun BreezeBrowserApp(
                                         onMediaGrabberClick = { openMediaGrabberPopup() },
                                         onHomeClick = { goHome() },
                                         onTabCountClick = {
-                                            if (!activeTab.isHome) TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
+                                            captureTabPreview(activeTab)
                                             showTabManager = true
                                         },
                                         overflowMenuContent = { _, _ -> },
@@ -3245,10 +3606,13 @@ fun BreezeBrowserApp(
                                         onMenuClick = { overflowExpanded = true },
                                         onMenuDismiss = { overflowExpanded = false },
                                         onSwipePrevTab = {
-                                            if (tabs.size > 1) animatePageSwipe(-1) { switchToRelativeTab(-1) }
+                                            if (tabs.size > 1) animateMomentumTabSwitch(-1, 1)
                                         },
                                         onSwipeNextTab = {
-                                            if (tabs.size > 1) animatePageSwipe(1) { switchToRelativeTab(1) }
+                                            if (tabs.size > 1) animateMomentumTabSwitch(1, 1)
+                                        },
+                                        onMomentumSwipeTab = { dir, steps ->
+                                            animateMomentumTabSwitch(dir, steps)
                                         },
                                         onSwipeBack = {
                                             if (!activeTab.isHome) {
@@ -3310,10 +3674,13 @@ fun BreezeBrowserApp(
                                         },
                                         onMediaGrabberClick = { openMediaGrabberPopup() },
                                         onSwipePrevTab = {
-                                            if (tabs.size > 1) animatePageSwipe(-1) { switchToRelativeTab(-1) }
+                                            if (tabs.size > 1) animateMomentumTabSwitch(-1, 1)
                                         },
                                         onSwipeNextTab = {
-                                            if (tabs.size > 1) animatePageSwipe(1) { switchToRelativeTab(1) }
+                                            if (tabs.size > 1) animateMomentumTabSwitch(1, 1)
+                                        },
+                                        onMomentumSwipeTab = { dir, steps ->
+                                            animateMomentumTabSwitch(dir, steps)
                                         },
                                         onSwipeBack = {
                                             if (!activeTab.isHome) {
@@ -3406,7 +3773,7 @@ fun BreezeBrowserApp(
                                     onMediaGrabberClick = { openMediaGrabberPopup() },
                                     onHomeClick = { goHome() },
                                     onTabCountClick = {
-                                        if (!activeTab.isHome) TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
+                                        captureTabPreview(activeTab)
                                         showTabManager = true
                                     },
                                     overflowMenuContent = { _, _ -> },
@@ -3414,10 +3781,13 @@ fun BreezeBrowserApp(
                                     onMenuClick = { overflowExpanded = true },
                                     onMenuDismiss = { overflowExpanded = false },
                                     onSwipePrevTab = {
-                                        if (tabs.size > 1) animatePageSwipe(-1) { switchToRelativeTab(-1) }
+                                        if (tabs.size > 1) animateMomentumTabSwitch(-1, 1)
                                     },
                                     onSwipeNextTab = {
-                                        if (tabs.size > 1) animatePageSwipe(1) { switchToRelativeTab(1) }
+                                        if (tabs.size > 1) animateMomentumTabSwitch(1, 1)
+                                    },
+                                    onMomentumSwipeTab = { dir, steps ->
+                                        animateMomentumTabSwitch(dir, steps)
                                     },
                                     onSwipeBack = {
                                         if (!activeTab.isHome) {
@@ -3464,7 +3834,7 @@ fun BreezeBrowserApp(
                                     onForwardClick = { if (!activeTab.isHome) webViews[activeTab.id]?.goForward() },
                                     onHomeClick = { goHome() },
                                     onTabCountClick = {
-                                        if (!activeTab.isHome) TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
+                                        captureTabPreview(activeTab)
                                         showTabManager = true
                                     },
                                     menuExpanded = overflowExpanded,
@@ -3493,12 +3863,8 @@ fun BreezeBrowserApp(
                             profileKey = activeProfile.id,
                             wallpaperPath = activeProfile.wallpaperPath,
                             wallpaperPreset = activeProfile.wallpaperPreset,
-                            isDarkTheme = isDarkThemeNow,
-                            onToggleTheme = {
-                                val next = if (isDarkThemeNow) ThemeMode.LIGHT else ThemeMode.DARK
-                                themeMode = next
-                                store.saveThemeMode(next)
-                            },
+                            isDarkTheme = effectiveDarkTheme,
+                            onToggleTheme = { cycleThemeMode() },
                             onOpenHomeCustomization = {
                                 openSettingsAt(
                                     section = SettingsSection.CUSTOMIZATION,
@@ -3530,10 +3896,9 @@ fun BreezeBrowserApp(
                                 if (activeTab.isIncognito) {
                                     val normalTab = tabs.lastOrNull { !it.isIncognito }
                                     if (normalTab != null) {
-                                        if (!activeTab.isHome) {
-                                            TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
-                                        }
+                                        captureTabPreview(activeTab)
                                         activeTabId = normalTab.id
+                                        autofillPrompt = null
                                         showFindBar = false
                                         findQuery = ""; findActiveMatch = 0; findTotalMatches = 0
                                         showElementPicker = false; pickerState = ElementPickerState()
@@ -3692,7 +4057,11 @@ fun BreezeBrowserApp(
                                 webPullRefreshing = false
                             }
                         }
-                        Box(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .onSizeChanged { webViewportSize = it }
+                        ) {
                             key(activeTab.id) {
                                 AndroidView(
                                     factory = {
@@ -3909,6 +4278,159 @@ fun BreezeBrowserApp(
                                     )
                                 }
                             }
+
+                            // Field-anchored compact Autofill popup positioned inside visible WebView bounds above IME
+                            val promptState = autofillPrompt
+                            val matchingCreds = remember(
+                                promptState,
+                                activeTab.id,
+                                activeTab.url,
+                                credentials.toList(),
+                                activeTab.isHome,
+                                activeTab.isIncognito,
+                                extraSettings.autofillEnabled
+                            ) {
+                                if (promptState == null ||
+                                    promptState.tabId != activeTab.id ||
+                                    promptState.pageUrl != activeTab.url ||
+                                    activeTab.isHome ||
+                                    activeTab.isIncognito ||
+                                    !extraSettings.autofillEnabled ||
+                                    !UrlUtils.isSecureUrl(activeTab.url)
+                                ) {
+                                    emptyList()
+                                } else {
+                                    PasswordSecurityHelper.findMatchingCredentials(credentials.toList(), activeTab.url)
+                                }
+                            }
+                            if (promptState != null &&
+                                matchingCreds.isNotEmpty() &&
+                                activePanel == ActivePanel.NONE &&
+                                !showTabManager &&
+                                !showSearchOverlay &&
+                                !showMediaSheet &&
+                                !showNewDownloadDialog &&
+                                !showVideoLauncherDialog &&
+                                videoSession == null &&
+                                !isProfileLockGateVisible
+                            ) {
+                                val defaultPopupWidthPx = with(density) { 218.dp.roundToPx() }
+                                val defaultPopupHeightPx = with(density) { (44 + matchingCreds.take(2).size * 38).dp.roundToPx() }
+                                var popupSizePx by remember(promptState.tabId, matchingCreds.size) {
+                                    mutableStateOf(IntSize(defaultPopupWidthPx, defaultPopupHeightPx))
+                                }
+                                val placement = PasswordSecurityHelper.computeAutofillPlacement(
+                                    containerWidthPx = webViewportSize.width,
+                                    containerHeightPx = webViewportSize.height,
+                                    popupWidthPx = popupSizePx.width.takeIf { it > 0 } ?: defaultPopupWidthPx,
+                                    popupHeightPx = popupSizePx.height.takeIf { it > 0 } ?: defaultPopupHeightPx,
+                                    anchor = promptState.anchor,
+                                    topClearancePx = with(density) { 8.dp.roundToPx() },
+                                    bottomClearancePx = with(density) { 8.dp.roundToPx() },
+                                    edgeMarginPx = with(density) { 10.dp.roundToPx() },
+                                    gapPx = with(density) { 6.dp.roundToPx() }
+                                )
+                                Surface(
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                                    tonalElevation = 4.dp,
+                                    shadowElevation = 6.dp,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+                                    modifier = Modifier
+                                        .offset { IntOffset(placement.xPx, placement.yPx) }
+                                        .onSizeChanged { popupSizePx = it }
+                                        .widthIn(min = 168.dp, max = 236.dp)
+                                ) {
+                                    Column(
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Lock,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Autofill",
+                                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            Box(
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .size(28.dp)
+                                                    .clip(CircleShape)
+                                                    .clickable { autofillPrompt = null },
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Dismiss autofill",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
+                                        matchingCreds.take(2).forEach { cred ->
+                                            Surface(
+                                                shape = RoundedCornerShape(10.dp),
+                                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .minimumInteractiveComponentSize()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clickable {
+                                                        ProfileAuthHelper.authenticate(
+                                                            context = context,
+                                                            title = "Autofill Password",
+                                                            subtitle = "Unlock to fill ${cred.username} on ${cred.host}",
+                                                            onLaunchLegacyIntent = { intent ->
+                                                                pendingAutofillCred = cred
+                                                                legacyAutofillAuthLauncher.launch(intent)
+                                                            },
+                                                            onSuccess = {
+                                                                webViews[activeTab.id]?.let { targetWv ->
+                                                                    BreezeWebViewFactory.fillCredentials(targetWv, cred.username, cred.password)
+                                                                    autofilledTabs[activeTab.id] = true
+                                                                    showMessage("Filled login for ${cred.username}")
+                                                                }
+                                                                autofillPrompt = null
+                                                            },
+                                                            onError = { msg -> showMessage(msg) }
+                                                        )
+                                                    }
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = cred.username.ifBlank { cred.host },
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Medium),
+                                                        color = MaterialTheme.colorScheme.onSurface,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    Text(
+                                                        text = "Fill",
+                                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         }
                         }
                     }
@@ -3924,6 +4446,7 @@ fun BreezeBrowserApp(
                             initialSiteHost = settingsInitialSiteHost,
                             scrollToGrabber = settingsScrollToGrabber,
                             scrollToVideoPlayer = settingsScrollToVideoPlayer,
+                            scrollToTranslate = settingsScrollToTranslate,
                             profiles = profiles,
                             activeProfile = activeProfile,
                             toolbarStyle = toolbarStyle,
@@ -3947,6 +4470,8 @@ fun BreezeBrowserApp(
                             remoteSubscriptions = remoteSubscriptions,
                             isUpdatingSubscriptions = isUpdatingSubscriptions,
                             subscriptionUpdateProgress = subscriptionUpdateProgress,
+                            downloadingSubscriptionIds = subscriptionDownloadJobs.keys.toSet(),
+                            subscriptionProgressMap = subscriptionDownloadProgress.toMap(),
                             temporaryDisabledAdBlockHosts = temporaryAdBlockDisabledHosts,
                             blockedAdsCount = blockedAdsCount,
                             customFilterDomains = customFilterDomains,
@@ -4156,7 +4681,9 @@ fun BreezeBrowserApp(
                                     } else if (subId !in cachedSubscriptionRules) {
                                         scope.launch {
                                             val rules = withContext(Dispatchers.IO) { adBlockCache.loadCachedRules(subId) }
-                                            if (rules.isNotEmpty()) cachedSubscriptionRules[subId] = rules
+                                            if (rules.isNotEmpty() && remoteSubscriptions.any { it.id == subId && it.enabled }) {
+                                                cachedSubscriptionRules[subId] = rules
+                                            }
                                             syncEngineSnapshots(asyncCompile = true)
                                             refreshOpenWebViewsCosmeticCss()
                                         }
@@ -4165,6 +4692,9 @@ fun BreezeBrowserApp(
                                         refreshOpenWebViewsCosmeticCss()
                                     }
                                 } else {
+                                    // Cancel only the disabled filter's in-flight download without affecting other active downloads.
+                                    subscriptionDownloadJobs.remove(subId)?.cancel()
+                                    subscriptionDownloadProgress.remove(subId)
                                     syncEngineSnapshots(asyncCompile = true)
                                     refreshOpenWebViewsCosmeticCss()
                                 }
@@ -4174,6 +4704,33 @@ fun BreezeBrowserApp(
                             },
                             onUpdateAllSubscriptions = {
                                 runSubscriptionUpdates(onlyEnabled = true)
+                            },
+                            onEnableAllSubscriptions = {
+                                val nextList = remoteSubscriptions.map { it.copy(enabled = true) }
+                                remoteSubscriptions = nextList
+                                store.saveRemoteSubscriptions(nextList)
+                                val cachedToLoad = nextList.filter { it.id !in cachedSubscriptionRules && adBlockCache.hasCurrent(it.id) }
+                                if (cachedToLoad.isNotEmpty()) {
+                                    scope.launch {
+                                        val loadedRules = withContext(Dispatchers.IO) {
+                                            cachedToLoad.mapNotNull { sub ->
+                                                val rules = adBlockCache.loadCachedRules(sub.id)
+                                                if (rules.isNotEmpty()) sub.id to rules else null
+                                            }
+                                        }
+                                        loadedRules.forEach { (id, rules) ->
+                                            if (remoteSubscriptions.any { it.id == id && it.enabled }) {
+                                                cachedSubscriptionRules[id] = rules
+                                            }
+                                        }
+                                        syncEngineSnapshots(asyncCompile = true)
+                                        refreshOpenWebViewsCosmeticCss()
+                                    }
+                                } else {
+                                    syncEngineSnapshots(asyncCompile = true)
+                                    refreshOpenWebViewsCosmeticCss()
+                                }
+                                runSubscriptionUpdates(onlyEnabled = true, onlyMissing = true)
                             },
                             onAddCustomSubscriptionUrl = { name, rawUrl ->
                                 if (FilterSubscriptionManager.isValidSubscriptionUrl(rawUrl)) {
@@ -4195,6 +4752,8 @@ fun BreezeBrowserApp(
                             onRemoveRemoteSubscription = { subId ->
                                 val target = remoteSubscriptions.firstOrNull { it.id == subId }
                                 if (target != null && !target.isBuiltIn) {
+                                    subscriptionDownloadJobs.remove(subId)?.cancel()
+                                    subscriptionDownloadProgress.remove(subId)
                                     remoteSubscriptions = remoteSubscriptions.filterNot { it.id == subId }
                                     cachedSubscriptionRules.remove(subId)
                                     store.saveRemoteSubscriptions(remoteSubscriptions)
@@ -4238,6 +4797,9 @@ fun BreezeBrowserApp(
                             },
                             onResetFilterConfig = {
                                 scope.launch {
+                                    subscriptionDownloadJobs.values.forEach { it.cancel() }
+                                    subscriptionDownloadJobs.clear()
+                                    subscriptionDownloadProgress.clear()
                                     withContext(Dispatchers.IO) { adBlockCache.clearAll() }
                                     cachedSubscriptionRules.clear()
                                     temporaryAdBlockDisabledHosts = emptySet()
@@ -4345,12 +4907,27 @@ fun BreezeBrowserApp(
                                 store.saveTabSwitcherStyle(style)
                             },
                             onAddCredential = { host, user, pass ->
-                                credentials.add(0, SavedCredential("cred_${store.nextId()}", host, user, pass, System.currentTimeMillis()))
-                                val st = store.saveCredentials(credentials)
-                                vaultStatus = st
-                                vaultErrorMessage = store.lastVaultError
-                                if (st == VaultStatus.KEY_INVALIDATED || st == VaultStatus.MIGRATION_FAILED) {
-                                    showMessage(vaultErrorMessage ?: "Could not encrypt saved password")
+                                val res = PasswordSecurityHelper.upsertOrDetectDuplicate(
+                                    credentials = credentials.toList(),
+                                    hostOrUrl = host,
+                                    rawUsername = user,
+                                    password = pass,
+                                    idGenerator = { "cred_${store.nextId()}" },
+                                    nowMs = System.currentTimeMillis()
+                                )
+                                if (res.outcome == CredentialUpsertOutcome.ALREADY_SAVED) {
+                                    showMessage("This password is already saved for this website.")
+                                } else {
+                                    credentials.clear()
+                                    credentials.addAll(res.updatedList)
+                                    val st = store.saveCredentials(credentials)
+                                    vaultStatus = st
+                                    vaultErrorMessage = store.lastVaultError
+                                    if (st == VaultStatus.KEY_INVALIDATED || st == VaultStatus.MIGRATION_FAILED) {
+                                        showMessage(vaultErrorMessage ?: "Could not encrypt saved password")
+                                    } else if (res.outcome == CredentialUpsertOutcome.UPDATED) {
+                                        showMessage("Updated password for ${res.host}")
+                                    }
                                 }
                             },
                             onUpdateCredential = { id, host, user, pass ->
@@ -4541,6 +5118,18 @@ fun BreezeBrowserApp(
                             onEndPrivateSession = { endPrivateSession() },
                             onRefreshAllSites = { refreshAllSites() },
                             onOpenAbout = { activePanel = ActivePanel.ABOUT },
+                            onOpenDonate = {
+                                aboutScrollToDonateToken++
+                                activePanel = ActivePanel.ABOUT
+                            },
+                            onUpdateActiveProfileWallpaper = { path, preset ->
+                                saveProfileEntry(
+                                    activeProfile.copy(
+                                        wallpaperPath = path,
+                                        wallpaperPreset = preset
+                                    )
+                                )
+                            },
                             onOpenAboutUrl = { url -> navigateActiveTab(url) },
                             initialUpdateInfo = updateState.availableUpdate,
                             onUpdateInfoFound = { _ ->
@@ -4553,6 +5142,7 @@ fun BreezeBrowserApp(
                                 settingsInitialSiteHost = null
                                 settingsScrollToGrabber = false
                                 settingsScrollToVideoPlayer = false
+                                settingsScrollToTranslate = false
                                 activePanel = ActivePanel.NONE
                             }
                         )
@@ -4562,7 +5152,8 @@ fun BreezeBrowserApp(
                             initialUpdateInfo = updateState.availableUpdate,
                             onUpdateInfoFound = { _ ->
                                 AppUpdateManager.openUpdateSheet()
-                            }
+                            },
+                            scrollToDonateToken = aboutScrollToDonateToken
                         )
                         ActivePanel.SAVED_PAGES -> SavedPagesPanel(
                             savedPages = savedPages,
@@ -4689,12 +5280,10 @@ fun BreezeBrowserApp(
                             onPauseAll = {
                                 val toPause = downloads.filter { it.isActiveTabEntry && (it.status == DownloadItem.STATUS_DOWNLOADING || it.status == DownloadItem.STATUS_QUEUED) }
                                 toPause.forEach { pauseDownloadById(it.id) }
-                                if (toPause.isNotEmpty()) showMessage("Paused ${toPause.size} download(s)")
                             },
                             onResumeAll = {
                                 val toResume = downloads.filter { it.isActiveTabEntry && (it.status == DownloadItem.STATUS_PAUSED || it.status == DownloadItem.STATUS_FAILED) }
                                 toResume.forEach { launchMultiPartDownload(it) }
-                                if (toResume.isNotEmpty()) showMessage("Resuming ${toResume.size} download(s)")
                             },
                             onBack = { activePanel = ActivePanel.NONE }
                         )
@@ -4833,10 +5422,11 @@ fun BreezeBrowserApp(
                         showTabManager = false
                     },
                     onSelectTab = { id ->
-                        if (!activeTab.isHome && activeTab.id != id) {
-                            TabPreviewCache.capture(activeTab.id, webViews[activeTab.id])
+                        if (activeTab.id != id) {
+                            captureTabPreview(activeTab)
                         }
                         activeTabId = id
+                        autofillPrompt = null
                         showFindBar = false
                         findQuery = ""; findActiveMatch = 0; findTotalMatches = 0
                         showElementPicker = false; pickerState = ElementPickerState()
@@ -4845,7 +5435,9 @@ fun BreezeBrowserApp(
                     onNewTab = { incognito -> createNewTab(incognito) },
                     onCloseTab = { tabId ->
                         webViews.remove(tabId)?.let { BreezeWebViewFactory.destroySafely(it) }
-                        TabPreviewCache.remove(tabId)
+                        autofilledTabs.remove(tabId)
+                        if (autofillPrompt?.tabId == tabId) autofillPrompt = null
+                        TabPreviewCache.remove(tabId, context.applicationContext, activeProfile.id)
                         tabs.removeAll { it.id == tabId }
                         if (tabs.isNotEmpty() && tabs.none { it.id == activeTabId }) {
                             activeTabId = tabs.last().id
@@ -4857,7 +5449,9 @@ fun BreezeBrowserApp(
                         webViews.values.forEach { BreezeWebViewFactory.destroySafely(it) }
                         webViews.clear()
                         tabRedirectTrackers.clear()
-                        TabPreviewCache.clear()
+                        autofilledTabs.clear()
+                        autofillPrompt = null
+                        TabPreviewCache.clear(context.applicationContext, activeProfile.id)
                         tabs.clear()
                         tabGroups.clear()
                         store.saveTabGroups(tabGroups)
@@ -5527,74 +6121,6 @@ fun BreezeBrowserApp(
             }
         }
 
-        // Autofill suggestion floating pill (strict HTTPS origin match + PIN / Fingerprint before filling)
-        val activeAutofillHost = autofillHostPrompt
-        val matchingCreds = remember(activeAutofillHost, activeTab.url, credentials.toList(), activeTab.isHome, activeTab.isIncognito) {
-            if (activeAutofillHost.isNullOrBlank() ||
-                activeTab.isHome ||
-                activeTab.isIncognito ||
-                !extraSettings.autofillEnabled ||
-                !UrlUtils.isSecureUrl(activeTab.url)
-            ) {
-                emptyList()
-            } else {
-                credentials.filter { c ->
-                    PasswordSecurityHelper.isStrictOriginMatch(c.host, activeTab.url)
-                }
-            }
-        }
-        if (matchingCreds.isNotEmpty() && activePanel == ActivePanel.NONE && !showTabManager && videoSession == null) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .navigationBarsPadding()
-                    .padding(bottom = 84.dp, start = 16.dp, end = 16.dp),
-                contentAlignment = Alignment.BottomCenter
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 8.dp
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text(
-                            text = "Autofill",
-                            style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                        matchingCreds.take(2).forEach { cred ->
-                            TextButton(onClick = {
-                                ProfileAuthHelper.authenticate(
-                                    context = context,
-                                    title = "Autofill Password",
-                                    subtitle = "Unlock to fill ${cred.username} on ${cred.host}",
-                                    onLaunchLegacyIntent = { intent ->
-                                        pendingAutofillCred = cred
-                                        legacyAutofillAuthLauncher.launch(intent)
-                                    },
-                                    onSuccess = {
-                                        webViews[activeTab.id]?.let { wv ->
-                                            BreezeWebViewFactory.fillCredentials(wv, cred.username, cred.password)
-                                            showMessage("Filled login for ${cred.username}")
-                                        }
-                                        autofillHostPrompt = null
-                                    },
-                                    onError = { msg -> showMessage(msg) }
-                                )
-                            }) {
-                                Text(cred.username, maxLines = 1)
-                            }
-                        }
-                        TextButton(onClick = { autofillHostPrompt = null }) { Text("Dismiss") }
-                    }
-                }
-            }
-        }
-
         // Offer to Save Password dialog (Chrome-style prompt on login form submission)
         pendingPasswordSave?.let { req ->
             AlertDialog(
@@ -5616,37 +6142,32 @@ fun BreezeBrowserApp(
                     Button(
                         shape = CircleShape,
                         onClick = {
-                            val existingIdx = credentials.indexOfFirst {
-                                UrlUtils.canonicalHost(it.host) == req.host && it.username == req.username
-                            }
-                            if (existingIdx >= 0) {
-                                credentials[existingIdx] = credentials[existingIdx].copy(
-                                    password = req.password,
-                                    updatedAtMs = System.currentTimeMillis()
-                                )
-                            } else {
-                                credentials.add(
-                                    0,
-                                    SavedCredential(
-                                        id = "cred_${store.nextId()}",
-                                        host = req.host,
-                                        username = req.username,
-                                        password = req.password,
-                                        updatedAtMs = System.currentTimeMillis()
-                                    )
-                                )
-                            }
-                            val st = store.saveCredentials(credentials)
-                            vaultStatus = st
-                            vaultErrorMessage = store.lastVaultError
-                            pendingPasswordSave = null
-                            showMessage(
-                                if (st == VaultStatus.ENCRYPTED || st == VaultStatus.EMPTY) {
-                                    "Saved password for ${req.host}"
-                                } else {
-                                    vaultErrorMessage ?: "Could not save encrypted password"
-                                }
+                            val res = PasswordSecurityHelper.upsertOrDetectDuplicate(
+                                credentials = credentials.toList(),
+                                hostOrUrl = req.host,
+                                rawUsername = req.username,
+                                password = req.password,
+                                idGenerator = { "cred_${store.nextId()}" },
+                                nowMs = System.currentTimeMillis()
                             )
+                            pendingPasswordSave = null
+                            if (res.outcome == CredentialUpsertOutcome.ALREADY_SAVED) {
+                                showMessage("This password is already saved for this website.")
+                            } else {
+                                credentials.clear()
+                                credentials.addAll(res.updatedList)
+                                val st = store.saveCredentials(credentials)
+                                vaultStatus = st
+                                vaultErrorMessage = store.lastVaultError
+                                val actionWord = if (res.outcome == CredentialUpsertOutcome.UPDATED) "Updated" else "Saved"
+                                showMessage(
+                                    if (st == VaultStatus.ENCRYPTED || st == VaultStatus.EMPTY) {
+                                        "$actionWord password for ${res.host}"
+                                    } else {
+                                        vaultErrorMessage ?: "Could not save encrypted password"
+                                    }
+                                )
+                            }
                         }
                     ) { Text("Save") }
                 }

@@ -393,22 +393,6 @@ fun ProfileEditorDialog(
         }
     }
 
-    fun handlePickedWallpaper(uri: Uri?) {
-        if (uri == null) return
-        mediaError = null
-        scope.launch {
-            val saved = ProfileMediaHelper.saveProfileWallpaper(context, stableId, uri)
-            if (saved != null) {
-                wallpaperPath = saved
-                wallpaperPreset = "custom"
-            } else {
-                val msg = "Couldn't load selected wallpaper"
-                mediaError = msg
-                onNotify(msg)
-            }
-        }
-    }
-
     val dpPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? -> handlePickedDp(uri) }
@@ -420,18 +404,6 @@ fun ProfileEditorDialog(
     val dpOpenDocLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? -> handlePickedDp(uri) }
-
-    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia()
-    ) { uri: Uri? -> handlePickedWallpaper(uri) }
-
-    val wallpaperGetContentLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? -> handlePickedWallpaper(uri) }
-
-    val wallpaperOpenDocLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument()
-    ) { uri: Uri? -> handlePickedWallpaper(uri) }
 
     fun launchDpImagePicker() {
         mediaError = null
@@ -448,26 +420,6 @@ fun ProfileEditorDialog(
         }
         if (runCatching { dpGetContentLauncher.launch("image/*") }.isSuccess) return
         if (runCatching { dpOpenDocLauncher.launch(arrayOf("image/*")) }.isSuccess) return
-        val msg = "No photo picker available on this device"
-        mediaError = msg
-        onNotify(msg)
-    }
-
-    fun launchWallpaperImagePicker() {
-        mediaError = null
-        val photoPickerReady = runCatching {
-            ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)
-        }.getOrDefault(false)
-        if (photoPickerReady) {
-            val launched = runCatching {
-                wallpaperPickerLauncher.launch(
-                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                )
-            }.isSuccess
-            if (launched) return
-        }
-        if (runCatching { wallpaperGetContentLauncher.launch("image/*") }.isSuccess) return
-        if (runCatching { wallpaperOpenDocLauncher.launch(arrayOf("image/*")) }.isSuccess) return
         val msg = "No photo picker available on this device"
         mediaError = msg
         onNotify(msg)
@@ -746,53 +698,6 @@ fun ProfileEditorDialog(
                                         )
                                     }
                                 }
-                            }
-                        }
-                    }
-
-                    // Home Background Wallpaper
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Home background wallpaper",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                            )
-                            TextButton(
-                                onClick = { launchWallpaperImagePicker() }
-                            ) {
-                                Text("Pick image")
-                            }
-                        }
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            PROFILE_WALLPAPER_PRESETS.forEach { preset ->
-                                val selected = wallpaperPath.isBlank() && wallpaperPreset == preset.id
-                                FilterChip(
-                                    selected = selected,
-                                    onClick = {
-                                        wallpaperPath = ""
-                                        wallpaperPreset = preset.id
-                                    },
-                                    label = { Text(preset.label) },
-                                    shape = CircleShape
-                                )
-                            }
-                        }
-                        if (wallpaperPath.isNotBlank()) {
-                            TextButton(
-                                onClick = {
-                                    wallpaperPath = ""
-                                    wallpaperPreset = "none"
-                                },
-                                modifier = Modifier.align(Alignment.End)
-                            ) {
-                                Text("Remove custom wallpaper")
                             }
                         }
                     }

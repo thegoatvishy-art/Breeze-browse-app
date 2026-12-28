@@ -3,14 +3,22 @@ package app.breeze.browser.ui.components
 import android.content.res.Configuration
 import android.os.SystemClock
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -70,8 +78,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -84,6 +94,7 @@ import app.breeze.browser.data.SideWindowCustomizationState
 import app.breeze.browser.data.SideWindowOption
 import app.breeze.browser.data.SideWindowShortcutId
 import app.breeze.browser.data.SideWindowShortcutLayout
+import app.breeze.browser.data.ThemeMode
 
 /**
  * Redesigned Side Window (Overflow Menu):
@@ -106,6 +117,8 @@ fun ChromeStyleOverflowMenu(
     dataSaverEnabled: Boolean,
     adBlockerEnabled: Boolean,
     isDarkTheme: Boolean,
+    themeMode: ThemeMode = if (isDarkTheme) ThemeMode.DARK else ThemeMode.LIGHT,
+    isPageTranslated: Boolean = false,
     isNightModeEnabled: Boolean = false,
     isSiteBlockedFromOpening: Boolean,
     isDataSaverDisabledForSite: Boolean,
@@ -123,6 +136,7 @@ fun ChromeStyleOverflowMenu(
     onOpenHistory: () -> Unit,
     onOpenSavedPages: () -> Unit,
     onOptionClick: (SideWindowOption) -> Unit,
+    onOptionLongClick: (SideWindowOption) -> Unit = {},
     onOpenSettings: () -> Unit,
     onEditSideWindow: () -> Unit,
     onOpenProfileSwitcher: () -> Unit,
@@ -365,26 +379,38 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.NIGHT_MODE -> isNightModeEnabled
                                     SideWindowOption.BLOCK_SITE_OPENING -> isSiteBlockedFromOpening
                                     SideWindowOption.DISABLE_DATA_SAVER_SITE -> isDataSaverDisabledForSite
+                                    SideWindowOption.TRANSLATE_PAGE -> isPageTranslated
                                     else -> false
                                 }
                                 val trailingBadge = when (option) {
                                     SideWindowOption.TEXT_SIZE -> "$textZoomPercent%"
                                     SideWindowOption.AD_BLOCKER -> if (blockedAdsCount > 0L) "$blockedAdsCount" else null
-                                    SideWindowOption.DARK_LIGHT_MODE -> if (isDarkTheme) "Dark" else "Light"
+                                    SideWindowOption.DARK_LIGHT_MODE -> themeMode.shortBadgeLabel
                                     SideWindowOption.NIGHT_MODE -> if (isNightModeEnabled) "On" else null
+                                    SideWindowOption.TRANSLATE_PAGE -> if (isPageTranslated) "On" else null
                                     else -> null
                                 }
+                                val supportsLongPressSettings = option == SideWindowOption.AD_BLOCKER ||
+                                    option == SideWindowOption.DATA_SAVER ||
+                                    option == SideWindowOption.TRANSLATE_PAGE
 
                                 SideWindowOptionRow(
                                     option = option,
                                     enabled = enabled,
                                     isToggleOption = option.isToggleOption,
+                                    isDarkTheme = isDarkTheme,
                                     checked = isChecked,
                                     trailingBadge = trailingBadge,
                                     onClick = {
                                         onDismiss()
                                         onOptionClick(option)
-                                    }
+                                    },
+                                    onLongClick = if (supportsLongPressSettings) {
+                                        {
+                                            onDismiss()
+                                            onOptionLongClick(option)
+                                        }
+                                    } else null
                                 )
                             }
 
@@ -705,26 +731,47 @@ private fun SideWindowShortcutTile(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SideWindowOptionRow(
     option: SideWindowOption,
     enabled: Boolean,
     isToggleOption: Boolean = false,
+    isDarkTheme: Boolean = false,
     checked: Boolean,
     trailingBadge: String?,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null
 ) {
+    val haptics = LocalHapticFeedback.current
     val tint = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+    val rowClickable = if (onLongClick != null) {
+        Modifier.combinedClickable(
+            enabled = true,
+            onClick = { if (enabled) onClick() },
+            onLongClick = {
+                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                onLongClick()
+            }
+        )
+    } else {
+        Modifier.clickable(enabled = enabled, onClick = onClick)
+    }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(14.dp))
-            .clickable(enabled = enabled, onClick = onClick)
+            .then(rowClickable)
             .padding(horizontal = 12.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        SideWindowOptionIcon(option = option, tint = if (checked && enabled) MaterialTheme.colorScheme.primary else tint)
+        SideWindowOptionIcon(
+            option = option,
+            tint = if (checked && enabled) MaterialTheme.colorScheme.primary else tint,
+            isDarkTheme = isDarkTheme
+        )
         Text(
             text = option.label,
             style = MaterialTheme.typography.bodyMedium,
@@ -764,7 +811,11 @@ private fun SideWindowOptionRow(
 }
 
 @Composable
-private fun SideWindowOptionIcon(option: SideWindowOption, tint: Color) {
+private fun SideWindowOptionIcon(
+    option: SideWindowOption,
+    tint: Color,
+    isDarkTheme: Boolean = false
+) {
     when (option) {
         SideWindowOption.READER_MODE -> Icon(BreezeIcons.ReaderMode, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.TRANSLATE_PAGE -> Icon(BreezeIcons.Translate, null, tint = tint, modifier = Modifier.size(20.dp))
@@ -777,7 +828,21 @@ private fun SideWindowOptionIcon(option: SideWindowOption, tint: Color) {
         SideWindowOption.CREATE_FAVORITE -> Icon(Icons.Rounded.Star, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.INSTALL_AS_APP -> Icon(Icons.Rounded.Add, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.FIND_IN_PAGE -> Icon(painterResource(R.drawable.ic_find), null, tint = tint, modifier = Modifier.size(20.dp))
-        SideWindowOption.DARK_LIGHT_MODE -> Icon(BreezeIcons.Contrast, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.DARK_LIGHT_MODE -> AnimatedContent(
+            targetState = isDarkTheme,
+            transitionSpec = {
+                (fadeIn(tween(200)) + scaleIn(tween(200), initialScale = 0.78f)) togetherWith
+                    (fadeOut(tween(150)) + scaleOut(tween(150), targetScale = 0.78f))
+            },
+            label = "menu_theme_icon"
+        ) { dark ->
+            Icon(
+                imageVector = if (dark) BreezeIcons.DarkMode else BreezeIcons.LightMode,
+                contentDescription = null,
+                tint = tint,
+                modifier = Modifier.size(20.dp)
+            )
+        }
         SideWindowOption.NIGHT_MODE -> Icon(BreezeIcons.DarkMode, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.EXIT -> Icon(BreezeIcons.ExitApp, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.OPEN_IN_APP -> Icon(Icons.AutoMirrored.Rounded.ArrowForward, null, tint = tint, modifier = Modifier.size(20.dp))

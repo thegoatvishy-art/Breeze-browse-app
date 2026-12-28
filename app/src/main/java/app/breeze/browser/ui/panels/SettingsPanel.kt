@@ -5,12 +5,14 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -24,6 +26,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -48,6 +51,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -60,6 +65,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
@@ -70,6 +76,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -90,25 +97,37 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.launch
 import app.breeze.browser.R
 import app.breeze.browser.browser.AdBlocker
 import app.breeze.browser.browser.adblock.AdBlockCustomConfig
@@ -146,6 +165,8 @@ import app.breeze.browser.data.GrabberSortOrder
 import app.breeze.browser.data.HomeCustomizationState
 import app.breeze.browser.data.HomeShortcutId
 import app.breeze.browser.data.MaterialColorPalette
+import app.breeze.browser.data.PROFILE_WALLPAPER_PRESETS
+import app.breeze.browser.data.ProfileMediaHelper
 import app.breeze.browser.data.SavedCredential
 import app.breeze.browser.data.SearchBarDisplayMode
 import app.breeze.browser.data.SearchBarSwipeAction
@@ -189,6 +210,7 @@ fun SettingsPanel(
     initialSiteHost: String? = null,
     scrollToGrabber: Boolean = false,
     scrollToVideoPlayer: Boolean = false,
+    scrollToTranslate: Boolean = false,
     profiles: List<BrowserProfile>,
     activeProfile: BrowserProfile,
     toolbarStyle: ToolbarStyle,
@@ -212,6 +234,8 @@ fun SettingsPanel(
     remoteSubscriptions: List<AdBlockSubscriptionSource> = emptyList(),
     isUpdatingSubscriptions: Boolean = false,
     subscriptionUpdateProgress: FilterSubscriptionManager.UpdateProgress? = null,
+    downloadingSubscriptionIds: Set<String> = emptySet(),
+    subscriptionProgressMap: Map<String, FilterSubscriptionManager.UpdateProgress> = emptyMap(),
     temporaryDisabledAdBlockHosts: Set<String> = emptySet(),
     blockedAdsCount: Long,
     customFilterDomains: List<String>,
@@ -260,6 +284,7 @@ fun SettingsPanel(
     onToggleRemoteSubscription: (String, Boolean) -> Unit = { _, _ -> },
     onUpdateRemoteSubscription: (String) -> Unit = {},
     onUpdateAllSubscriptions: () -> Unit = {},
+    onEnableAllSubscriptions: () -> Unit = {},
     onAddCustomSubscriptionUrl: (String, String) -> Unit = { _, _ -> },
     onRemoveRemoteSubscription: (String) -> Unit = {},
     onRollbackRemoteSubscription: (String) -> Unit = {},
@@ -275,6 +300,7 @@ fun SettingsPanel(
     onUpdateDownloadSettings: (DownloadSettingsState) -> Unit,
     onUpdateExtraSettings: (ExtraSettingsState) -> Unit,
     onUpdateHomeCustomization: (HomeCustomizationState) -> Unit = {},
+    onUpdateActiveProfileWallpaper: (wallpaperPath: String, wallpaperPreset: String) -> Unit = { _, _ -> },
     onUpdateHiddenContextOptions: (Set<ContextMenuOption>) -> Unit = {},
     onUpdateSideWindowCustomization: (SideWindowCustomizationState) -> Unit = {},
     onUpdateToolbarCustomization: (ToolbarCustomizationState) -> Unit = {},
@@ -307,6 +333,7 @@ fun SettingsPanel(
     onEndPrivateSession: () -> Unit = {},
     onRefreshAllSites: () -> Unit = {},
     onOpenAbout: () -> Unit,
+    onOpenDonate: () -> Unit = onOpenAbout,
     onOpenAboutUrl: (String) -> Unit = {},
     initialUpdateInfo: AppUpdateInfo? = null,
     onUpdateInfoFound: (AppUpdateInfo) -> Unit = {},
@@ -315,6 +342,7 @@ fun SettingsPanel(
 ) {
     var activeSection by remember(initialSection) { mutableStateOf(initialSection) }
     var searchQuery by remember { mutableStateOf("") }
+    var donateScrollToken by remember { mutableIntStateOf(0) }
 
     val listSections = remember(searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -323,6 +351,10 @@ fun SettingsPanel(
                 sec.title.lowercase().contains(q) ||
                 sec.subtitle.lowercase().contains(q)
         }
+    }
+    val showDonationTile = remember(searchQuery) {
+        val q = searchQuery.trim().lowercase()
+        q.isEmpty() || q.contains("donat") || q.contains("support") || q.contains("coffee") || q.contains("upi")
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -360,6 +392,9 @@ fun SettingsPanel(
                                     )
                                 }
                             },
+                            actions = {
+                                DevelopmentNoticeBadge(modifier = Modifier.padding(end = 8.dp))
+                            },
                             colors = TopAppBarDefaults.topAppBarColors(
                                 containerColor = MaterialTheme.colorScheme.background
                             )
@@ -374,8 +409,19 @@ fun SettingsPanel(
                         LazyColumn(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 84.dp),
-                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
+                            if (showDonationTile) {
+                                item {
+                                    DonationHighlightTile(
+                                        compact = true,
+                                        onClick = {
+                                            activeSection = SettingsSection.ABOUT
+                                            donateScrollToken++
+                                        }
+                                    )
+                                }
+                            }
                             item {
                                 Surface(
                                     shape = RoundedCornerShape(20.dp),
@@ -556,7 +602,8 @@ fun SettingsPanel(
                             onBack = onBack,
                             initialUpdateInfo = initialUpdateInfo,
                             onUpdateInfoFound = onUpdateInfoFound,
-                            showBackButton = false
+                            showBackButton = false,
+                            scrollToDonateToken = donateScrollToken
                         )
                     } else {
                     SettingsSubScreen(
@@ -567,6 +614,7 @@ fun SettingsPanel(
                         showBackButton = false,
                         scrollToGrabber = scrollToGrabber && targetSec == SettingsSection.DOWNLOADS,
                         scrollToVideoPlayer = scrollToVideoPlayer && targetSec == SettingsSection.GENERAL,
+                        scrollToTranslate = scrollToTranslate && targetSec == SettingsSection.GENERAL,
                         profiles = profiles,
                         activeProfile = activeProfile,
                         toolbarStyle = toolbarStyle,
@@ -590,6 +638,8 @@ fun SettingsPanel(
                         remoteSubscriptions = remoteSubscriptions,
                         isUpdatingSubscriptions = isUpdatingSubscriptions,
                         subscriptionUpdateProgress = subscriptionUpdateProgress,
+                        downloadingSubscriptionIds = downloadingSubscriptionIds,
+                        subscriptionProgressMap = subscriptionProgressMap,
                         temporaryDisabledAdBlockHosts = temporaryDisabledAdBlockHosts,
                         blockedAdsCount = blockedAdsCount,
                         customFilterDomains = customFilterDomains,
@@ -639,6 +689,7 @@ fun SettingsPanel(
                         onToggleRemoteSubscription = onToggleRemoteSubscription,
                         onUpdateRemoteSubscription = onUpdateRemoteSubscription,
                         onUpdateAllSubscriptions = onUpdateAllSubscriptions,
+                        onEnableAllSubscriptions = onEnableAllSubscriptions,
                         onAddCustomSubscriptionUrl = onAddCustomSubscriptionUrl,
                         onRemoveRemoteSubscription = onRemoveRemoteSubscription,
                         onRollbackRemoteSubscription = onRollbackRemoteSubscription,
@@ -654,6 +705,7 @@ fun SettingsPanel(
                         onUpdateDownloadSettings = onUpdateDownloadSettings,
                         onUpdateExtraSettings = onUpdateExtraSettings,
                         onUpdateHomeCustomization = onUpdateHomeCustomization,
+                        onUpdateActiveProfileWallpaper = onUpdateActiveProfileWallpaper,
                         onUpdateHiddenContextOptions = onUpdateHiddenContextOptions,
                         onUpdateSideWindowCustomization = onUpdateSideWindowCustomization,
                         onUpdateToolbarCustomization = onUpdateToolbarCustomization,
@@ -721,6 +773,7 @@ fun SettingsPanel(
                 showBackButton = true,
                 scrollToGrabber = scrollToGrabber && currentSection == SettingsSection.DOWNLOADS,
                 scrollToVideoPlayer = scrollToVideoPlayer && currentSection == SettingsSection.GENERAL,
+                scrollToTranslate = scrollToTranslate && currentSection == SettingsSection.GENERAL,
                 profiles = profiles,
                 activeProfile = activeProfile,
                 toolbarStyle = toolbarStyle,
@@ -744,6 +797,8 @@ fun SettingsPanel(
                 remoteSubscriptions = remoteSubscriptions,
                 isUpdatingSubscriptions = isUpdatingSubscriptions,
                 subscriptionUpdateProgress = subscriptionUpdateProgress,
+                downloadingSubscriptionIds = downloadingSubscriptionIds,
+                subscriptionProgressMap = subscriptionProgressMap,
                 temporaryDisabledAdBlockHosts = temporaryDisabledAdBlockHosts,
                 blockedAdsCount = blockedAdsCount,
                 customFilterDomains = customFilterDomains,
@@ -793,6 +848,7 @@ fun SettingsPanel(
                 onToggleRemoteSubscription = onToggleRemoteSubscription,
                 onUpdateRemoteSubscription = onUpdateRemoteSubscription,
                 onUpdateAllSubscriptions = onUpdateAllSubscriptions,
+                onEnableAllSubscriptions = onEnableAllSubscriptions,
                 onAddCustomSubscriptionUrl = onAddCustomSubscriptionUrl,
                 onRemoveRemoteSubscription = onRemoveRemoteSubscription,
                 onRollbackRemoteSubscription = onRollbackRemoteSubscription,
@@ -808,6 +864,7 @@ fun SettingsPanel(
                 onUpdateDownloadSettings = onUpdateDownloadSettings,
                 onUpdateExtraSettings = onUpdateExtraSettings,
                 onUpdateHomeCustomization = onUpdateHomeCustomization,
+                onUpdateActiveProfileWallpaper = onUpdateActiveProfileWallpaper,
                 onUpdateHiddenContextOptions = onUpdateHiddenContextOptions,
                 onUpdateSideWindowCustomization = onUpdateSideWindowCustomization,
                 onUpdateToolbarCustomization = onUpdateToolbarCustomization,
@@ -871,6 +928,9 @@ fun SettingsPanel(
                         )
                     }
                 },
+                actions = {
+                    DevelopmentNoticeBadge(modifier = Modifier.padding(end = 12.dp))
+                },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
                 )
@@ -887,6 +947,14 @@ fun SettingsPanel(
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (showDonationTile) {
+                    item {
+                        DonationHighlightTile(
+                            compact = false,
+                            onClick = onOpenDonate
+                        )
+                    }
+                }
                 // Grouped settings list starting with Profiles -> General -> ...
                 item {
                     Surface(
@@ -1092,6 +1160,7 @@ private fun SettingsSubScreen(
     showBackButton: Boolean = true,
     scrollToGrabber: Boolean,
     scrollToVideoPlayer: Boolean,
+    scrollToTranslate: Boolean = false,
     profiles: List<BrowserProfile>,
     activeProfile: BrowserProfile,
     toolbarStyle: ToolbarStyle,
@@ -1115,6 +1184,8 @@ private fun SettingsSubScreen(
     remoteSubscriptions: List<AdBlockSubscriptionSource>,
     isUpdatingSubscriptions: Boolean,
     subscriptionUpdateProgress: FilterSubscriptionManager.UpdateProgress?,
+    downloadingSubscriptionIds: Set<String>,
+    subscriptionProgressMap: Map<String, FilterSubscriptionManager.UpdateProgress>,
     temporaryDisabledAdBlockHosts: Set<String>,
     blockedAdsCount: Long,
     customFilterDomains: List<String>,
@@ -1164,6 +1235,7 @@ private fun SettingsSubScreen(
     onToggleRemoteSubscription: (String, Boolean) -> Unit,
     onUpdateRemoteSubscription: (String) -> Unit,
     onUpdateAllSubscriptions: () -> Unit,
+    onEnableAllSubscriptions: () -> Unit,
     onAddCustomSubscriptionUrl: (String, String) -> Unit,
     onRemoveRemoteSubscription: (String) -> Unit,
     onRollbackRemoteSubscription: (String) -> Unit,
@@ -1179,6 +1251,7 @@ private fun SettingsSubScreen(
     onUpdateDownloadSettings: (DownloadSettingsState) -> Unit,
     onUpdateExtraSettings: (ExtraSettingsState) -> Unit,
     onUpdateHomeCustomization: (HomeCustomizationState) -> Unit,
+    onUpdateActiveProfileWallpaper: (wallpaperPath: String, wallpaperPreset: String) -> Unit = { _, _ -> },
     onUpdateHiddenContextOptions: (Set<ContextMenuOption>) -> Unit,
     onUpdateSideWindowCustomization: (SideWindowCustomizationState) -> Unit,
     onUpdateToolbarCustomization: (ToolbarCustomizationState) -> Unit,
@@ -1277,9 +1350,22 @@ private fun SettingsSubScreen(
     var showScheduleClock by remember { mutableStateOf(false) }
     var showAddCredDialog by remember { mutableStateOf(false) }
     var editingCred by remember { mutableStateOf<SavedCredential?>(null) }
-    var passwordsUnlocked by remember(section) { mutableStateOf(false) }
-    var passwordUnlockError by remember(section) { mutableStateOf<String?>(null) }
-    var revealedCredIds by remember(section) { mutableStateOf<Set<String>>(emptySet()) }
+    var passwordsUnlocked by remember(section, activeProfile.id) { mutableStateOf(false) }
+    var passwordUnlockError by remember(section, activeProfile.id) { mutableStateOf<String?>(null) }
+    var revealedCredIds by remember(section, activeProfile.id) { mutableStateOf<Set<String>>(emptySet()) }
+    val settingsLifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(settingsLifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                revealedCredIds = emptySet()
+            }
+        }
+        settingsLifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            settingsLifecycleOwner.lifecycle.removeObserver(observer)
+            revealedCredIds = emptySet()
+        }
+    }
     var showExportPasswordsConfirm by remember { mutableStateOf(false) }
     var showWipePasswordsConfirm by remember { mutableStateOf(false) }
     var showResetVaultKeyConfirm by remember { mutableStateOf(false) }
@@ -1379,11 +1465,13 @@ private fun SettingsSubScreen(
         }
     }
 
-    LaunchedEffect(scrollToGrabber, scrollToVideoPlayer) {
+    LaunchedEffect(scrollToGrabber, scrollToVideoPlayer, scrollToTranslate) {
         if (scrollToGrabber) {
             listState.animateScrollToItem(4)
         } else if (scrollToVideoPlayer) {
             listState.animateScrollToItem(3)
+        } else if (scrollToTranslate) {
+            listState.animateScrollToItem(0)
         }
     }
 
@@ -1513,8 +1601,8 @@ private fun SettingsSubScreen(
                                 showDivider = true
                             )
                             SettingsOptionRow(
-                                title = "Edit DP, avatar & wallpaper",
-                                subtitle = "Choose from 10 default avatars, custom photo, or home background",
+                                title = "Edit DP & avatar",
+                                subtitle = "Choose from 10 default avatars or a custom photo",
                                 selected = false,
                                 showDivider = false,
                                 onClick = { onEditProfile(activeProfile) }
@@ -2240,6 +2328,14 @@ private fun SettingsSubScreen(
                         // A) Home Page Setting
                         CustomizationSubSection.HOME_PAGE -> {
                             item {
+                                HomeWallpaperSettingsGroup(
+                                    profileId = activeProfile.id,
+                                    wallpaperPath = activeProfile.wallpaperPath,
+                                    wallpaperPreset = activeProfile.wallpaperPreset,
+                                    onUpdateWallpaper = onUpdateActiveProfileWallpaper
+                                )
+                            }
+                            item {
                                 SettingsGroup("Date, Time & Top Icons") {
                                     SettingsSwitchRow(
                                         title = "Show Date and Time",
@@ -2353,24 +2449,24 @@ private fun SettingsSubScreen(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            .padding(vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        Text("Shortcuts layout", style = MaterialTheme.typography.bodyLarge)
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            TileLayoutStyle.entries.filter { it != TileLayoutStyle.COLORED }.forEach { style ->
-                                                FilterChip(
-                                                    selected = homeCustomization.shortcutsLayout == style ||
-                                                        (homeCustomization.shortcutsLayout == TileLayoutStyle.COLORED && style == TileLayoutStyle.ROUND),
-                                                    onClick = { onUpdateHomeCustomization(homeCustomization.copy(shortcutsLayout = style)) },
-                                                    label = { Text(style.label) },
-                                                    shape = CircleShape
-                                                )
+                                        Text(
+                                            text = "Shortcut icon shapes",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                        HorizontalIconShapeSelectorRow(
+                                            selectedStyle = if (homeCustomization.shortcutsLayout == TileLayoutStyle.COLORED) {
+                                                TileLayoutStyle.ROUND
+                                            } else {
+                                                homeCustomization.shortcutsLayout
+                                            },
+                                            onSelect = { style ->
+                                                onUpdateHomeCustomization(homeCustomization.copy(shortcutsLayout = style))
                                             }
-                                        }
+                                        )
                                     }
                                 }
                             }
@@ -2434,24 +2530,24 @@ private fun SettingsSubScreen(
                                         Column(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                                .padding(vertical = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
-                                            Text("Favorites layout", style = MaterialTheme.typography.bodyLarge)
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                TileLayoutStyle.entries.filter { it != TileLayoutStyle.COLORED }.forEach { style ->
-                                                    FilterChip(
-                                                        selected = homeCustomization.favoritesLayout == style ||
-                                                            (homeCustomization.favoritesLayout == TileLayoutStyle.COLORED && style == TileLayoutStyle.ROUND),
-                                                        onClick = { onUpdateHomeCustomization(homeCustomization.copy(favoritesLayout = style)) },
-                                                        label = { Text(style.label) },
-                                                        shape = CircleShape
-                                                    )
+                                            Text(
+                                                text = "Favourite icon shapes",
+                                                style = MaterialTheme.typography.bodyLarge,
+                                                modifier = Modifier.padding(horizontal = 16.dp)
+                                            )
+                                            HorizontalIconShapeSelectorRow(
+                                                selectedStyle = if (homeCustomization.favoritesLayout == TileLayoutStyle.COLORED) {
+                                                    TileLayoutStyle.ROUND
+                                                } else {
+                                                    homeCustomization.favoritesLayout
+                                                },
+                                                onSelect = { style ->
+                                                    onUpdateHomeCustomization(homeCustomization.copy(favoritesLayout = style))
                                                 }
-                                            }
+                                            )
                                         }
                                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 16.dp))
                                     }
@@ -3013,22 +3109,53 @@ private fun SettingsSubScreen(
                                 },
                                 showDivider = true
                             )
-                            SettingsActionRow(
-                                title = if (isUpdatingSubscriptions) "Updating subscriptions..." else "Update enabled lists now",
-                                subtitle = subscriptionUpdateProgress?.let {
-                                    "Downloading ${it.subscriptionName} (${it.currentIndex + 1}/${it.totalCount})"
-                                } ?: "Downloads, validates, deduplicates & caches snapshots",
-                                showDivider = true,
-                                onClick = { if (!isUpdatingSubscriptions) onUpdateAllSubscriptions() }
-                            )
-                            if (isUpdatingSubscriptions) {
-                                val progress = subscriptionUpdateProgress?.fraction ?: 0f
-                                LinearProgressIndicator(
-                                    progress = { if (progress > 0f) progress else 0.15f },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                            val activeCount = downloadingSubscriptionIds.size
+                            val anyDisabled = remoteSubscriptions.any { !it.enabled }
+                            if (anyDisabled) {
+                                SettingsActionRow(
+                                    title = "Enable & download all",
+                                    subtitle = "Turns on all filter lists and downloads missing ones in parallel",
+                                    showDivider = true,
+                                    onClick = onEnableAllSubscriptions
                                 )
+                            }
+                            SettingsActionRow(
+                                title = if (activeCount > 0) "Downloading $activeCount filter(s)..." else "Update enabled lists now",
+                                subtitle = if (activeCount > 0) {
+                                    val names = remoteSubscriptions
+                                        .filter { it.id in downloadingSubscriptionIds }
+                                        .joinToString(", ") { it.name }
+                                    "Active: $names"
+                                } else {
+                                    subscriptionUpdateProgress?.let {
+                                        "Downloading ${it.subscriptionName} (${it.currentIndex + 1}/${it.totalCount})"
+                                    } ?: "Downloads, validates, deduplicates & caches snapshots"
+                                },
+                                showDivider = true,
+                                onClick = onUpdateAllSubscriptions
+                            )
+                            if (activeCount > 0) {
+                                val avgFraction = subscriptionProgressMap.values
+                                    .mapNotNull { p ->
+                                        if (p.totalBytes > 0L) (p.bytesRead.toFloat() / p.totalBytes.toFloat()).coerceIn(0f, 1f) else null
+                                    }
+                                    .takeIf { it.isNotEmpty() }
+                                    ?.average()
+                                    ?.toFloat()
+                                if (avgFraction != null) {
+                                    LinearProgressIndicator(
+                                        progress = { avgFraction.coerceIn(0.05f, 1f) },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    )
+                                } else {
+                                    LinearProgressIndicator(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                                    )
+                                }
                             }
                             SettingsActionRow(
                                 title = "Add custom filter URL",
@@ -3039,9 +3166,20 @@ private fun SettingsSubScreen(
 
                             val dateFmt = remember { SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()) }
                             remoteSubscriptions.forEachIndexed { idx, sub ->
+                                val isRowDownloading = sub.id in downloadingSubscriptionIds
+                                val rowProgress = subscriptionProgressMap[sub.id]
+                                val rowFraction = rowProgress?.takeIf { it.totalBytes > 0L }?.let {
+                                    (it.bytesRead.toFloat() / it.totalBytes.toFloat()).coerceIn(0f, 1f)
+                                }
                                 val statusLine = buildString {
                                     append(sub.regionLabel)
-                                    if (sub.lastUpdatedMs > 0L) {
+                                    if (isRowDownloading) {
+                                        if (rowFraction != null) {
+                                            append(" · Downloading ${(rowFraction * 100).toInt()}%")
+                                        } else {
+                                            append(" · Downloading...")
+                                        }
+                                    } else if (sub.lastUpdatedMs > 0L) {
                                         append(" · Updated ${dateFmt.format(Date(sub.lastUpdatedMs))}")
                                         append(" · ${sub.validRuleCount} rules")
                                         if (sub.duplicateRemovedCount > 0) {
@@ -3070,9 +3208,13 @@ private fun SettingsSubScreen(
                                             Text(
                                                 text = statusLine,
                                                 style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                color = if (isRowDownloading) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
                                             )
-                                            if (!sub.lastError.isNullOrBlank()) {
+                                            if (!isRowDownloading && !sub.lastError.isNullOrBlank()) {
                                                 Text(
                                                     text = "Last update error: ${sub.lastError}",
                                                     style = MaterialTheme.typography.labelSmall,
@@ -3080,15 +3222,26 @@ private fun SettingsSubScreen(
                                                 )
                                             }
                                         }
-                                        IconButton(
-                                            onClick = { if (!isUpdatingSubscriptions) onUpdateRemoteSubscription(sub.id) },
-                                            enabled = !isUpdatingSubscriptions
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.Refresh,
-                                                contentDescription = "Update ${sub.name}",
-                                                modifier = Modifier.size(18.dp)
-                                            )
+                                        if (isRowDownloading) {
+                                            Box(
+                                                modifier = Modifier.size(48.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(18.dp),
+                                                    strokeWidth = 2.dp
+                                                )
+                                            }
+                                        } else {
+                                            IconButton(
+                                                onClick = { onUpdateRemoteSubscription(sub.id) }
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Refresh,
+                                                    contentDescription = "Update ${sub.name}",
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                            }
                                         }
                                         if (!sub.isBuiltIn) {
                                             IconButton(onClick = { onRemoveRemoteSubscription(sub.id) }) {
@@ -3103,6 +3256,22 @@ private fun SettingsSubScreen(
                                             checked = sub.enabled,
                                             onCheckedChange = { checked -> onToggleRemoteSubscription(sub.id, checked) }
                                         )
+                                    }
+                                    if (isRowDownloading) {
+                                        if (rowFraction != null) {
+                                            LinearProgressIndicator(
+                                                progress = { rowFraction.coerceIn(0.05f, 1f) },
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 6.dp, end = 10.dp)
+                                            )
+                                        } else {
+                                            LinearProgressIndicator(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 6.dp, end = 10.dp)
+                                            )
+                                        }
                                     }
                                     if (sub.hasRollbackSnapshot) {
                                         Row(
@@ -4613,6 +4782,18 @@ private fun SettingsSubScreen(
         var user by remember(currentEdit) { mutableStateOf(currentEdit?.username ?: "") }
         var pass by remember(currentEdit) { mutableStateOf(currentEdit?.password ?: "") }
         var showPass by remember(currentEdit) { mutableStateOf(false) }
+        DisposableEffect(settingsLifecycleOwner, currentEdit) {
+            val observer = LifecycleEventObserver { _, event ->
+                if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                    showPass = false
+                }
+            }
+            settingsLifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                settingsLifecycleOwner.lifecycle.removeObserver(observer)
+                showPass = false
+            }
+        }
         val passStrength = remember(pass) { PasswordSecurityHelper.assessPasswordStrength(pass) }
         val matchesOtherSite = remember(pass, currentEdit, credentials.toList()) {
             pass.isNotEmpty() && credentials.any { it.id != currentEdit?.id && it.password == pass }
@@ -5309,3 +5490,513 @@ private fun formatTreeUriDisplay(uri: Uri): String {
     }
     return last.ifBlank { uri.toString() }
 }
+
+@Composable
+private fun DevelopmentNoticeBadge(modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = CircleShape,
+        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.78f),
+        border = BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+    ) {
+        Text(
+            text = "In Development · Bugs may occur",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Medium
+            ),
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
+private fun DonationHighlightTile(
+    compact: Boolean,
+    onClick: () -> Unit
+) {
+    val colors = MaterialTheme.colorScheme
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(22.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(22.dp),
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.28f))
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.horizontalGradient(
+                        listOf(
+                            colors.primaryContainer.copy(alpha = 0.92f),
+                            colors.tertiaryContainer.copy(alpha = 0.76f)
+                        )
+                    )
+                )
+                .padding(horizontal = if (compact) 12.dp else 16.dp, vertical = if (compact) 12.dp else 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = colors.primary.copy(alpha = 0.16f),
+                    modifier = Modifier.size(if (compact) 38.dp else 44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Rounded.Favorite,
+                            contentDescription = "Support Breeze Browser",
+                            tint = colors.primary,
+                            modifier = Modifier.size(if (compact) 20.dp else 22.dp)
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "Enjoying Breeze? Your support keeps independent development alive. ❤️",
+                        style = (if (compact) MaterialTheme.typography.bodySmall else MaterialTheme.typography.bodyMedium)
+                            .copy(fontWeight = FontWeight.SemiBold),
+                        color = colors.onPrimaryContainer,
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = colors.primary
+                    ) {
+                        Text(
+                            text = "Support",
+                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                            color = colors.onPrimary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = colors.onPrimaryContainer.copy(alpha = 0.8f),
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HomeWallpaperSettingsGroup(
+    profileId: String,
+    wallpaperPath: String,
+    wallpaperPreset: String,
+    onUpdateWallpaper: (wallpaperPath: String, wallpaperPreset: String) -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val customBitmap by produceState<Bitmap?>(initialValue = null, wallpaperPath) {
+        value = if (wallpaperPath.isNotBlank()) {
+            ProfileMediaHelper.decodeBitmap(wallpaperPath, 300)
+        } else {
+            null
+        }
+    }
+
+    fun handlePickedWallpaper(uri: Uri?) {
+        if (uri == null) return
+        scope.launch {
+            val savedPath = ProfileMediaHelper.saveProfileWallpaper(context, profileId, uri)
+            if (!savedPath.isNullOrBlank()) {
+                onUpdateWallpaper(savedPath, "custom")
+                Toast.makeText(context, "Wallpaper updated", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, "Could not load selected image", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val openDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> handlePickedWallpaper(uri) }
+
+    val getContentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri -> handlePickedWallpaper(uri) }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri -> handlePickedWallpaper(uri) }
+
+    fun launchWallpaperPicker() {
+        runCatching {
+            photoPickerLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        }.onFailure {
+            runCatching {
+                getContentLauncher.launch("image/*")
+            }.onFailure {
+                runCatching {
+                    openDocLauncher.launch(arrayOf("image/*"))
+                }.onFailure {
+                    Toast.makeText(context, "No image picker available on this device", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
+    val hasCustomWallpaper = wallpaperPath.isNotBlank()
+    val colors = MaterialTheme.colorScheme
+
+    SettingsGroup("Wallpaper") {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Swipe to pick a background preset or add your own photo",
+                style = MaterialTheme.typography.bodySmall,
+                color = colors.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            LazyRow(
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                items(PROFILE_WALLPAPER_PRESETS, key = { it.id }) { preset ->
+                    val isSelected = !hasCustomWallpaper && wallpaperPreset == preset.id
+                    Surface(
+                        modifier = Modifier
+                            .size(width = 76.dp, height = 104.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { onUpdateWallpaper("", preset.id) },
+                        shape = RoundedCornerShape(16.dp),
+                        color = colors.surfaceContainerHigh,
+                        border = BorderStroke(
+                            width = if (isSelected) 2.5.dp else 1.dp,
+                            color = if (isSelected) colors.primary else colors.outlineVariant.copy(alpha = 0.6f)
+                        )
+                    ) {
+                        Box(modifier = Modifier.fillMaxSize()) {
+                            if (preset.colors.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.verticalGradient(preset.colors.map { Color(it) })
+                                        )
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(colors.surfaceContainerHighest),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "Default",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
+                                        color = colors.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                            if (isSelected) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = colors.primary,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .size(20.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Selected",
+                                            tint = colors.onPrimary,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            if (preset.colors.isNotEmpty()) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.45f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(horizontal = 5.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = preset.label.substringBefore(" "),
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (hasCustomWallpaper) {
+                    item(key = "custom_wallpaper_preview") {
+                        val isSelected = wallpaperPreset == "custom" || hasCustomWallpaper
+                        val bmp = customBitmap
+                        Surface(
+                            modifier = Modifier
+                                .size(width = 76.dp, height = 104.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .clickable { onUpdateWallpaper(wallpaperPath, "custom") },
+                            shape = RoundedCornerShape(16.dp),
+                            color = colors.surfaceContainerHigh,
+                            border = BorderStroke(
+                                width = if (isSelected) 2.5.dp else 1.dp,
+                                color = if (isSelected) colors.primary else colors.outlineVariant.copy(alpha = 0.6f)
+                            )
+                        ) {
+                            Box(modifier = Modifier.fillMaxSize()) {
+                                if (bmp != null) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "Custom wallpaper",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                } else {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(6.dp),
+                                        verticalArrangement = Arrangement.Center,
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Info,
+                                            contentDescription = "Missing wallpaper image",
+                                            tint = colors.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = "Missing",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = colors.onSurfaceVariant,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
+                                if (isSelected) {
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = colors.primary,
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(20.dp)
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Selected",
+                                                tint = colors.onPrimary,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.Black.copy(alpha = 0.5f),
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(horizontal = 5.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Custom",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                item(key = "add_custom_wallpaper") {
+                    Surface(
+                        modifier = Modifier
+                            .size(width = 76.dp, height = 104.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .clickable { launchWallpaperPicker() },
+                        shape = RoundedCornerShape(16.dp),
+                        color = colors.secondaryContainer.copy(alpha = 0.55f),
+                        border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.45f))
+                    ) {
+                        Column(
+                            modifier = Modifier.fillMaxSize(),
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "Add custom wallpaper",
+                                tint = colors.primary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = "Add",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = colors.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+            }
+            if (hasCustomWallpaper) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = { onUpdateWallpaper("", "none") }) {
+                        Text("Remove custom wallpaper")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HorizontalIconShapeSelectorRow(
+    selectedStyle: TileLayoutStyle,
+    onSelect: (TileLayoutStyle) -> Unit
+) {
+    val options = remember { TileLayoutStyle.entries.filter { it != TileLayoutStyle.COLORED } }
+    val colors = MaterialTheme.colorScheme
+    LazyRow(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(options, key = { it.name }) { style ->
+            val isSelected = selectedStyle == style
+            val shortLabel = when (style) {
+                TileLayoutStyle.PILL -> "Pill"
+                TileLayoutStyle.ROUND -> "Round"
+                TileLayoutStyle.SQUIRCLE -> "Squircle"
+                TileLayoutStyle.NONE -> "None"
+                TileLayoutStyle.HIDDEN -> "Hidden"
+                TileLayoutStyle.COLORED -> "Colored"
+            }
+            Surface(
+                modifier = Modifier
+                    .size(width = 86.dp, height = 68.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onSelect(style) },
+                shape = RoundedCornerShape(16.dp),
+                color = if (isSelected) colors.primaryContainer.copy(alpha = 0.72f) else colors.surfaceContainerHigh,
+                border = BorderStroke(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) colors.primary else colors.outlineVariant.copy(alpha = 0.6f)
+                )
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (isSelected) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(colors.primary)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        when (style) {
+                            TileLayoutStyle.PILL -> Box(
+                                modifier = Modifier
+                                    .size(width = 36.dp, height = 18.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.35f))
+                            )
+                            TileLayoutStyle.ROUND -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.35f))
+                            )
+                            TileLayoutStyle.SQUIRCLE -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.35f))
+                            )
+                            TileLayoutStyle.NONE -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .border(
+                                        1.5.dp,
+                                        if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.45f),
+                                        RoundedCornerShape(6.dp)
+                                    )
+                            )
+                            TileLayoutStyle.HIDDEN -> Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Hidden",
+                                tint = if (isSelected) colors.primary else colors.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            TileLayoutStyle.COLORED -> Unit
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = shortLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = if (isSelected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

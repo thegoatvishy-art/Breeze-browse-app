@@ -202,10 +202,11 @@ class BreezeUpgradesTest {
         assertEquals(app.breeze.browser.data.SideWindowShortcutLayout.COLORED, defaults.shortcutLayout)
 
         val (toggles, actions) = app.breeze.browser.data.SideWindowOption.partitionVisibleOptions(emptySet())
-        assertEquals(10, toggles.size)
-        assertEquals(11, actions.size)
+        assertEquals(11, toggles.size)
+        assertEquals(10, actions.size)
         assertTrue(app.breeze.browser.data.SideWindowOption.DARK_LIGHT_MODE in toggles)
         assertTrue(app.breeze.browser.data.SideWindowOption.NIGHT_MODE in toggles)
+        assertTrue(app.breeze.browser.data.SideWindowOption.TRANSLATE_PAGE in toggles)
         assertTrue(toggles.all { it.isToggleOption })
         assertTrue(actions.none { it.isToggleOption })
 

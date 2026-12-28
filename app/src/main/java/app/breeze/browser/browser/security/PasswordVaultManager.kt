@@ -637,4 +637,177 @@ object PasswordSecurityHelper {
         sb.append('}')
         return sb.toString()
     }
+
+    fun normalizeCredentialHost(rawHostOrUrl: String): String =
+        SiteSecurityValidator.normalizeAndValidateHost(rawHostOrUrl)
+
+    fun findMatchingCredentials(
+        credentials: List<SavedCredential>,
+        activePageUrl: String
+    ): List<SavedCredential> {
+        val seenKeys = HashSet<String>()
+        val matched = mutableListOf<SavedCredential>()
+        for (cred in credentials) {
+            if (!isStrictOriginMatch(cred.host, activePageUrl)) continue
+            val normHost = normalizeCredentialHost(cred.host)
+            val normUser = cred.username.trim()
+            val key = "$normHost\u0000$normUser"
+            if (seenKeys.add(key)) {
+                matched.add(cred)
+            }
+        }
+        return matched
+    }
+
+    fun upsertOrDetectDuplicate(
+        credentials: List<SavedCredential>,
+        hostOrUrl: String,
+        rawUsername: String,
+        password: String,
+        idGenerator: () -> String,
+        nowMs: Long
+    ): CredentialUpsertResult {
+        val normHost = normalizeCredentialHost(hostOrUrl).ifBlank { hostOrUrl.trim().lowercase() }
+        val cleanUser = rawUsername.trim()
+        val existingIdx = credentials.indexOfFirst {
+            normalizeCredentialHost(it.host) == normHost &&
+                it.username.trim() == cleanUser
+        }
+        if (existingIdx >= 0) {
+            val existing = credentials[existingIdx]
+            if (existing.password == password) {
+                return CredentialUpsertResult(
+                    updatedList = credentials,
+                    outcome = CredentialUpsertOutcome.ALREADY_SAVED,
+                    host = normHost,
+                    username = cleanUser
+                )
+            }
+            val updated = credentials.toMutableList()
+            updated[existingIdx] = existing.copy(
+                host = normHost,
+                username = cleanUser,
+                password = password,
+                updatedAtMs = nowMs
+            )
+            return CredentialUpsertResult(
+                updatedList = updated,
+                outcome = CredentialUpsertOutcome.UPDATED,
+                host = normHost,
+                username = cleanUser
+            )
+        }
+        val added = SavedCredential(
+            id = idGenerator(),
+            host = normHost,
+            username = cleanUser,
+            password = password,
+            updatedAtMs = nowMs
+        )
+        return CredentialUpsertResult(
+            updatedList = listOf(added) + credentials,
+            outcome = CredentialUpsertOutcome.ADDED,
+            host = normHost,
+            username = cleanUser
+        )
+    }
+
+    /**
+     * Computes viewport-clamped anchor coordinates (px) for the compact Autofill popup,
+     * placing it cleanly below the focused field or flipping above if space near the bottom/IME is tight.
+     */
+    fun computeAutofillPlacement(
+        containerWidthPx: Int,
+        containerHeightPx: Int,
+        popupWidthPx: Int,
+        popupHeightPx: Int,
+        anchor: AutofillAnchorRect,
+        topClearancePx: Int,
+        bottomClearancePx: Int,
+        edgeMarginPx: Int,
+        gapPx: Int
+    ): AutofillPlacement {
+        if (containerWidthPx <= 0 || containerHeightPx <= 0) {
+            return AutofillPlacement(xPx = edgeMarginPx, yPx = topClearancePx, placedAboveField = false)
+        }
+        val safeW = containerWidthPx
+        val safeH = containerHeightPx
+        val maxX = (safeW - popupWidthPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
+        val anchorLeftPx = (anchor.leftRatio.coerceIn(0f, 1f) * safeW).toInt()
+        val xPx = anchorLeftPx.coerceIn(edgeMarginPx, maxX)
+
+        val fieldTopPx = (anchor.topRatio.coerceIn(0f, 1f) * safeH).toInt()
+        val fieldBottomPx = (anchor.bottomRatio.coerceIn(0f, 1f) * safeH).toInt()
+            .coerceAtLeast(fieldTopPx)
+
+        val maxBottomAllowed = (safeH - bottomClearancePx - edgeMarginPx).coerceAtLeast(topClearancePx + popupHeightPx)
+        val belowY = fieldBottomPx + gapPx
+        val aboveY = fieldTopPx - gapPx - popupHeightPx
+
+        return if (belowY + popupHeightPx <= maxBottomAllowed) {
+            AutofillPlacement(
+                xPx = xPx,
+                yPx = belowY.coerceAtLeast(topClearancePx + edgeMarginPx),
+                placedAboveField = false
+            )
+        } else if (aboveY >= topClearancePx + edgeMarginPx) {
+            AutofillPlacement(
+                xPx = xPx,
+                yPx = aboveY,
+                placedAboveField = true
+            )
+        } else {
+            val clampedY = belowY.coerceIn(
+                topClearancePx + edgeMarginPx,
+                (maxBottomAllowed - popupHeightPx).coerceAtLeast(topClearancePx + edgeMarginPx)
+            )
+            AutofillPlacement(
+                xPx = xPx,
+                yPx = clampedY,
+                placedAboveField = clampedY < fieldTopPx
+            )
+        }
+    }
+
+    /**
+     * Returns true when a user modifies or clears a previously autofilled field and has matching
+     * credentials for the active secure origin, allowing the autofill popup to reappear cleanly.
+     */
+    fun shouldReappearAfterEdit(
+        hasPreviouslyAutofilledInTab: Boolean,
+        isHttpsActivePage: Boolean,
+        isIncognito: Boolean,
+        autofillEnabled: Boolean,
+        hasMatchingCredentials: Boolean
+    ): Boolean = hasPreviouslyAutofilledInTab &&
+        isHttpsActivePage &&
+        !isIncognito &&
+        autofillEnabled &&
+        hasMatchingCredentials
 }
+
+enum class CredentialUpsertOutcome {
+    ALREADY_SAVED,
+    UPDATED,
+    ADDED
+}
+
+data class CredentialUpsertResult(
+    val updatedList: List<SavedCredential>,
+    val outcome: CredentialUpsertOutcome,
+    val host: String,
+    val username: String
+)
+
+data class AutofillAnchorRect(
+    val leftRatio: Float,
+    val topRatio: Float,
+    val rightRatio: Float,
+    val bottomRatio: Float
+)
+
+data class AutofillPlacement(
+    val xPx: Int,
+    val yPx: Int,
+    val placedAboveField: Boolean
+)

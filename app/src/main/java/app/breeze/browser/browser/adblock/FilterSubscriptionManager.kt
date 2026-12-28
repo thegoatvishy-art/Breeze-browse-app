@@ -132,6 +132,35 @@ object FilterSubscriptionManager {
         val error: String? = null
     )
 
+    /**
+     * Merges a completed download's metadata into the *latest* subscription list without
+     * clobbering concurrent user toggles (`enabled`) or resurrecting deleted custom filters.
+     */
+    fun mergeSubscriptionOutcome(
+        currentList: List<AdBlockSubscriptionSource>,
+        outcome: SubscriptionUpdateOutcome
+    ): List<AdBlockSubscriptionSource> {
+        val targetId = outcome.subscription.id
+        var matched = false
+        val merged = currentList.map { existing ->
+            if (existing.id == targetId) {
+                matched = true
+                existing.copy(
+                    previousUpdatedMs = outcome.subscription.previousUpdatedMs,
+                    lastUpdatedMs = outcome.subscription.lastUpdatedMs,
+                    validRuleCount = outcome.subscription.validRuleCount,
+                    unsupportedRuleCount = outcome.subscription.unsupportedRuleCount,
+                    duplicateRemovedCount = outcome.subscription.duplicateRemovedCount,
+                    lastError = outcome.subscription.lastError,
+                    hasRollbackSnapshot = outcome.subscription.hasRollbackSnapshot
+                )
+            } else {
+                existing
+            }
+        }
+        return if (matched) merged else currentList
+    }
+
     fun isValidSubscriptionUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return false

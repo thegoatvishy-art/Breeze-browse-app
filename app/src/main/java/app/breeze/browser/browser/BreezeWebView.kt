@@ -70,6 +70,10 @@ data class WebViewCallbacks(
     val onBlockedSiteNavigation: (host: String) -> Unit = {},
     val onPasswordFormSubmitted: (host: String, username: String, password: String) -> Unit = { _, _, _ -> },
     val onPasswordFieldFocused: (host: String) -> Unit = {},
+    val onPasswordFieldFocusedRect: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit = { _, _, _, _, _ -> },
+    val onPasswordFieldRectUpdated: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit = { _, _, _, _, _ -> },
+    val onPasswordFocusLost: (host: String) -> Unit = {},
+    val onCredentialEditedAfterFill: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit = { _, _, _, _, _ -> },
     val onEnterWebsiteFullscreen: (
         customView: android.view.View,
         callback: WebChromeClient.CustomViewCallback,
@@ -529,6 +533,59 @@ object BreezeWebViewFactory {
         return "https://translate.google.com/translate?sl=auto&tl=$safeLang&u=$encoded"
     }
 
+    fun isTranslatedPageUrl(url: String): Boolean {
+        if (url.isBlank()) return false
+        val parsed = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return false
+        val host = parsed.host?.lowercase()?.removeSuffix(".") ?: return false
+        val path = parsed.rawPath.orEmpty()
+        if (host.endsWith(".translate.goog")) return true
+        if (host.startsWith("translate.google.") && (path.startsWith("/translate") || path.startsWith("/website"))) {
+            return extractQueryParam(parsed.rawQuery, "u") != null
+        }
+        return false
+    }
+
+    fun extractOriginalUrlFromTranslate(url: String): String? {
+        if (url.isBlank()) return null
+        val parsed = runCatching { java.net.URI(url.trim()) }.getOrNull() ?: return null
+        val host = parsed.host?.lowercase()?.removeSuffix(".") ?: return null
+        val path = parsed.rawPath.orEmpty()
+        if (host.startsWith("translate.google.") && (path.startsWith("/translate") || path.startsWith("/website"))) {
+            val rawTarget = extractQueryParam(parsed.rawQuery, "u") ?: return null
+            val decoded = runCatching {
+                java.net.URLDecoder.decode(rawTarget, StandardCharsets.UTF_8.name())
+            }.getOrNull()?.trim().orEmpty()
+            return decoded.takeIf { it.startsWith("https://") || it.startsWith("http://") }
+        }
+        if (host.endsWith(".translate.goog")) {
+            val encodedHost = host.removeSuffix(".translate.goog")
+            if (encodedHost.isBlank()) return null
+            val restoredHost = encodedHost
+                .replace("--", "\u0000")
+                .replace("-", ".")
+                .replace("\u0000", "-")
+            val filteredQuery = parsed.rawQuery
+                ?.split('&')
+                ?.filter { pair ->
+                    val key = pair.substringBefore('=').lowercase()
+                    key.isNotEmpty() && !key.startsWith("_x_tr_")
+                }
+                ?.joinToString("&")
+                ?.takeIf { it.isNotEmpty() }
+            val queryPart = if (filteredQuery != null) "?$filteredQuery" else ""
+            val fragPart = parsed.rawFragment?.takeIf { it.isNotEmpty() }?.let { "#$it" }.orEmpty()
+            val scheme = parsed.scheme?.lowercase()?.takeIf { it == "http" || it == "https" } ?: "https"
+            return "$scheme://$restoredHost${path.ifEmpty { "/" }}$queryPart$fragPart"
+        }
+        return null
+    }
+
+    private fun extractQueryParam(rawQuery: String?, key: String): String? {
+        if (rawQuery.isNullOrBlank()) return null
+        val prefix = "$key="
+        return rawQuery.split('&').firstOrNull { it.startsWith(prefix) }?.substring(prefix.length)
+    }
+
     fun buildTranslateTextUrl(text: String, targetLang: String = "en"): String {
         val encoded = URLEncoder.encode(text, StandardCharsets.UTF_8.name())
         val safeLang = sanitizeTranslateLang(targetLang)
@@ -633,8 +690,19 @@ object BreezeWebViewFactory {
                     onSubmit = { host, user, pass ->
                         callbacksProvider().onPasswordFormSubmitted(host, user, pass)
                     },
-                    onFocus = { host ->
-                        callbacksProvider().onPasswordFieldFocused(host)
+                    onFocus = { host, left, top, right, bottom ->
+                        val cb = callbacksProvider()
+                        cb.onPasswordFieldFocused(host)
+                        cb.onPasswordFieldFocusedRect(host, left, top, right, bottom)
+                    },
+                    onRectUpdate = { host, left, top, right, bottom ->
+                        callbacksProvider().onPasswordFieldRectUpdated(host, left, top, right, bottom)
+                    },
+                    onFocusLost = { host ->
+                        callbacksProvider().onPasswordFocusLost(host)
+                    },
+                    onEditedAfterFill = { host, left, top, right, bottom ->
+                        callbacksProvider().onCredentialEditedAfterFill(host, left, top, right, bottom)
                     }
                 ),
                 "BreezePasswordBridge"
@@ -1834,31 +1902,92 @@ object BreezeWebViewFactory {
         private val activeMainFrameHost: AtomicReference<String>,
         private val activeMainFrameIsHttps: AtomicBoolean,
         private val onSubmit: (host: String, username: String, password: String) -> Unit,
-        private val onFocus: (host: String) -> Unit
+        private val onFocus: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit,
+        private val onRectUpdate: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit = { _, _, _, _, _ -> },
+        private val onFocusLost: (host: String) -> Unit = {},
+        private val onEditedAfterFill: (host: String, leftRatio: Float, topRatio: Float, rightRatio: Float, bottomRatio: Float) -> Unit = { _, _, _, _, _ -> }
     ) {
         private val mainHandler = Handler(Looper.getMainLooper())
 
-        @JavascriptInterface
-        fun onCredentialsSubmitted(host: String?, username: String?, password: String?) {
-            if (!activeMainFrameIsHttps.get()) return
+        private fun validMainFrameHost(host: String?): String? {
+            if (!activeMainFrameIsHttps.get()) return null
             val h = SiteSecurityValidator.normalizeAndValidateHost(host.orEmpty())
             val expected = SiteSecurityValidator.normalizeAndValidateHost(activeMainFrameHost.get())
+            return if (h.isNotEmpty() && expected.isNotEmpty() && h == expected) h else null
+        }
+
+        private fun clampRatio(value: Float): Float =
+            if (value.isFinite()) value.coerceIn(0f, 1f) else 0f
+
+        @JavascriptInterface
+        fun onCredentialsSubmitted(host: String?, username: String?, password: String?) {
+            val h = validMainFrameHost(host) ?: return
             val u = username.orEmpty().trim().take(256)
             val p = password.orEmpty().take(512)
             // Only accept submissions from the active HTTPS main-frame origin.
-            if (h.isNotEmpty() && expected.isNotEmpty() && h == expected && u.isNotEmpty() && p.isNotEmpty()) {
+            if (u.isNotEmpty() && p.isNotEmpty()) {
                 mainHandler.post { onSubmit(h, u, p) }
             }
         }
 
         @JavascriptInterface
         fun onPasswordFocused(host: String?) {
-            if (!activeMainFrameIsHttps.get()) return
-            val h = SiteSecurityValidator.normalizeAndValidateHost(host.orEmpty())
-            val expected = SiteSecurityValidator.normalizeAndValidateHost(activeMainFrameHost.get())
-            if (h.isNotEmpty() && expected.isNotEmpty() && h == expected) {
-                mainHandler.post { onFocus(h) }
-            }
+            val h = validMainFrameHost(host) ?: return
+            mainHandler.post { onFocus(h, 0.08f, 0.28f, 0.92f, 0.36f) }
+        }
+
+        @JavascriptInterface
+        fun onPasswordFocusedRect(
+            host: String?,
+            leftRatio: Float,
+            topRatio: Float,
+            rightRatio: Float,
+            bottomRatio: Float
+        ) {
+            val h = validMainFrameHost(host) ?: return
+            val l = clampRatio(leftRatio)
+            val t = clampRatio(topRatio)
+            val r = clampRatio(rightRatio).coerceAtLeast(l)
+            val b = clampRatio(bottomRatio).coerceAtLeast(t)
+            mainHandler.post { onFocus(h, l, t, r, b) }
+        }
+
+        @JavascriptInterface
+        fun onPasswordRectUpdated(
+            host: String?,
+            leftRatio: Float,
+            topRatio: Float,
+            rightRatio: Float,
+            bottomRatio: Float
+        ) {
+            val h = validMainFrameHost(host) ?: return
+            val l = clampRatio(leftRatio)
+            val t = clampRatio(topRatio)
+            val r = clampRatio(rightRatio).coerceAtLeast(l)
+            val b = clampRatio(bottomRatio).coerceAtLeast(t)
+            mainHandler.post { onRectUpdate(h, l, t, r, b) }
+        }
+
+        @JavascriptInterface
+        fun onPasswordFocusLost(host: String?) {
+            val h = validMainFrameHost(host) ?: return
+            mainHandler.post { onFocusLost(h) }
+        }
+
+        @JavascriptInterface
+        fun onCredentialEditedAfterFill(
+            host: String?,
+            leftRatio: Float,
+            topRatio: Float,
+            rightRatio: Float,
+            bottomRatio: Float
+        ) {
+            val h = validMainFrameHost(host) ?: return
+            val l = clampRatio(leftRatio)
+            val t = clampRatio(topRatio)
+            val r = clampRatio(rightRatio).coerceAtLeast(l)
+            val b = clampRatio(bottomRatio).coerceAtLeast(t)
+            mainHandler.post { onEditedAfterFill(h, l, t, r, b) }
         }
     }
 
@@ -1868,25 +1997,59 @@ object BreezeWebViewFactory {
         val qPass = JSONObject.quote(password)
         val js = """
             (function() {
-              function setVal(el, val) {
-                if (!el) return;
-                var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
-                if (setter) setter.call(el, val); else el.value = val;
-                el.dispatchEvent(new Event('input', { bubbles: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-              var pw = document.querySelector('input[type="password"]');
-              if (pw) {
-                setVal(pw, $qPass);
-                var form = pw.form || document;
-                var userInputs = form.querySelectorAll('input[type="email"], input[type="text"], input[name*="user" i], input[name*="email" i], input[autocomplete="username"]');
-                for (var i = 0; i < userInputs.length; i++) {
-                  var inp = userInputs[i];
-                  if (inp.offsetParent !== null) {
-                    setVal(inp, $qUser);
-                    break;
+              try {
+                window.__breezeFilling = true;
+                window.__breezeWasAutofilled = true;
+                window.__breezeFilledUser = $qUser;
+                window.__breezeFilledPass = $qPass;
+                function isVisible(el) {
+                  if (!el || el.disabled || el.readOnly) return false;
+                  var r = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                  return !!r && r.width > 0 && r.height > 0;
+                }
+                function setVal(el, val) {
+                  if (!el) return;
+                  var proto = window.HTMLInputElement && window.HTMLInputElement.prototype;
+                  var setter = proto ? Object.getOwnPropertyDescriptor(proto, 'value')?.set : null;
+                  if (setter) setter.call(el, val); else el.value = val;
+                  el.dataset.breezeAutofilled = '1';
+                  el.dispatchEvent(new Event('input', { bubbles: true }));
+                  el.dispatchEvent(new Event('change', { bubbles: true }));
+                }
+                var pwCandidates = document.querySelectorAll('input[type="password"], input[data-breeze-pw="1"], input[autocomplete*="password" i]');
+                var pw = null;
+                for (var p = 0; p < pwCandidates.length; p++) {
+                  if (isVisible(pwCandidates[p])) { pw = pwCandidates[p]; break; }
+                }
+                if (!pw && pwCandidates.length > 0) pw = pwCandidates[0];
+                if (pw) {
+                  pw.dataset.breezePw = '1';
+                  setVal(pw, $qPass);
+                }
+                var form = (pw && pw.form) || (document.activeElement && document.activeElement.form) || document;
+                var activeEl = document.activeElement;
+                var filledUser = false;
+                if (activeEl && activeEl.tagName === 'INPUT') {
+                  var at = (activeEl.type || '').toLowerCase();
+                  if (at === 'email' || at === 'text' || at === 'tel') {
+                    setVal(activeEl, $qUser);
+                    filledUser = true;
                   }
                 }
+                if (!filledUser) {
+                  var userInputs = form.querySelectorAll('input[type="email"], input[autocomplete="username"], input[name*="user" i], input[name*="email" i], input[id*="user" i], input[id*="email" i], input[type="text"]');
+                  for (var i = 0; i < userInputs.length; i++) {
+                    var inp = userInputs[i];
+                    if (inp !== pw && isVisible(inp)) {
+                      setVal(inp, $qUser);
+                      filledUser = true;
+                      break;
+                    }
+                  }
+                }
+              } catch(e) {
+              } finally {
+                setTimeout(function() { window.__breezeFilling = false; }, 140);
               }
             })();
         """.trimIndent()
@@ -1934,41 +2097,173 @@ object BreezeWebViewFactory {
         (function() {
           if (window.__breezePwHooked) return;
           window.__breezePwHooked = true;
+          var editTimer = null;
+          var focusOutTimer = null;
+          var lastRectTimer = null;
+
+          function isCredentialInput(el) {
+            if (!el || el.tagName !== 'INPUT') return false;
+            var t = (el.type || '').toLowerCase();
+            if (t === 'hidden' || t === 'submit' || t === 'button' || t === 'checkbox' || t === 'radio') return false;
+            var ac = (el.autocomplete || '').toLowerCase();
+            if (t === 'password' || el.dataset.breezePw === '1' || t === 'email') return true;
+            if (ac.indexOf('username') >= 0 || ac.indexOf('password') >= 0) return true;
+            if (t === 'text' || t === 'tel') {
+              var meta = ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '')).toLowerCase();
+              var form = el.form || document;
+              if (form.querySelector('input[type="password"], input[data-breeze-pw="1"]')) {
+                if (/user|email|login|account|phone|id/.test(meta) || el.dataset.breezeAutofilled === '1') return true;
+              }
+            }
+            return false;
+          }
+
+          function normalizedRect(el) {
+            var vw = Math.max(window.innerWidth || document.documentElement.clientWidth || 1, 1);
+            var vh = Math.max((window.visualViewport && window.visualViewport.height) || window.innerHeight || document.documentElement.clientHeight || 1, 1);
+            var r = el.getBoundingClientRect();
+            return [
+              Math.max(0, Math.min(1, r.left / vw)),
+              Math.max(0, Math.min(1, r.top / vh)),
+              Math.max(0, Math.min(1, r.right / vw)),
+              Math.max(0, Math.min(1, r.bottom / vh))
+            ];
+          }
+
+          function findPasswordInput(root) {
+            var list = root.querySelectorAll('input[type="password"], input[data-breeze-pw="1"], input[autocomplete*="password" i]');
+            for (var i = 0; i < list.length; i++) {
+              if (list[i].value && list[i].value.length > 0) return list[i];
+            }
+            return list.length > 0 ? list[0] : null;
+          }
+
           function findUser(root) {
-            var sel = 'input[type="email"], input[autocomplete="username"], input[name*="email" i], input[name*="user" i], input[type="text"]';
+            var sel = 'input[type="email"], input[autocomplete="username"], input[name*="email" i], input[name*="user" i], input[id*="email" i], input[id*="user" i], input[type="text"]';
             var list = root.querySelectorAll(sel);
             for (var i = 0; i < list.length; i++) {
+              if (list[i].type === 'password' || list[i].dataset.breezePw === '1') continue;
               if (list[i].value && list[i].value.trim().length > 0) return list[i].value.trim();
             }
             return '';
           }
+
           function capture(root) {
             try {
-              var pw = root.querySelector('input[type="password"]');
+              var pw = findPasswordInput(root);
               if (!pw || !pw.value) return;
+              pw.dataset.breezePw = '1';
               var user = findUser(root) || findUser(document);
-              if (user && window.BreezePasswordBridge && window.BreezePasswordBridge.onCredentialsSubmitted) {
+              if (!user) return;
+              var now = Date.now();
+              var key = location.hostname + '|' + user + '|' + pw.value;
+              if (window.__breezeLastSubmitKey === key && (now - (window.__breezeLastSubmitMs || 0)) < 1600) {
+                return;
+              }
+              window.__breezeLastSubmitKey = key;
+              window.__breezeLastSubmitMs = now;
+              if (window.BreezePasswordBridge && window.BreezePasswordBridge.onCredentialsSubmitted) {
                 window.BreezePasswordBridge.onCredentialsSubmitted(location.href, user, pw.value);
               }
             } catch(e) {}
           }
+
+          function isLikelySubmitButton(btn) {
+            if (!btn) return false;
+            var t = (btn.getAttribute('type') || '').toLowerCase();
+            if (t === 'button' || t === 'reset') return false;
+            if (t === 'submit') return true;
+            var meta = (
+              (btn.getAttribute('aria-label') || '') + ' ' +
+              (btn.getAttribute('title') || '') + ' ' +
+              (btn.className || '') + ' ' +
+              (btn.id || '') + ' ' +
+              (btn.innerText || '')
+            ).toLowerCase();
+            if (/\b(show|hide|reveal|toggle|eye|visibility|clear|cancel|close|forgot|help)\b/.test(meta)) {
+              return false;
+            }
+            return true;
+          }
+
           document.addEventListener('submit', function(ev) {
             if (ev.target) capture(ev.target);
           }, true);
+
           document.addEventListener('focusin', function(ev) {
             var el = ev.target;
-            if (!el || el.tagName !== 'INPUT') return;
-            var t = (el.type || '').toLowerCase();
-            var ac = (el.autocomplete || '').toLowerCase();
-            if (t === 'password' || t === 'email' || ac.indexOf('username') >= 0 || ac.indexOf('password') >= 0) {
-              if (window.BreezePasswordBridge && window.BreezePasswordBridge.onPasswordFocused) {
+            if (!isCredentialInput(el)) return;
+            if (focusOutTimer) { clearTimeout(focusOutTimer); focusOutTimer = null; }
+            if ((el.type || '').toLowerCase() === 'password') el.dataset.breezePw = '1';
+            if (window.BreezePasswordBridge) {
+              var rc = normalizedRect(el);
+              if (window.BreezePasswordBridge.onPasswordFocusedRect) {
+                window.BreezePasswordBridge.onPasswordFocusedRect(location.href, rc[0], rc[1], rc[2], rc[3]);
+              } else if (window.BreezePasswordBridge.onPasswordFocused) {
                 window.BreezePasswordBridge.onPasswordFocused(location.href);
               }
             }
           }, true);
+
+          document.addEventListener('focusout', function(ev) {
+            if (!isCredentialInput(ev.target)) return;
+            if (focusOutTimer) clearTimeout(focusOutTimer);
+            focusOutTimer = setTimeout(function() {
+              var active = document.activeElement;
+              if (!isCredentialInput(active)) {
+                if (window.BreezePasswordBridge && window.BreezePasswordBridge.onPasswordFocusLost) {
+                  window.BreezePasswordBridge.onPasswordFocusLost(location.href);
+                }
+              }
+            }, 140);
+          }, true);
+
+          document.addEventListener('input', function(ev) {
+            var el = ev.target;
+            if (window.__breezeFilling || !isCredentialInput(el)) return;
+            if ((el.type || '').toLowerCase() === 'password') el.dataset.breezePw = '1';
+            if (window.BreezePasswordBridge && window.BreezePasswordBridge.onPasswordRectUpdated) {
+              var rcNow = normalizedRect(el);
+              window.BreezePasswordBridge.onPasswordRectUpdated(location.href, rcNow[0], rcNow[1], rcNow[2], rcNow[3]);
+            }
+            if (window.__breezeWasAutofilled || el.dataset.breezeAutofilled === '1') {
+              if (editTimer) clearTimeout(editTimer);
+              editTimer = setTimeout(function() {
+                if (!document.activeElement || document.activeElement !== el) return;
+                var val = el.value || '';
+                var matchesFilled = (val === (window.__breezeFilledPass || '') || val === (window.__breezeFilledUser || ''));
+                if (!matchesFilled && window.BreezePasswordBridge && window.BreezePasswordBridge.onCredentialEditedAfterFill) {
+                  var rc = normalizedRect(el);
+                  window.BreezePasswordBridge.onCredentialEditedAfterFill(location.href, rc[0], rc[1], rc[2], rc[3]);
+                }
+              }, 350);
+            }
+          }, true);
+
+          function scheduleRectSync() {
+            var el = document.activeElement;
+            if (!isCredentialInput(el)) return;
+            if (lastRectTimer) clearTimeout(lastRectTimer);
+            lastRectTimer = setTimeout(function() {
+              var cur = document.activeElement;
+              if (!isCredentialInput(cur)) return;
+              if (window.BreezePasswordBridge && window.BreezePasswordBridge.onPasswordRectUpdated) {
+                var rc = normalizedRect(cur);
+                window.BreezePasswordBridge.onPasswordRectUpdated(location.href, rc[0], rc[1], rc[2], rc[3]);
+              }
+            }, 55);
+          }
+
+          window.addEventListener('scroll', scheduleRectSync, true);
+          window.addEventListener('resize', scheduleRectSync, true);
+          if (window.visualViewport) {
+            window.visualViewport.addEventListener('resize', scheduleRectSync);
+            window.visualViewport.addEventListener('scroll', scheduleRectSync);
+          }
+
           document.addEventListener('click', function(ev) {
             var btn = ev.target && ev.target.closest ? ev.target.closest('button[type="submit"],input[type="submit"],button') : null;
-            if (!btn) return;
+            if (!btn || !isLikelySubmitButton(btn)) return;
             var form = btn.form || document;
             capture(form);
           }, true);

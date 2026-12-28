@@ -26,7 +26,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,11 +57,13 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -95,10 +101,21 @@ fun AboutPanel(
     initialUpdateInfo: AppUpdateInfo? = null,
     onUpdateInfoFound: (AppUpdateInfo) -> Unit = {},
     showBackButton: Boolean = true,
+    scrollToDonateToken: Int = 0,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
+    var highlightDonate by remember { mutableStateOf(false) }
+    LaunchedEffect(scrollToDonateToken) {
+        if (scrollToDonateToken > 0) {
+            listState.animateScrollToItem(2)
+            highlightDonate = true
+            delay(1600L)
+            highlightDonate = false
+        }
+    }
     val packageName = context.packageName
     val versionName = remember(context) { AppUpdater.currentVersionName(context) }
 
@@ -211,6 +228,7 @@ fun AboutPanel(
         }
     ) { padding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding),
@@ -407,13 +425,51 @@ fun AboutPanel(
                 }
             }
 
-            // Donate section
+            // Donate section (distinct highlighted Material 3 card)
             item {
+                val donateContainerColor = androidx.compose.ui.graphics.lerp(
+                    MaterialTheme.colorScheme.primaryContainer,
+                    MaterialTheme.colorScheme.surfaceContainerHigh,
+                    0.54f
+                )
+                val donateBorderColor by animateColorAsState(
+                    targetValue = if (highlightDonate) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.36f)
+                    },
+                    animationSpec = tween(350),
+                    label = "donate_highlight_border"
+                )
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    SectionLabel("Donate")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        SectionLabel("Donate")
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.75f),
+                            modifier = Modifier.padding(end = 4.dp)
+                        ) {
+                            Text(
+                                text = "SUPPORT BREEZE",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = 0.6.sp
+                                ),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
                     Surface(
                         shape = RoundedCornerShape(20.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        color = donateContainerColor,
+                        tonalElevation = 4.dp,
+                        shadowElevation = 3.dp,
+                        border = BorderStroke(if (highlightDonate) 1.75.dp else 1.25.dp, donateBorderColor),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(20.dp))

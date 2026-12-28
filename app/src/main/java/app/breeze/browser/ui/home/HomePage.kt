@@ -3,21 +3,30 @@ package app.breeze.browser.ui.home
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlinx.coroutines.delay
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -77,6 +86,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -88,6 +98,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -282,8 +295,8 @@ fun HomePage(
             val key = target[0]
             val path = target[1]
             val preset = target[2]
-            val darkSurface = isDarkTheme
             val incognitoBg = key == "incognito"
+            val darkSurface = isDarkTheme || isIncognito || incognitoBg || MaterialTheme.colorScheme.surface.luminance() < 0.5f
             val decodedBitmap by produceState<Bitmap?>(initialValue = null, path, incognitoBg) {
                 value = null
                 if (!incognitoBg && path.isNotBlank()) {
@@ -464,7 +477,7 @@ fun HomePage(
                     onOpenCustomization = onOpenHomeCustomization,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(end = 14.dp, top = 10.dp)
+                        .padding(end = 14.dp, top = 6.dp)
                 )
             }
         }
@@ -822,15 +835,16 @@ private fun HomeSearchBar(
         }
     }
 
-    val barColor = if (isDarkTheme) {
+    val darkBar = isDarkTheme || isIncognito || MaterialTheme.colorScheme.surface.luminance() < 0.5f
+    val barColor = if (darkBar) {
         MaterialTheme.colorScheme.surfaceContainerHigh
     } else {
-        Color.White
+        MaterialTheme.colorScheme.surfaceContainerLowest
     }
-    val barBorder = if (isDarkTheme) {
+    val barBorder = if (darkBar) {
         BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
     } else {
-        BorderStroke(1.dp, Color.Black.copy(alpha = 0.08f))
+        BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
     }
 
     Surface(
@@ -925,7 +939,7 @@ private fun HomeSearchBar(
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onMicClick),
                     contentAlignment = Alignment.Center
@@ -934,7 +948,7 @@ private fun HomeSearchBar(
                         imageVector = BreezeIcons.Mic,
                         contentDescription = "Voice search",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
@@ -942,7 +956,7 @@ private fun HomeSearchBar(
                 Box(
                     modifier = Modifier
                         .minimumInteractiveComponentSize()
-                        .size(34.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onLensClick),
                     contentAlignment = Alignment.Center
@@ -951,13 +965,14 @@ private fun HomeSearchBar(
                         imageVector = BreezeIcons.Lens,
                         contentDescription = "Visual search",
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(22.dp)
                     )
                 }
             }
             Box(
                 modifier = Modifier
-                    .size(36.dp)
+                    .minimumInteractiveComponentSize()
+                    .size(48.dp)
                     .clip(CircleShape)
                     .clickable {
                         if (query.isNotBlank()) {
@@ -973,7 +988,8 @@ private fun HomeSearchBar(
                 Icon(
                     imageVector = Icons.Rounded.Search,
                     contentDescription = "Search",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }
@@ -1051,18 +1067,19 @@ private fun ShortcutItem(
     val isNormalSwitch = id == HomeShortcutId.INCOGNITO && isIncognito
     val displayLabel = if (isNormalSwitch) "Normal" else id.label
     val accent = if (isNormalSwitch) Color(0xFF4285F4) else shortcutAccentColor(id)
+    val darkTile = isDarkTheme || isIncognito || MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val containerColor = when {
         layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
-        colored && !isDarkTheme -> Color.White
+        colored && !darkTile -> MaterialTheme.colorScheme.surfaceContainerLowest
         colored -> MaterialTheme.colorScheme.surfaceContainerHigh
-        !isDarkTheme -> Color.White
+        !darkTile -> MaterialTheme.colorScheme.surfaceContainerLowest
         else -> MaterialTheme.colorScheme.secondaryContainer
     }
     val badgeBorder = when {
         layoutStyle == TileLayoutStyle.NONE -> null
-        colored -> BorderStroke(1.dp, accent.copy(alpha = if (isDarkTheme) 0.55f else 0.35f))
-        !isDarkTheme -> BorderStroke(0.75.dp, Color.Black.copy(alpha = 0.08f))
-        else -> BorderStroke(0.5.dp, Color.White.copy(alpha = 0.12f))
+        colored -> BorderStroke(1.dp, accent.copy(alpha = if (darkTile) 0.55f else 0.35f))
+        !darkTile -> BorderStroke(0.75.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
+        else -> BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
     }
     val iconTint = when {
         colored -> accent
@@ -1186,21 +1203,22 @@ private fun FavoritesGrid(
         add(GridEntry.AddButton)
     }
     val rows = entries.chunked(columns)
+    val darkCard = isDarkTheme || MaterialTheme.colorScheme.surface.luminance() < 0.5f
     val cardBg = when {
         layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
-        !isDarkTheme -> Color.White
-        else -> lerp(Color(0xFF1D2028), MaterialTheme.colorScheme.surfaceContainer, 0.40f)
+        !darkCard -> MaterialTheme.colorScheme.surfaceContainerLowest
+        else -> MaterialTheme.colorScheme.surfaceContainer
     }
     val cardBorder = when {
         layoutStyle == TileLayoutStyle.NONE -> null
-        !isDarkTheme -> BorderStroke(0.8.dp, Color.Black.copy(alpha = 0.10f))
+        !darkCard -> BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f))
         else -> BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
     }
 
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = cardBg,
-        shadowElevation = if (layoutStyle == TileLayoutStyle.NONE) 0.dp else if (isDarkTheme) 3.dp else 7.dp,
+        shadowElevation = if (layoutStyle == TileLayoutStyle.NONE) 0.dp else if (darkCard) 3.dp else 7.dp,
         border = cardBorder,
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -1232,7 +1250,11 @@ private fun FavoritesGrid(
                             }
                             GridEntry.AddButton -> {
                                 val shape = tileShapeForStyle(layoutStyle)
-                                val neutralBtn = if (isDarkTheme) Color(0xFF282B34) else Color(0xFFEEF1F6)
+                                val neutralBtn = if (darkCard) {
+                                    MaterialTheme.colorScheme.surfaceContainerHighest
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceContainerHigh
+                                }
                                 val bg = when {
                                     layoutStyle == TileLayoutStyle.NONE -> Color.Transparent
                                     colored -> lerp(neutralBtn, MaterialTheme.colorScheme.primary, 0.14f)
@@ -1432,56 +1454,104 @@ private fun HomeTopActionIcons(
     onOpenCustomization: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        shape = CircleShape,
-        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-        border = androidx.compose.foundation.BorderStroke(
-            0.75.dp,
-            MaterialTheme.colorScheme.outlineVariant
-        ),
-        shadowElevation = 2.dp,
-        modifier = modifier
+    val themeInteraction = remember { MutableInteractionSource() }
+    val customInteraction = remember { MutableInteractionSource() }
+    val themeDescription = if (isDarkTheme) {
+        "Change theme mode (currently dark)"
+    } else {
+        "Change theme mode (currently light)"
+    }
+
+    Box(
+        modifier = modifier.height(48.dp),
+        contentAlignment = Alignment.Center
     ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            border = androidx.compose.foundation.BorderStroke(
+                0.75.dp,
+                MaterialTheme.colorScheme.outlineVariant
+            ),
+            shadowElevation = 2.dp
+        ) {
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .padding(horizontal = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 34.dp)
+                        .clip(CircleShape)
+                        .indication(themeInteraction, LocalIndication.current),
+                    contentAlignment = Alignment.Center
+                ) {
+                    AnimatedContent(
+                        targetState = isDarkTheme,
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + scaleIn(tween(220), initialScale = 0.72f)) togetherWith
+                                (fadeOut(tween(160)) + scaleOut(tween(160), targetScale = 0.72f))
+                        },
+                        label = "home_theme_icon"
+                    ) { dark ->
+                        Icon(
+                            imageVector = if (dark) BreezeIcons.DarkMode else BreezeIcons.LightMode,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .width(0.75.dp)
+                        .height(14.dp)
+                        .background(MaterialTheme.colorScheme.outlineVariant)
+                )
+                Box(
+                    modifier = Modifier
+                        .size(width = 32.dp, height = 34.dp)
+                        .clip(CircleShape)
+                        .indication(customInteraction, LocalIndication.current),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = BreezeIcons.Palette,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
         Row(
-            modifier = Modifier
-                .height(32.dp)
-                .padding(horizontal = 2.dp),
+            modifier = Modifier.height(48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
                 modifier = Modifier
-                    .size(width = 32.dp, height = 32.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onToggleTheme),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = BreezeIcons.DarkMode,
-                    contentDescription = if (isDarkTheme) "Switch to light theme" else "Switch to dark theme",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .width(0.75.dp)
-                    .height(14.dp)
-                    .background(MaterialTheme.colorScheme.outlineVariant)
+                    .size(width = 34.dp, height = 48.dp)
+                    .semantics { contentDescription = themeDescription }
+                    .clickable(
+                        interactionSource = themeInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onToggleTheme
+                    )
             )
             Box(
                 modifier = Modifier
-                    .size(width = 32.dp, height = 32.dp)
-                    .clip(CircleShape)
-                    .clickable(onClick = onOpenCustomization),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = BreezeIcons.Palette,
-                    contentDescription = "Homepage customization",
-                    tint = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
+                    .size(width = 34.dp, height = 48.dp)
+                    .semantics { contentDescription = "Homepage customization" }
+                    .clickable(
+                        interactionSource = customInteraction,
+                        indication = null,
+                        role = Role.Button,
+                        onClick = onOpenCustomization
+                    )
+            )
         }
     }
 }

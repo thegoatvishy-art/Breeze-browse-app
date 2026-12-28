@@ -281,7 +281,30 @@ enum class ThemeMode(val label: String, val description: String) {
     SYSTEM("System default", "Follow device appearance"),
     LIGHT("Light", "Clean pure white (#FFFFFF)"),
     DARK("Dark", "Material dark gray surface"),
-    AMOLED("AMOLED Black", "Pure pitch black (#000000)")
+    AMOLED("AMOLED Black", "Pure pitch black (#000000)");
+
+    fun nextThemeMode(): ThemeMode = when (this) {
+        DARK -> LIGHT
+        LIGHT -> AMOLED
+        AMOLED -> SYSTEM
+        SYSTEM -> DARK
+    }
+
+    val toastLabel: String
+        get() = when (this) {
+            DARK -> "Dark Mode"
+            LIGHT -> "Light Mode"
+            AMOLED -> "AMOLED Mode"
+            SYSTEM -> "System Default"
+        }
+
+    val shortBadgeLabel: String
+        get() = when (this) {
+            DARK -> "Dark"
+            LIGHT -> "Light"
+            AMOLED -> "AMOLED"
+            SYSTEM -> "System"
+        }
 }
 
 enum class MaterialColorPalette(
@@ -850,10 +873,10 @@ enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
     DATA_SAVER("Data saver", isToggleOption = true),
     BLOCK_SITE_OPENING("Block this site from opening", isToggleOption = true),
     DISABLE_DATA_SAVER_SITE("Disable data saver for this site", isToggleOption = true),
+    TRANSLATE_PAGE("Translate page", isToggleOption = true),
 
     // Standard action options (grouped cleanly below toggles)
     FIND_IN_PAGE("Find in page", isToggleOption = false),
-    TRANSLATE_PAGE("Translate page", isToggleOption = false),
     BOOKMARKS("Bookmarks", isToggleOption = false),
     CREATE_FAVORITE("Create favorite", isToggleOption = false),
     TEXT_SIZE("Text size", isToggleOption = false),

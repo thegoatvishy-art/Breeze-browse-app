@@ -78,6 +78,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -101,6 +102,62 @@ import app.breeze.browser.data.SearchEngine
 import app.breeze.browser.data.ToolbarCustomizationState
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+
+private val TOOLBAR_ICON_SIZE: Dp = 22.dp
+private val TOOLBAR_HOME_ICON_SIZE: Dp = 26.dp
+private val TOOLBAR_BUTTON_WIDTH: Dp = 48.dp
+private val TOOLBAR_COMPACT_GAP: Dp = (-8).dp
+private val TOOLBAR_ROW_HEIGHT: Dp = 52.dp
+
+data class TabMomentumSpec(
+    val direction: Int, // -1 = previous tab, +1 = next tab, 0 = none
+    val stepCount: Int
+)
+
+fun computeMomentumTabSteps(
+    totalDragPx: Float,
+    velocityXPxPerSec: Float,
+    swipeThresholdPx: Float,
+    densityPxPerDp: Float
+): TabMomentumSpec {
+    val safeDensity = densityPxPerDp.coerceAtLeast(1f)
+    val velocityDpPerSec = abs(velocityXPxPerSec) / safeDensity
+    val dragDp = abs(totalDragPx) / safeDensity
+    val thresholdDp = (swipeThresholdPx / safeDensity).coerceAtLeast(24f)
+
+    // Deadzone: reject accidental light taps or tiny jitters
+    if (dragDp < thresholdDp * 0.45f && velocityDpPerSec < 450f) {
+        return TabMomentumSpec(direction = 0, stepCount = 0)
+    }
+
+    val rawSignal = if (velocityDpPerSec >= 450f) velocityXPxPerSec else totalDragPx
+    if (abs(rawSignal) < 1f) return TabMomentumSpec(direction = 0, stepCount = 0)
+    // Dragging right (positive) navigates toward previous tabs (-1); dragging left navigates next (+1).
+    val direction = if (rawSignal > 0f) -1 else 1
+
+    val impulseScore = velocityDpPerSec + dragDp * 2.1f
+    val steps = when {
+        impulseScore < 720f -> 1
+        impulseScore < 1150f -> 2
+        impulseScore < 1650f -> 3
+        impulseScore < 2200f -> 4
+        impulseScore < 2800f -> 5
+        impulseScore < 3500f -> 6
+        else -> 7
+    }
+    return TabMomentumSpec(direction = direction, stepCount = steps)
+}
+
+fun resolveClampedTargetTabIndex(
+    currentIndex: Int,
+    direction: Int,
+    steps: Int,
+    tabCount: Int
+): Int {
+    if (tabCount <= 0) return -1
+    if (tabCount == 1 || direction == 0 || steps <= 0) return currentIndex.coerceIn(0, tabCount - 1)
+    return (currentIndex + direction * steps).coerceIn(0, tabCount - 1)
+}
 
 /**
  * Full single-row browser bar used in BOTH:
@@ -136,6 +193,7 @@ fun BreezeCombinedToolbar(
     onMenuDismiss: () -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onMomentumSwipeTab: ((direction: Int, steps: Int) -> Unit)? = null,
     onSwipeBack: () -> Unit = {},
     onSwipeForward: () -> Unit = {},
     onToolbarLongPress: () -> Unit = {},
@@ -187,44 +245,44 @@ fun BreezeCombinedToolbar(
                     (!isWide && toolbarCustomization.showReloadIcon)
                 val maxOptionalStripWidth = if (isWide) 220.dp else 96.dp
 
-                // Separated search bar pill + always-visible side icons row
+                // Separated search bar pill + compact side icons row
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .height(48.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .height(TOOLBAR_ROW_HEIGHT),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     // Left-side navigation controls (outside search pill; Reload sits here in landscape)
                     if (hasLeftIcons) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(0.dp)
+                            horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                         ) {
                             if (toolbarCustomization.showBackForwardIcons) {
                                 ToolbarPillIconButton(
                                     onClick = onBackClick,
                                     enabled = !isHome && canGoBack,
-                                    width = if (isWide) 32.dp else 26.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                         contentDescription = "Back",
                                         tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                                 ToolbarPillIconButton(
                                     onClick = onForwardClick,
                                     enabled = !isHome && canGoForward,
-                                    width = if (isWide) 32.dp else 26.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                                         contentDescription = "Forward",
                                         tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                             }
@@ -232,13 +290,13 @@ fun BreezeCombinedToolbar(
                                 ToolbarPillIconButton(
                                     onClick = onReloadClick,
                                     enabled = !isHome,
-                                    width = 32.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
                                         contentDescription = "Reload page",
                                         tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                             }
@@ -283,6 +341,7 @@ fun BreezeCombinedToolbar(
                                 onSubmitQuery = onSubmitQuery,
                                 onSwipePrevTab = onSwipePrevTab,
                                 onSwipeNextTab = onSwipeNextTab,
+                                onMomentumSwipeTab = onMomentumSwipeTab,
                                 onSwipeBack = onSwipeBack,
                                 onSwipeForward = onSwipeForward,
                                 onLongPress = onToolbarLongPress,
@@ -297,7 +356,7 @@ fun BreezeCombinedToolbar(
                     // Right-side icons (outside search pill; always visible even while typing)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                        horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                     ) {
                         if (hasRightOptionalIcons) {
                             Row(
@@ -305,32 +364,32 @@ fun BreezeCombinedToolbar(
                                     .widthIn(max = maxOptionalStripWidth)
                                     .horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(0.dp)
+                                horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                             ) {
                                 if (!isWide && toolbarCustomization.showReloadIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onReloadClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = "Reload page",
                                             tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showNewTabIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onNewTabClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Add,
                                             contentDescription = "New tab",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(19.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -338,7 +397,7 @@ fun BreezeCombinedToolbar(
                                     ToolbarPillIconButton(
                                         onClick = onToggleFavoriteClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = if (isCurrentFavorite) Icons.Rounded.Star else StarOutlineIcon,
@@ -348,20 +407,20 @@ fun BreezeCombinedToolbar(
                                                 isCurrentFavorite -> MaterialTheme.colorScheme.primary
                                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                                             },
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showDownloadIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onDownloadsClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             painter = painterResource(R.drawable.ic_download),
                                             contentDescription = "Downloads",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -369,26 +428,26 @@ fun BreezeCombinedToolbar(
                                     ToolbarPillIconButton(
                                         onClick = onSavePageClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = BreezeIcons.SaveOffline,
                                             contentDescription = "Save page",
                                             tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showHistoryIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onHistoryClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             painter = painterResource(R.drawable.ic_history),
                                             contentDescription = "History",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -399,7 +458,7 @@ fun BreezeCombinedToolbar(
                         Box(contentAlignment = Alignment.Center) {
                             ToolbarPillIconButton(
                                 onClick = onMediaGrabberClick,
-                                width = 32.dp
+                                width = TOOLBAR_BUTTON_WIDTH
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_media_grabber),
@@ -409,34 +468,34 @@ fun BreezeCombinedToolbar(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    modifier = Modifier.size(21.dp)
+                                    modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                 )
                             }
                             if (detectedMediaCount > 0) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(top = 4.dp, end = 1.dp)
+                                        .padding(top = 6.dp, end = 6.dp)
                                         .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.primary)
-                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                        .padding(horizontal = 3.5.dp, vertical = 1.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
                                         color = MaterialTheme.colorScheme.onPrimary,
-                                        fontSize = 7.sp,
+                                        fontSize = 7.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        lineHeight = 8.sp
+                                        lineHeight = 8.5.sp
                                     )
                                 }
                             }
                         }
 
-                        // Home icon
+                        // Home icon (slightly larger without widening sibling gaps)
                         ToolbarPillIconButton(
                             onClick = onHomeClick,
-                            width = 36.dp
+                            width = TOOLBAR_BUTTON_WIDTH
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Home,
@@ -446,7 +505,7 @@ fun BreezeCombinedToolbar(
                                 } else {
                                     MaterialTheme.colorScheme.onSurfaceVariant
                                 },
-                                modifier = Modifier.size(25.dp)
+                                modifier = Modifier.size(TOOLBAR_HOME_ICON_SIZE)
                             )
                         }
 
@@ -462,13 +521,13 @@ fun BreezeCombinedToolbar(
                         Box {
                             ToolbarPillIconButton(
                                 onClick = onMenuClick,
-                                width = 36.dp
+                                width = TOOLBAR_BUTTON_WIDTH
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.MoreVert,
                                     contentDescription = "More options",
                                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(25.dp)
+                                    modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                 )
                             }
                             overflowMenuContent(menuExpanded, onMenuDismiss)
@@ -521,6 +580,7 @@ fun BreezeSplitTopToolbar(
     onMediaGrabberClick: () -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onMomentumSwipeTab: ((direction: Int, steps: Int) -> Unit)? = null,
     onSwipeBack: () -> Unit = {},
     onSwipeForward: () -> Unit = {},
     onToolbarLongPress: () -> Unit = {},
@@ -559,39 +619,39 @@ fun BreezeSplitTopToolbar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 6.dp)
-                        .height(46.dp),
+                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                        .height(TOOLBAR_ROW_HEIGHT),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     if (hasLeftIcons) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(0.dp)
+                            horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                         ) {
                             if (toolbarCustomization.showBackForwardIcons) {
                                 ToolbarPillIconButton(
                                     onClick = onBackClick,
                                     enabled = !isHome && canGoBack,
-                                    width = if (isWide) 32.dp else 28.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
                                         contentDescription = "Back",
                                         tint = if (!isHome && canGoBack) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                                 ToolbarPillIconButton(
                                     onClick = onForwardClick,
                                     enabled = !isHome && canGoForward,
-                                    width = if (isWide) 32.dp else 28.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
                                         contentDescription = "Forward",
                                         tint = if (!isHome && canGoForward) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                             }
@@ -599,13 +659,13 @@ fun BreezeSplitTopToolbar(
                                 ToolbarPillIconButton(
                                     onClick = onReloadClick,
                                     enabled = !isHome,
-                                    width = 32.dp
+                                    width = TOOLBAR_BUTTON_WIDTH
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
                                         contentDescription = "Reload page",
                                         tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                        modifier = Modifier.size(18.dp)
+                                        modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                     )
                                 }
                             }
@@ -650,6 +710,7 @@ fun BreezeSplitTopToolbar(
                                 onSubmitQuery = onSubmitQuery,
                                 onSwipePrevTab = onSwipePrevTab,
                                 onSwipeNextTab = onSwipeNextTab,
+                                onMomentumSwipeTab = onMomentumSwipeTab,
                                 onSwipeBack = onSwipeBack,
                                 onSwipeForward = onSwipeForward,
                                 onLongPress = onToolbarLongPress,
@@ -664,7 +725,7 @@ fun BreezeSplitTopToolbar(
                     // Separated right side icons (always visible even while typing)
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(0.dp)
+                        horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                     ) {
                         if (hasRightOptionalIcons) {
                             Row(
@@ -672,32 +733,32 @@ fun BreezeSplitTopToolbar(
                                     .widthIn(max = maxOptionalStripWidth)
                                     .horizontalScroll(rememberScrollState()),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(0.dp)
+                                horizontalArrangement = Arrangement.spacedBy(TOOLBAR_COMPACT_GAP)
                             ) {
                                 if (!isWide && toolbarCustomization.showReloadIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onReloadClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Refresh,
                                             contentDescription = "Reload page",
                                             tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showNewTabIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onNewTabClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = Icons.Rounded.Add,
                                             contentDescription = "New tab",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(19.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -705,7 +766,7 @@ fun BreezeSplitTopToolbar(
                                     ToolbarPillIconButton(
                                         onClick = onToggleFavoriteClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = if (isCurrentFavorite) Icons.Rounded.Star else StarOutlineIcon,
@@ -715,20 +776,20 @@ fun BreezeSplitTopToolbar(
                                                 isCurrentFavorite -> MaterialTheme.colorScheme.primary
                                                 else -> MaterialTheme.colorScheme.onSurfaceVariant
                                             },
-                                            modifier = Modifier.size(18.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showDownloadIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onDownloadsClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             painter = painterResource(R.drawable.ic_download),
                                             contentDescription = "Downloads",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -736,26 +797,26 @@ fun BreezeSplitTopToolbar(
                                     ToolbarPillIconButton(
                                         onClick = onSavePageClick,
                                         enabled = !isHome,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             imageVector = BreezeIcons.SaveOffline,
                                             contentDescription = "Save page",
                                             tint = if (!isHome) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f),
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
                                 if (toolbarCustomization.showHistoryIcon) {
                                     ToolbarPillIconButton(
                                         onClick = onHistoryClick,
-                                        width = 28.dp
+                                        width = TOOLBAR_BUTTON_WIDTH
                                     ) {
                                         Icon(
                                             painter = painterResource(R.drawable.ic_history),
                                             contentDescription = "History",
                                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(17.dp)
+                                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                         )
                                     }
                                 }
@@ -766,7 +827,7 @@ fun BreezeSplitTopToolbar(
                         Box(contentAlignment = Alignment.Center) {
                             ToolbarPillIconButton(
                                 onClick = onMediaGrabberClick,
-                                width = 34.dp
+                                width = TOOLBAR_BUTTON_WIDTH
                             ) {
                                 Icon(
                                     painter = painterResource(R.drawable.ic_media_grabber),
@@ -776,25 +837,25 @@ fun BreezeSplitTopToolbar(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
-                                    modifier = Modifier.size(22.dp)
+                                    modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                                 )
                             }
                             if (detectedMediaCount > 0) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
-                                        .padding(top = 4.dp, end = 2.dp)
+                                        .padding(top = 6.dp, end = 6.dp)
                                         .clip(CircleShape)
                                         .background(MaterialTheme.colorScheme.primary)
-                                        .padding(horizontal = 3.dp, vertical = 1.dp),
+                                        .padding(horizontal = 3.5.dp, vertical = 1.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Text(
                                         text = if (detectedMediaCount > 99) "99+" else "$detectedMediaCount",
                                         color = MaterialTheme.colorScheme.onPrimary,
-                                        fontSize = 7.sp,
+                                        fontSize = 7.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        lineHeight = 8.sp
+                                        lineHeight = 8.5.sp
                                     )
                                 }
                             }
@@ -898,8 +959,8 @@ fun BreezeSplitBottomToolbar(
                 border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp)
-                    .height(48.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                    .height(TOOLBAR_ROW_HEIGHT)
             ) {
                 Row(
                     modifier = Modifier
@@ -921,7 +982,7 @@ fun BreezeSplitBottomToolbar(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                             },
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                         )
                     }
 
@@ -938,11 +999,11 @@ fun BreezeSplitBottomToolbar(
                             } else {
                                 MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.35f)
                             },
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                         )
                     }
 
-                    // 3. Home
+                    // 3. Home (slightly larger)
                     IconButton(onClick = onHomeClick) {
                         Icon(
                             imageVector = Icons.Rounded.Home,
@@ -952,7 +1013,7 @@ fun BreezeSplitBottomToolbar(
                             } else {
                                 MaterialTheme.colorScheme.onSurface
                             },
-                            modifier = Modifier.size(26.dp)
+                            modifier = Modifier.size(TOOLBAR_HOME_ICON_SIZE)
                         )
                     }
 
@@ -971,7 +1032,7 @@ fun BreezeSplitBottomToolbar(
                                 imageVector = Icons.Rounded.MoreVert,
                                 contentDescription = "More options",
                                 tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(TOOLBAR_ICON_SIZE)
                             )
                         }
                         overflowMenuContent(menuExpanded, onMenuDismiss)
@@ -986,7 +1047,7 @@ fun BreezeSplitBottomToolbar(
 private fun ToolbarPillIconButton(
     onClick: () -> Unit,
     enabled: Boolean = true,
-    width: Dp = 28.dp,
+    width: Dp = TOOLBAR_BUTTON_WIDTH,
     content: @Composable () -> Unit
 ) {
     Box(
@@ -1051,8 +1112,8 @@ fun SearchEngineSelectorButton(
     modifier: Modifier = Modifier
 ) {
     var expanded by remember { mutableStateOf(false) }
-    val buttonSize = if (compactInPill) 30.dp else 34.dp
-    val iconSize = if (compactInPill) 20.dp else 22.dp
+    val buttonSize = if (compactInPill) 34.dp else 36.dp
+    val iconSize = TOOLBAR_ICON_SIZE
 
     Box(modifier = modifier) {
         Box(
@@ -1153,6 +1214,7 @@ private fun AddressSearchPill(
     onSubmitQuery: (String) -> Unit,
     onSwipePrevTab: () -> Unit = {},
     onSwipeNextTab: () -> Unit = {},
+    onMomentumSwipeTab: ((direction: Int, steps: Int) -> Unit)? = null,
     onSwipeBack: () -> Unit = {},
     onSwipeForward: () -> Unit = {},
     onLongPress: () -> Unit = {},
@@ -1205,36 +1267,56 @@ private fun AddressSearchPill(
             .clip(CircleShape)
             .pointerInput(isFocused, enableTabSwipe, swipeAction) {
                 if (!isFocused && enableTabSwipe) {
+                    val velocityTracker = VelocityTracker()
                     detectHorizontalDragGestures(
-                        onDragStart = { dragAccumulated = 0f },
+                        onDragStart = {
+                            dragAccumulated = 0f
+                            velocityTracker.resetTracking()
+                        },
                         onDragEnd = {
                             val totalDrag = dragAccumulated
                             dragAccumulated = 0f
+                            val velocityX = velocityTracker.calculateVelocity().x
                             scope.launch {
                                 visualSwipeOffsetPx.animateTo(
                                     0f,
                                     spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMedium)
                                 )
                             }
-                            if (totalDrag > swipeThresholdPx) {
-                                when (swipeAction) {
-                                    SearchBarSwipeAction.SWITCH_TAB -> onSwipePrevTab()
-                                    SearchBarSwipeAction.BACK_FORWARD -> onSwipeBack()
+                            when (swipeAction) {
+                                SearchBarSwipeAction.SWITCH_TAB -> {
+                                    val momentum = computeMomentumTabSteps(
+                                        totalDragPx = totalDrag,
+                                        velocityXPxPerSec = velocityX,
+                                        swipeThresholdPx = swipeThresholdPx,
+                                        densityPxPerDp = density.density
+                                    )
+                                    if (momentum.direction != 0 && momentum.stepCount > 0) {
+                                        val cb = onMomentumSwipeTab
+                                        if (cb != null) {
+                                            cb(momentum.direction, momentum.stepCount)
+                                        } else if (momentum.direction < 0) {
+                                            onSwipePrevTab()
+                                        } else {
+                                            onSwipeNextTab()
+                                        }
+                                    }
                                 }
-                            } else if (totalDrag < -swipeThresholdPx) {
-                                when (swipeAction) {
-                                    SearchBarSwipeAction.SWITCH_TAB -> onSwipeNextTab()
-                                    SearchBarSwipeAction.BACK_FORWARD -> onSwipeForward()
+                                SearchBarSwipeAction.BACK_FORWARD -> {
+                                    if (totalDrag > swipeThresholdPx) onSwipeBack()
+                                    else if (totalDrag < -swipeThresholdPx) onSwipeForward()
                                 }
                             }
                         },
                         onDragCancel = {
                             dragAccumulated = 0f
+                            velocityTracker.resetTracking()
                             scope.launch {
                                 visualSwipeOffsetPx.animateTo(0f, spring(dampingRatio = 0.75f))
                             }
                         },
-                        onHorizontalDrag = { _, dragAmount ->
+                        onHorizontalDrag = { change, dragAmount ->
+                            velocityTracker.addPosition(change.uptimeMillis, change.position)
                             dragAccumulated += dragAmount
                             val damped = (dragAccumulated * 0.28f).coerceIn(-maxVisualShiftPx, maxVisualShiftPx)
                             scope.launch { visualSwipeOffsetPx.snapTo(damped) }
@@ -1500,13 +1582,13 @@ fun TabCountButton(
     } else {
         MaterialTheme.colorScheme.onSurfaceVariant
     }
-    val boxSize = if (compactInPill) 21.dp else 22.dp
+    val boxSize = TOOLBAR_ICON_SIZE
 
     Box(
         modifier = modifier
             .then(
-                if (compactInPill) Modifier.width(32.dp).fillMaxHeight()
-                else Modifier.size(36.dp)
+                if (compactInPill) Modifier.width(TOOLBAR_BUTTON_WIDTH).fillMaxHeight()
+                else Modifier.size(TOOLBAR_BUTTON_WIDTH)
             )
             .clip(CircleShape)
             .clickable(onClick = onClick),
@@ -1516,9 +1598,9 @@ fun TabCountButton(
             modifier = Modifier
                 .size(boxSize)
                 .border(
-                    width = if (compactInPill) 1.5.dp else 1.8.dp,
+                    width = 1.8.dp,
                     color = strokeColor,
-                    shape = RoundedCornerShape(if (compactInPill) 5.dp else 6.dp)
+                    shape = RoundedCornerShape(6.dp)
                 ),
             contentAlignment = Alignment.Center
         ) {
@@ -1526,12 +1608,7 @@ fun TabCountButton(
                 text = label,
                 style = MaterialTheme.typography.labelSmall.copy(
                     fontWeight = FontWeight.Bold,
-                    fontSize = when {
-                        compactInPill && count >= 10 -> 8.5.sp
-                        compactInPill -> 9.5.sp
-                        count >= 10 -> 10.sp
-                        else -> 11.sp
-                    }
+                    fontSize = if (count >= 10) 9.sp else 10.5.sp
                 ),
                 color = strokeColor,
                 maxLines = 1
@@ -1595,7 +1672,7 @@ fun SearchEnginePillBar(
                 ) {
                     SearchEngineIcon(
                         engine = engine,
-                        size = 20.dp
+                        size = TOOLBAR_ICON_SIZE
                     )
                 }
             }

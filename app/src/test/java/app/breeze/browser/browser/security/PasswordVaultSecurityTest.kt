@@ -261,4 +261,138 @@ class PasswordVaultSecurityTest {
         assertTrue(exportJson.contains("Unencrypted export"))
         assertTrue(exportJson.contains("a.example"))
     }
+
+    @Test
+    fun upsertOrDetectDuplicate_preventsDuplicatesUpdatesChangedAndFlagsAlreadySaved() {
+        val genIds = sequenceOf("c1", "c2", "c3").iterator()
+        val first = PasswordSecurityHelper.upsertOrDetectDuplicate(
+            credentials = emptyList(),
+            hostOrUrl = "https://www.github.com/login",
+            rawUsername = " octocat ",
+            password = "Initial#Password1",
+            idGenerator = { genIds.next() },
+            nowMs = 100L
+        )
+        assertEquals(CredentialUpsertOutcome.ADDED, first.outcome)
+        assertEquals("github.com", first.host)
+        assertEquals("octocat", first.username)
+        assertEquals(1, first.updatedList.size)
+
+        // Exact same credential with www/uppercase host & whitespace around username -> ALREADY_SAVED, no duplicate
+        val duplicate = PasswordSecurityHelper.upsertOrDetectDuplicate(
+            credentials = first.updatedList,
+            hostOrUrl = "HTTPS://WWW.GITHUB.COM",
+            rawUsername = "octocat",
+            password = "Initial#Password1",
+            idGenerator = { genIds.next() },
+            nowMs = 200L
+        )
+        assertEquals(CredentialUpsertOutcome.ALREADY_SAVED, duplicate.outcome)
+        assertEquals(1, duplicate.updatedList.size)
+
+        // Same host & username with changed password -> UPDATED in place, count remains 1
+        val updated = PasswordSecurityHelper.upsertOrDetectDuplicate(
+            credentials = first.updatedList,
+            hostOrUrl = "github.com",
+            rawUsername = "octocat",
+            password = "New#Password2",
+            idGenerator = { genIds.next() },
+            nowMs = 300L
+        )
+        assertEquals(CredentialUpsertOutcome.UPDATED, updated.outcome)
+        assertEquals(1, updated.updatedList.size)
+        assertEquals("New#Password2", updated.updatedList.first().password)
+        assertEquals(300L, updated.updatedList.first().updatedAtMs)
+    }
+
+    @Test
+    fun findMatchingCredentials_deduplicatesAndEnforcesHttpsOrigin() {
+        val creds = listOf(
+            SavedCredential("1", "github.com", "alice", "p1", 10L),
+            SavedCredential("2", "www.github.com", "alice", "p1", 20L),
+            SavedCredential("3", "github.com", "bob", "p2", 30L),
+            SavedCredential("4", "evil.com", "mallory", "p3", 40L)
+        )
+        val httpsMatches = PasswordSecurityHelper.findMatchingCredentials(creds, "https://github.com/login")
+        assertEquals(2, httpsMatches.size)
+        assertEquals(listOf("alice", "bob"), httpsMatches.map { it.username })
+
+        val httpMatches = PasswordSecurityHelper.findMatchingCredentials(creds, "http://github.com/login")
+        assertTrue(httpMatches.isEmpty())
+    }
+
+    @Test
+    fun computeAutofillPlacement_flipsAboveNearBottomAndClampsWithinBounds() {
+        val belowResult = PasswordSecurityHelper.computeAutofillPlacement(
+            containerWidthPx = 1080,
+            containerHeightPx = 1600,
+            popupWidthPx = 420,
+            popupHeightPx = 180,
+            anchor = AutofillAnchorRect(leftRatio = 0.1f, topRatio = 0.2f, rightRatio = 0.9f, bottomRatio = 0.24f),
+            topClearancePx = 16,
+            bottomClearancePx = 16,
+            edgeMarginPx = 20,
+            gapPx = 12
+        )
+        assertFalse(belowResult.placedAboveField)
+        assertEquals(108, belowResult.xPx)
+        assertEquals((0.24f * 1600).toInt() + 12, belowResult.yPx)
+
+        // Field near bottom above IME should flip popup neatly above field
+        val aboveResult = PasswordSecurityHelper.computeAutofillPlacement(
+            containerWidthPx = 1080,
+            containerHeightPx = 1200,
+            popupWidthPx = 420,
+            popupHeightPx = 200,
+            anchor = AutofillAnchorRect(leftRatio = 0.85f, topRatio = 0.86f, rightRatio = 0.98f, bottomRatio = 0.92f),
+            topClearancePx = 16,
+            bottomClearancePx = 20,
+            edgeMarginPx = 20,
+            gapPx = 12
+        )
+        assertTrue(aboveResult.placedAboveField)
+        assertTrue(aboveResult.xPx <= 1080 - 420 - 20)
+        assertTrue(aboveResult.yPx < (0.86f * 1200).toInt())
+    }
+
+    @Test
+    fun shouldReappearAfterEdit_requiresPreviouslyAutofilledAndSafeContext() {
+        assertTrue(
+            PasswordSecurityHelper.shouldReappearAfterEdit(
+                hasPreviouslyAutofilledInTab = true,
+                isHttpsActivePage = true,
+                isIncognito = false,
+                autofillEnabled = true,
+                hasMatchingCredentials = true
+            )
+        )
+        assertFalse(
+            PasswordSecurityHelper.shouldReappearAfterEdit(
+                hasPreviouslyAutofilledInTab = false,
+                isHttpsActivePage = true,
+                isIncognito = false,
+                autofillEnabled = true,
+                hasMatchingCredentials = true
+            )
+        )
+        assertFalse(
+            PasswordSecurityHelper.shouldReappearAfterEdit(
+                hasPreviouslyAutofilledInTab = true,
+                isHttpsActivePage = true,
+                isIncognito = true,
+                autofillEnabled = true,
+                hasMatchingCredentials = true
+            )
+        )
+        assertFalse(
+            PasswordSecurityHelper.shouldReappearAfterEdit(
+                hasPreviouslyAutofilledInTab = true,
+                isHttpsActivePage = false,
+                isIncognito = false,
+                autofillEnabled = true,
+                hasMatchingCredentials = true
+            )
+        )
+    }
 }
+
