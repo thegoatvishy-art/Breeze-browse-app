@@ -37,7 +37,7 @@ jobs:
 
     steps:
       - name: Check out exact source commit with full tag history
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
@@ -49,12 +49,14 @@ jobs:
           RELEASE_TYPE: ${{ github.event.inputs.release_type }}
           VALIDATION_ONLY: ${{ github.event.inputs.validation_only }}
           REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF: ${{ github.ref }}
           EXPECTED_SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           git fetch --tags --force --prune
+          git fetch origin main --no-tags
           SOURCE_SHA="$(git rev-parse HEAD)"
           if [ "$SOURCE_SHA" != "$EXPECTED_SHA" ]; then
             echo "ERROR: Checked out commit ($SOURCE_SHA) does not match expected commit ($EXPECTED_SHA)."
@@ -71,6 +73,10 @@ jobs:
           source_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
           gh_token = os.environ.get("GH_TOKEN", "")
           repo = os.environ.get("REPO", "")
+          github_ref = os.environ.get("GITHUB_REF", "")
+
+          if event_name == "workflow_dispatch" and github_ref != "refs/heads/main":
+              sys.exit("ERROR: Release workflow_dispatch is allowed only from the protected main branch.")
 
           SEMVER_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 
@@ -153,6 +159,14 @@ jobs:
               major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
               tag = ref_name
               should_create_tag = "false"
+              # A release tag must point to a commit already reachable from main.
+              ancestry = subprocess.run(
+                  ["git", "merge-base", "--is-ancestor", source_sha, "origin/main"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              )
+              if ancestry.returncode != 0:
+                  sys.exit(f"ERROR: Tagged commit {source_sha} is not reachable from origin/main. Refusing to publish.")
               # Exclude current tag itself when determining previous tag for release notes
               prior = [item[3] for item in stable_versions if item[3] != tag]
               prev_tag = prior[-1] if prior else ""
@@ -205,13 +219,13 @@ jobs:
           fi
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0"
 
@@ -233,7 +247,7 @@ jobs:
           echo "Verified Android SDK at $SDK_DIR"
 
       - name: Set up Gradle with caching
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4.4.3
         with:
           validate-wrappers: true
 
@@ -465,7 +479,7 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.version.outputs.should_publish_release == 'true' && steps.version.outputs.is_validation_only != 'true'
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Breeze Browser ${{ steps.version.outputs.tag }}
