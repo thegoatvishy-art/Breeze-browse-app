@@ -1028,6 +1028,302 @@ class MultiPartDownloaderTest {
         assertEquals("Cool Trailer.mp4", mp4Probe.fileName)
         assertEquals(mp4Payload.size.toLong(), mp4Probe.contentLength)
     }
+
+    @Test
+    fun segmentedDownload_mkvPayloadCompletesWithoutPartSuffixOrCorruption() = runBlocking {
+        val mkvPayload = ByteArray(160 * 1024) { i -> ((i * 31 + 17) and 0xFF).toByte() }.apply {
+            byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0x9F.toByte(), 0x42, 0x86.toByte(), 0x81.toByte())
+                .copyInto(this)
+        }
+        server.route("/movie.mkv") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Length" to mkvPayload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"mkv-1\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), mkvPayload.size)
+            if (parsed != null) {
+                MiniResponse(
+                    206, "Partial Content", mkvPayload.copyOfRange(parsed.first, parsed.second + 1),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Range" to "bytes ${parsed.first}-${parsed.second}/${mkvPayload.size}",
+                        "ETag" to "\"mkv-1\""
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", mkvPayload, listOf("Content-Type" to "video/x-matroska"))
+            }
+        }
+
+        var lastTempPath = "unset"
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/movie.mkv"),
+            fileName = "movie.mkv",
+            partsRequested = 8,
+            retryLimit = 3,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = { lastTempPath = it.tempFilePath }
+        )
+
+        assertTrue("Expected MKV download success: ${result.exceptionOrNull()}", result.isSuccess)
+        val outFile = result.getOrThrow()
+        assertEquals("movie.mkv", outFile.name)
+        assertEquals("", lastTempPath)
+        assertFalse(File(tempDir, "movie.mkv.part").exists())
+        assertFalse(File(tempDir, "movie.mkv.breeze.meta").exists())
+        assertEquals(sha256(mkvPayload), sha256(outFile.readBytes()))
+    }
+
+    @Test
+    fun segmentedDownload_rebalancePartsUpAndDownPreservesIntegrity() {
+        val total = 1_000_000L
+        val initial = MultiPartDownloader.initialSegments(total, 1)
+        assertEquals(1, initial.size)
+
+        // Simulate partial progress on single segment
+        val progressed = listOf(initial[0].copy(downloaded = 120_000L))
+        val scaledUp4 = MultiPartDownloader.rebalanceSegmentsForPartCount(progressed, 4)
+        assertTrue(scaledUp4.size == 4)
+        assertTrue(MultiPartDownloader.validateSegmentsIntegrity(scaledUp4, total))
+        assertEquals(120_000L, scaledUp4.sumOf { it.downloaded })
+
+        val scaledUp8 = MultiPartDownloader.rebalanceSegmentsForPartCount(scaledUp4, 8)
+        assertTrue(scaledUp8.size == 8)
+        assertTrue(MultiPartDownloader.validateSegmentsIntegrity(scaledUp8, total))
+        assertEquals(120_000L, scaledUp8.sumOf { it.downloaded })
+
+        // Scaling down keeps all existing byte intervals valid without losing any bytes
+        val scaledDown2 = MultiPartDownloader.rebalanceSegmentsForPartCount(scaledUp8, 2)
+        assertTrue(MultiPartDownloader.validateSegmentsIntegrity(scaledDown2, total))
+        assertEquals(120_000L, scaledDown2.sumOf { it.downloaded })
+    }
+
+    @Test
+    fun singleStream_truncatedResponseDoesNotRenamePartToMkv() = runBlocking {
+        val declaredTotal = 50_000
+        val truncatedBody = ByteArray(12_000) { (it % 251).toByte() }
+        server.route("/truncated.mkv") { req ->
+            if (req.method == "HEAD") {
+                MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Length" to declaredTotal.toString(),
+                        "Accept-Ranges" to "none"
+                    )
+                )
+            } else {
+                MiniResponse(
+                    200, "OK", truncatedBody,
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Length" to declaredTotal.toString(),
+                        "Accept-Ranges" to "none"
+                    )
+                )
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/truncated.mkv"),
+            fileName = "truncated.mkv",
+            partsRequested = 1,
+            retryLimit = 0,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = {}
+        )
+
+        assertTrue("Expected truncated MKV download to fail rather than corrupt", result.isFailure)
+        assertFalse("Truncated file must NEVER be renamed to final .mkv", File(tempDir, "truncated.mkv").exists())
+    }
+
+    @Test
+    fun segmentedDownload_cdnCappedRangeRepliesCompleteCleanly() = runBlocking {
+        val payload = ByteArray(96 * 1024) { i -> ((i * 19 + 3) and 0xFF).toByte() }
+        val maxChunk = 16 * 1024
+        server.route("/capped.mkv") { req ->
+            if (req.method == "HEAD") {
+                return@route MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Length" to payload.size.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"cap-1\""
+                    )
+                )
+            }
+            val parsed = parseRange(req.header("Range"), payload.size)
+            if (parsed != null) {
+                val cappedEnd = minOf(parsed.second, parsed.first + maxChunk - 1)
+                MiniResponse(
+                    206, "Partial Content", payload.copyOfRange(parsed.first, cappedEnd + 1),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Range" to "bytes ${parsed.first}-$cappedEnd/${payload.size}",
+                        "ETag" to "\"cap-1\""
+                    )
+                )
+            } else {
+                MiniResponse(200, "OK", payload)
+            }
+        }
+
+        val result = MultiPartDownloader.downloadFileToDir(
+            url = baseUrl("/capped.mkv"),
+            fileName = "capped.mkv",
+            partsRequested = 4,
+            retryLimit = 3,
+            retryIntervalSec = 1,
+            speedLimitKBps = 0,
+            outputDir = tempDir,
+            onProgress = {}
+        )
+
+        assertTrue("Expected CDN-capped 206 download success: ${result.exceptionOrNull()}", result.isSuccess)
+        assertEquals(sha256(payload), sha256(result.getOrThrow().readBytes()))
+    }
+
+    @Test
+    fun extensionDetection_stripsPartSuffixAndResolvesAmbiguousLinks() {
+        val partStripped = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "Episode.01.1080p.mkv.part",
+            url = "https://cdn.example.com/Episode.01.1080p.mkv.part",
+            mimeType = "application/octet-stream"
+        )
+        assertEquals("Episode.01.1080p", partStripped.first)
+        assertEquals("mkv", partStripped.second)
+
+        val phpMkv = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "download.php",
+            url = "https://cdn.example.com/download.php?id=99",
+            mimeType = "video/x-matroska"
+        )
+        assertEquals("mkv", phpMkv.second)
+
+        val titleWithYear = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "Movie.2026.1080p",
+            url = "https://cdn.example.com/files/Movie.2026.1080p.mkv",
+            mimeType = ""
+        )
+        assertEquals("Movie.2026.1080p", titleWithYear.first)
+        assertEquals("mkv", titleWithYear.second)
+
+        val queryMime = MultiPartDownloader.splitFileNameAndExt(
+            rawName = "stream",
+            url = "https://cdn.example.com/get?response-content-type=video%2Fx-matroska",
+            mimeType = ""
+        )
+        assertEquals("mkv", queryMime.second)
+    }
+
+    @Test
+    fun validateReplacementLink_acceptsCompatibleAndRejectsMismatches() = runBlocking {
+        val mkvSize = 4096
+        server.route("/fresh-good.mkv") { req ->
+            if (req.method == "HEAD") {
+                MiniResponse(
+                    200, "OK", ByteArray(0),
+                    listOf(
+                        "Content-Type" to "video/x-matroska",
+                        "Content-Length" to mkvSize.toString(),
+                        "Accept-Ranges" to "bytes",
+                        "ETag" to "\"same-etag\""
+                    )
+                )
+            } else {
+                MiniResponse(206, "Partial Content", ByteArray(1), listOf("Content-Range" to "bytes 0-0/$mkvSize", "ETag" to "\"same-etag\""))
+            }
+        }
+        server.route("/wrong-size.mkv") {
+            MiniResponse(
+                200, "OK", ByteArray(0),
+                listOf("Content-Type" to "video/x-matroska", "Content-Length" to "8192", "Accept-Ranges" to "bytes")
+            )
+        }
+        server.route("/wrong-ext.mp4") {
+            MiniResponse(
+                200, "OK", ByteArray(0),
+                listOf("Content-Type" to "video/mp4", "Content-Length" to mkvSize.toString(), "Accept-Ranges" to "bytes")
+            )
+        }
+        server.route("/expired.html") {
+            MiniResponse(
+                200, "OK", "<html>expired</html>".toByteArray(),
+                listOf("Content-Type" to "text/html; charset=utf-8")
+            )
+        }
+        server.route("/no-range.mkv") {
+            MiniResponse(
+                200, "OK", ByteArray(0),
+                listOf("Content-Type" to "video/x-matroska", "Content-Length" to mkvSize.toString(), "Accept-Ranges" to "none")
+            )
+        }
+
+        val good = MultiPartDownloader.validateReplacementLink(
+            newUrl = baseUrl("/fresh-good.mkv"),
+            expectedFileName = "sample.mkv",
+            expectedFileExt = "mkv",
+            savedTotalBytes = mkvSize.toLong(),
+            savedDownloadedBytes = 1024L,
+            savedEtag = "\"same-etag\"",
+            savedLastModified = ""
+        )
+        assertTrue("Expected compatible fresh link: ${good.reason}", good.compatible)
+
+        val badSize = MultiPartDownloader.validateReplacementLink(
+            newUrl = baseUrl("/wrong-size.mkv"),
+            expectedFileName = "sample.mkv",
+            expectedFileExt = "mkv",
+            savedTotalBytes = mkvSize.toLong(),
+            savedDownloadedBytes = 1024L,
+            savedEtag = "",
+            savedLastModified = ""
+        )
+        assertFalse(badSize.compatible)
+
+        val badExt = MultiPartDownloader.validateReplacementLink(
+            newUrl = baseUrl("/wrong-ext.mp4"),
+            expectedFileName = "sample.mkv",
+            expectedFileExt = "mkv",
+            savedTotalBytes = mkvSize.toLong(),
+            savedDownloadedBytes = 1024L,
+            savedEtag = "",
+            savedLastModified = ""
+        )
+        assertFalse(badExt.compatible)
+
+        val badHtml = MultiPartDownloader.validateReplacementLink(
+            newUrl = baseUrl("/expired.html"),
+            expectedFileName = "sample.mkv",
+            expectedFileExt = "mkv",
+            savedTotalBytes = mkvSize.toLong(),
+            savedDownloadedBytes = 1024L,
+            savedEtag = "",
+            savedLastModified = ""
+        )
+        assertFalse(badHtml.compatible)
+
+        val badRange = MultiPartDownloader.validateReplacementLink(
+            newUrl = baseUrl("/no-range.mkv"),
+            expectedFileName = "sample.mkv",
+            expectedFileExt = "mkv",
+            savedTotalBytes = mkvSize.toLong(),
+            savedDownloadedBytes = 1024L,
+            savedEtag = "",
+            savedLastModified = ""
+        )
+        assertFalse(badRange.compatible)
+    }
 }
-
-

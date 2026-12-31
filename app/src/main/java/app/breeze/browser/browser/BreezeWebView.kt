@@ -42,6 +42,7 @@ import app.breeze.browser.data.BrowserProfile
 import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.ElementPickerState
 import app.breeze.browser.data.MediaItem
+import app.breeze.browser.data.PickedElementBox
 import app.breeze.browser.data.ReaderArticle
 import app.breeze.browser.data.SiteConfig
 import app.breeze.browser.data.UserAgentMode
@@ -89,6 +90,7 @@ data class WebViewCallbacks(
     val onTrackingParamsCleaned: (count: Int) -> Unit = {},
     val onShortenerRedirectUnwrapped: (originalHost: String, destinationHost: String) -> Unit = { _, _ -> },
     val onSslErrorBlocked: (host: String, reason: String) -> Unit = { _, _ -> },
+    val onMixedContentDetected: (subresourceUrl: String, blockedByPolicy: Boolean) -> Unit = { _, _ -> },
     val onWebPermissionRequest: (host: String, request: PermissionRequest) -> Unit = { _, req -> req.deny() },
     val onGeolocationPrompt: (origin: String, callback: GeolocationPermissions.Callback) -> Unit = { orig, cb -> cb.invoke(orig, false, false) },
     val onExternalAppRequest: (assessment: ExternalIntentAssessment, rawUri: String) -> Unit = { _, _ -> },
@@ -100,6 +102,7 @@ data class WebViewCallbacks(
     val onMainFrameNavigationHop: (url: String, isRedirect: Boolean, hasUserGesture: Boolean, isKnownAdOrShortener: Boolean) -> Unit = { _, _, _, _ -> },
     val onMainFrameCommitted: (url: String, isSpaUpdate: Boolean) -> Unit = { _, _ -> },
     val shouldSuppressAutoBounce: (url: String, hasUserGesture: Boolean) -> Boolean = { _, _ -> false },
+    val shouldInterceptExternalNavigation: (url: String, hasUserGesture: Boolean) -> Boolean = { _, _ -> false },
     val onRenderProcessGone: (didCrash: Boolean) -> Unit = {}
 )
 
@@ -166,6 +169,33 @@ data class PrivacySnapshot(
     fun isJsEnabledForHost(host: String): Boolean {
         val key = host.lowercase().removePrefix("www.")
         return siteConfigs[key]?.javascriptEnabled ?: globalJsEnabled
+    }
+
+    fun isNightModeEnabledForHost(host: String): Boolean {
+        val key = DarkReaderManager.normalizeHost(host)
+        if (key.isEmpty()) return forceDarkWeb
+        val override = siteConfigs.entries.firstOrNull { (k, _) ->
+            DarkReaderManager.normalizeHost(k) == key
+        }?.value?.nightModeEnabled
+        return override ?: forceDarkWeb
+    }
+
+    fun excludedNightModeHosts(): Set<String> {
+        val excluded = siteConfigs.values
+            .filter { it.nightModeEnabled == false }
+            .map { DarkReaderManager.normalizeHost(it.host) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return excluded
+    }
+
+    fun includedNightModeHosts(): Set<String> {
+        val included = siteConfigs.values
+            .filter { it.nightModeEnabled == true }
+            .map { DarkReaderManager.normalizeHost(it.host) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        return included
     }
 
     fun isSiteBlocked(host: String): Boolean {
@@ -236,72 +266,6 @@ object BreezeWebViewFactory {
 
     @Volatile
     private var appIsDarkTheme: Boolean = false
-
-    private const val FORCE_DARK_CSS_SCRIPT = """
-        (function() {
-          try {
-            var metaId = '__breeze_color_scheme_meta__';
-            var meta = document.getElementById(metaId);
-            if (!meta) {
-              meta = document.createElement('meta');
-              meta.id = metaId;
-              meta.name = 'color-scheme';
-              (document.head || document.documentElement).appendChild(meta);
-            }
-            meta.content = 'dark';
-            if (document.documentElement) {
-              document.documentElement.style.colorScheme = 'dark';
-              document.documentElement.setAttribute('data-breeze-theme', 'dark');
-            }
-            var host = (location.hostname || '').toLowerCase();
-            var isSearchEngine = /(^|\.)(google|bing|duckduckgo|search\.brave|brave|startpage|qwant|ecosia|yahoo)\./.test(host);
-            var id = '__breeze_force_dark__';
-            var existing = document.getElementById(id);
-            function parseRgbLum(colorStr) {
-              if (!colorStr || colorStr === 'transparent' || colorStr === 'rgba(0, 0, 0, 0)') return null;
-              var m = colorStr.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/i);
-              if (!m) return null;
-              var r = parseInt(m[1], 10) / 255;
-              var g = parseInt(m[2], 10) / 255;
-              var b = parseInt(m[3], 10) / 255;
-              return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-            }
-            var bodyBg = document.body ? window.getComputedStyle(document.body).backgroundColor : '';
-            var htmlBg = document.documentElement ? window.getComputedStyle(document.documentElement).backgroundColor : '';
-            var lum = parseRgbLum(bodyBg);
-            if (lum === null) lum = parseRgbLum(htmlBg);
-            // Respect pages that already render a native dark surface; invert bright pages (including light search engine results).
-            if (lum !== null && lum < 0.45 && !isSearchEngine) {
-              if (existing) existing.remove();
-              return;
-            }
-            if (lum !== null && lum < 0.35 && isSearchEngine) {
-              if (existing) existing.remove();
-              return;
-            }
-            if (existing) return;
-            var style = document.createElement('style');
-            style.id = id;
-            style.textContent = 'html { filter: invert(0.92) hue-rotate(180deg) !important; background: #101014 !important; color-scheme: dark !important; } img, video, picture, canvas, svg, iframe, [style*="background-image"] { filter: invert(1) hue-rotate(180deg) !important; }';
-            (document.head || document.documentElement).appendChild(style);
-          } catch (e) {}
-        })();
-    """
-
-    private const val CLEAR_FORCE_DARK_CSS_SCRIPT = """
-        (function() {
-          try {
-            var existing = document.getElementById('__breeze_force_dark__');
-            if (existing) existing.remove();
-            var meta = document.getElementById('__breeze_color_scheme_meta__');
-            if (meta) meta.remove();
-            if (document.documentElement) {
-              document.documentElement.style.colorScheme = '';
-              document.documentElement.removeAttribute('data-breeze-theme');
-            }
-          } catch (e) {}
-        })();
-    """
 
     private const val MEDIA_SCAN_SCRIPT = """
         (function() {
@@ -377,9 +341,6 @@ object BreezeWebViewFactory {
     private const val ELEMENT_PICKER_INIT_SCRIPT = """
         (function() {
           if (window.__breezePicker) return;
-          function cssEscapeSimple(s) {
-            return String(s || '').replace(/[^a-zA-Z0-9_-]/g, '');
-          }
           function buildSelector(el) {
             if (!el || !el.tagName) return 'body';
             var tag = el.tagName.toLowerCase();
@@ -388,42 +349,107 @@ object BreezeWebViewFactory {
             var cls = Array.prototype.slice.call(el.classList || [])
               .filter(function(c) { return /^[a-zA-Z_][\w-]*$/.test(c) && c.indexOf('breeze-') !== 0; })
               .slice(0, 2);
-            if (cls.length > 0) return tag + '.' + cls.join('.');
+            var base = cls.length > 0 ? (tag + '.' + cls.join('.')) : tag;
             var p = el.parentElement;
             if (p) {
-              var same = Array.prototype.filter.call(p.children, function(c) { return c.tagName === el.tagName; });
-              if (same.length > 1) return tag + ':nth-of-type(' + (same.indexOf(el) + 1) + ')';
+              var sameTag = Array.prototype.filter.call(p.children, function(c) { return c.tagName === el.tagName; });
+              if (sameTag.length > 1) {
+                var sameMatch = cls.length > 0
+                  ? sameTag.filter(function(c) {
+                      return cls.every(function(cl) { return c.classList && c.classList.contains(cl); });
+                    })
+                  : sameTag;
+                if (sameMatch.length > 1 || cls.length === 0) {
+                  return base + ':nth-of-type(' + (sameTag.indexOf(el) + 1) + ')';
+                }
+              }
             }
-            return tag;
+            return base;
           }
-          function emit(el) {
-            if (!el) return;
-            var r = el.getBoundingClientRect();
+          function cloneSnapshot(cur) {
+            if (!cur || !cur.chain || !cur.chain.length) return null;
+            return {
+              chain: cur.chain.slice(),
+              depth: cur.depth || 0
+            };
+          }
+          function pushUndo() {
+            state.undoStack.push(cloneSnapshot(state.current));
+            if (state.undoStack.length > 50) state.undoStack.shift();
+            state.redoStack = [];
+          }
+          function restorePreview() {
+            if (state.previewEl) {
+              try {
+                state.previewEl.style.display = state.savedDisplay;
+              } catch (_) {}
+              state.previewEl = null;
+            }
+            state.previewHidden = false;
+          }
+          function emit() {
             var vw = Math.max(1, window.innerWidth || 1);
             var vh = Math.max(1, window.innerHeight || 1);
+            var cur = state.current;
+            var el = (cur && cur.chain && cur.chain.length) ? cur.chain[cur.depth] : null;
+            var boxes = [];
+            var selector = '';
+            var tagName = '';
+            var left = 0, top = 0, width = 0, height = 0;
+            if (el) {
+              var r = el.getBoundingClientRect ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+              selector = buildSelector(el);
+              tagName = (el.tagName || '').toLowerCase();
+              left = r.left / vw;
+              top = r.top / vh;
+              width = r.width / vw;
+              height = r.height / vh;
+              boxes.push({
+                selector: selector,
+                tagName: tagName,
+                left: left,
+                top: top,
+                width: width,
+                height: height
+              });
+            }
             var payload = JSON.stringify({
-              selector: buildSelector(el),
-              tagName: (el.tagName || '').toLowerCase(),
-              depthIndex: state.depth,
-              maxDepth: Math.max(0, state.chain.length - 1),
-              left: r.left / vw,
-              top: r.top / vh,
-              width: r.width / vw,
-              height: r.height / vh,
-              isPreviewHidden: state.previewHidden
+              selector: selector,
+              tagName: tagName,
+              depthIndex: cur ? cur.depth : 0,
+              maxDepth: (cur && cur.chain) ? Math.max(0, cur.chain.length - 1) : 0,
+              left: left,
+              top: top,
+              width: width,
+              height: height,
+              isPreviewHidden: state.previewHidden,
+              canUndo: state.undoStack.length > 0,
+              canRedo: state.redoStack.length > 0,
+              selectedElements: boxes
             });
             if (window.PickerJsBridge && window.PickerJsBridge.onSelectionChanged) {
               window.PickerJsBridge.onSelectionChanged(payload);
             }
           }
-          function restorePreview() {
-            if (state.previewEl) {
-              state.previewEl.style.display = state.savedDisplay;
-              state.previewEl = null;
-            }
-            state.previewHidden = false;
+          var rafId = null;
+          function onScrollOrResize() {
+            if (!state.current || state.previewHidden) return;
+            if (rafId !== null) return;
+            rafId = window.requestAnimationFrame(function() {
+              rafId = null;
+              emit();
+            });
           }
-          var state = { chain: [], depth: 0, previewEl: null, savedDisplay: '', previewHidden: false };
+          var state = {
+            current: null,
+            undoStack: [],
+            redoStack: [],
+            previewEl: null,
+            savedDisplay: '',
+            previewHidden: false
+          };
+          window.addEventListener('scroll', onScrollOrResize, { passive: true, capture: true });
+          window.addEventListener('resize', onScrollOrResize, { passive: true });
           window.__breezePicker = {
             selectAt: function(normX, normY) {
               restorePreview();
@@ -438,19 +464,46 @@ object BreezeWebViewFactory {
                 if (cur === document.body) break;
                 cur = cur.parentElement;
               }
-              state.chain = chain;
-              state.depth = 0;
-              emit(chain[0]);
+              if (state.current) {
+                pushUndo();
+              } else {
+                state.undoStack.push(null);
+                state.redoStack = [];
+              }
+              state.current = { chain: chain, depth: 0 };
+              emit();
             },
             setDepth: function(d) {
-              if (!state.chain.length) return;
+              var cur = state.current;
+              if (!cur || !cur.chain || !cur.chain.length) return;
               restorePreview();
-              state.depth = Math.max(0, Math.min(state.chain.length - 1, d));
-              emit(state.chain[state.depth]);
+              var nextDepth = Math.max(0, Math.min(cur.chain.length - 1, d));
+              if (nextDepth === cur.depth) {
+                emit();
+                return;
+              }
+              pushUndo();
+              state.current = { chain: cur.chain.slice(), depth: nextDepth };
+              emit();
+            },
+            undo: function() {
+              if (!state.undoStack.length) return;
+              restorePreview();
+              state.redoStack.push(cloneSnapshot(state.current));
+              state.current = state.undoStack.pop();
+              emit();
+            },
+            redo: function() {
+              if (!state.redoStack.length) return;
+              restorePreview();
+              state.undoStack.push(cloneSnapshot(state.current));
+              state.current = state.redoStack.pop();
+              emit();
             },
             setPreview: function(hidden) {
-              if (!state.chain.length) return;
-              var target = state.chain[state.depth];
+              var cur = state.current;
+              if (!cur || !cur.chain || !cur.chain.length) return;
+              var target = cur.chain[cur.depth];
               if (!target) return;
               if (hidden && !state.previewHidden) {
                 state.previewEl = target;
@@ -460,12 +513,20 @@ object BreezeWebViewFactory {
               } else if (!hidden) {
                 restorePreview();
               }
-              emit(target);
+              emit();
             },
             cleanup: function() {
+              if (rafId !== null) {
+                window.cancelAnimationFrame(rafId);
+                rafId = null;
+              }
+              window.removeEventListener('scroll', onScrollOrResize, { capture: true });
+              window.removeEventListener('resize', onScrollOrResize);
               restorePreview();
-              state.chain = [];
-              state.depth = 0;
+              state.current = null;
+              state.undoStack = [];
+              state.redoStack = [];
+              delete window.__breezePicker;
             }
           };
         })();
@@ -482,9 +543,29 @@ object BreezeWebViewFactory {
 
         @JavascriptInterface
         fun onSelectionChanged(json: String?) {
-            if (json.isNullOrBlank() || json.length > 4096) return
+            if (json.isNullOrBlank() || json.length > 32768) return
             try {
                 val obj = JSONObject(json)
+                val selectedList = mutableListOf<PickedElementBox>()
+                val arr = obj.optJSONArray("selectedElements")
+                if (arr != null) {
+                    val count = arr.length().coerceAtMost(100)
+                    for (i in 0 until count) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        val sel = item.optString("selector").take(256)
+                        if (sel.isBlank()) continue
+                        selectedList.add(
+                            PickedElementBox(
+                                selector = sel,
+                                tagName = item.optString("tagName").take(64),
+                                left = item.optDouble("left", 0.0).toFloat(),
+                                top = item.optDouble("top", 0.0).toFloat(),
+                                width = item.optDouble("width", 0.0).toFloat(),
+                                height = item.optDouble("height", 0.0).toFloat()
+                            )
+                        )
+                    }
+                }
                 val state = ElementPickerState(
                     selector = obj.optString("selector").take(256),
                     tagName = obj.optString("tagName").take(64),
@@ -494,7 +575,10 @@ object BreezeWebViewFactory {
                     top = obj.optDouble("top", 0.0).toFloat(),
                     width = obj.optDouble("width", 0.0).toFloat(),
                     height = obj.optDouble("height", 0.0).toFloat(),
-                    isPreviewHidden = obj.optBoolean("isPreviewHidden", false)
+                    isPreviewHidden = obj.optBoolean("isPreviewHidden", false),
+                    selectedElements = selectedList,
+                    canUndo = obj.optBoolean("canUndo", false),
+                    canRedo = obj.optBoolean("canRedo", false)
                 )
                 mainHandler.post { onUpdate(state) }
             } catch (_: Exception) {
@@ -674,9 +758,11 @@ object BreezeWebViewFactory {
             textZoom = textZoomPercent.coerceIn(50, 200)
             userAgentString = resolvedUa
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                isAlgorithmicDarkeningAllowed = globalPrivacySnapshot.forceDarkWeb
+                // Keep Chromium's algorithmic darkening disabled so it never conflicts with Dark Reader Dynamic Theme.
+                isAlgorithmicDarkeningAllowed = false
             }
         }
+        DarkReaderManager.syncScriptHandler(webView, globalPrivacySnapshot)
 
         webView.addJavascriptInterface(
             PickerJsBridge { state -> callbacksProvider().onPickerSelection(state) },
@@ -863,6 +949,13 @@ object BreezeWebViewFactory {
                         }
                         return null
                     }
+                    if (!request.isForMainFrame && scheme == "http" && lastMainFrameIsHttps.get()) {
+                        val mixedBlocked = WebViewPrivacyManager.engine
+                            .effectivePolicyForHost(pageHost, isIncognito)
+                            .mixedContentPolicy == app.breeze.browser.browser.privacy.MixedContentPolicy.BLOCK_ALL
+                        val mixedUrl = uri.toString()
+                        mainHandler.post { callbacksProvider().onMixedContentDetected(mixedUrl, mixedBlocked) }
+                    }
                     if (globalPrivacySnapshot.shouldBlockVideoForHost(pageHost)) {
                         val headers = request.requestHeaders
                         val accept = headers?.get("Accept")?.lowercase().orEmpty()
@@ -938,6 +1031,9 @@ object BreezeWebViewFactory {
                                     hasGesture,
                                     isKnownPopunderHost || isShortenerHop
                                 )
+                                if (cb.shouldInterceptExternalNavigation(targetUrl, hasGesture)) {
+                                    return true
+                                }
                                 if (rawUrl !in upgradedOnceUrls) {
                                     var cleanedCount = 0
                                     val cleanRes = WebViewPrivacyManager.engine.cleanNavigationUrl(targetUrl)
@@ -1045,6 +1141,9 @@ object BreezeWebViewFactory {
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 val safeUrl = url.orEmpty()
+                if (safeUrl.isNotBlank()) {
+                    DarkReaderManager.syncPage(view, safeUrl, globalPrivacySnapshot)
+                }
                 if (safeUrl.isNotBlank() && !isReload) {
                     val cb = callbacksProvider()
                     cb.onMainFrameCommitted(safeUrl, true)
@@ -1054,7 +1153,7 @@ object BreezeWebViewFactory {
 
             override fun onPageCommitVisible(view: WebView, url: String?) {
                 super.onPageCommitVisible(view, url)
-                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb)
+                DarkReaderManager.syncPage(view, url ?: view.url, globalPrivacySnapshot)
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -1071,7 +1170,7 @@ object BreezeWebViewFactory {
                     siteThirdPartyCookiesOverride = globalPrivacySnapshot.thirdPartyCookiesOverrideForHost(host)
                 )
                 applyDataSaverForHost(view, host)
-                applyForceDark(view, globalPrivacySnapshot.forceDarkWeb)
+                DarkReaderManager.syncPage(view, safeUrl, globalPrivacySnapshot)
                 applyCosmeticFilteringCss(view, host)
                 applyBlockedElementsCss(view, host, globalPrivacySnapshot.elementRules)
                 if (view.settings.javaScriptEnabled && host.isNotEmpty()) {
@@ -1252,7 +1351,11 @@ object BreezeWebViewFactory {
                 // so window.open()/target="_blank" cookies, opener state, and redirect chains stay isolated in a child tab.
                 if (!globalPrivacySnapshot.redirectPopupAlertEnabled) {
                     val childWebView = callbacksProvider().onCreatePopupChildWebView(sourceUrl, isDialog, isUserGesture)
-                    if (childWebView != null) {
+                    val isUnnavigated = childWebView != null &&
+                        childWebView.url == null &&
+                        childWebView.originalUrl == null &&
+                        runCatching { childWebView.copyBackForwardList().size == 0 }.getOrDefault(false)
+                    if (isUnnavigated && childWebView != null) {
                         transport.webView = childWebView
                         resultMsg.sendToTarget()
                         return true
@@ -1474,15 +1577,12 @@ object BreezeWebViewFactory {
     }
 
     fun applyForceDark(webView: WebView, enabled: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            webView.settings.isAlgorithmicDarkeningAllowed = enabled
+        val snapshot = if (globalPrivacySnapshot.forceDarkWeb == enabled) {
+            globalPrivacySnapshot
+        } else {
+            globalPrivacySnapshot.copy(forceDarkWeb = enabled)
         }
-        if (webView.settings.javaScriptEnabled) {
-            webView.evaluateJavascript(
-                if (enabled) FORCE_DARK_CSS_SCRIPT else CLEAR_FORCE_DARK_CSS_SCRIPT,
-                null
-            )
-        }
+        DarkReaderManager.syncWebView(webView, snapshot)
     }
 
     fun applySmartTheme(
@@ -1658,6 +1758,20 @@ object BreezeWebViewFactory {
     fun setPickerPreview(webView: WebView, hidden: Boolean) {
         webView.evaluateJavascript(
             "window.__breezePicker && window.__breezePicker.setPreview($hidden);",
+            null
+        )
+    }
+
+    fun pickerUndo(webView: WebView) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.undo();",
+            null
+        )
+    }
+
+    fun pickerRedo(webView: WebView) {
+        webView.evaluateJavascript(
+            "window.__breezePicker && window.__breezePicker.redo();",
             null
         )
     }
@@ -1847,6 +1961,7 @@ object BreezeWebViewFactory {
             webView.loadUrl("about:blank")
             webView.clearHistory()
             webView.removeAllViews()
+            DarkReaderManager.detach(webView)
             webView.destroy()
         } catch (_: Exception) {
             // Best-effort teardown when WebView was already destroyed.

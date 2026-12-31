@@ -329,6 +329,13 @@ data class FilterListStats(
     val antiAdblockDetected: Long = 0L
 )
 
+data class SiteBlockCounts(
+    val adsBlocked: Long = 0L,
+    val trackersBlocked: Long = 0L
+) {
+    val totalBlocked: Long get() = adsBlocked + trackersBlocked
+}
+
 /**
  * Engine interface decoupling filtering logic from Android WebView.
  * Another browser engine or native filtering core can implement this contract without changing callers.
@@ -369,5 +376,6 @@ interface AdBlockEngine {
 
     fun blockedCount(): Long
     fun stats(): FilterListStats
+    fun siteBlockCountsForHost(host: String): SiteBlockCounts = SiteBlockCounts()
     fun normalizeFilterDomain(line: String): String?
 }

@@ -3,14 +3,21 @@ package app.breeze.browser.ui.components
 import android.content.res.Configuration
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -39,6 +46,7 @@ import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.pager.HorizontalPager
@@ -54,7 +62,9 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import android.widget.Toast
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -70,6 +80,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -85,15 +96,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -131,11 +153,15 @@ fun RecentStyleTabSwitcher(
     groups: List<TabGroup>,
     profiles: List<BrowserProfile>,
     activeProfile: BrowserProfile,
+    isIncognito: Boolean = false,
+    showClearAllInPill: Boolean = true,
+    sidePillIconsOnly: Boolean = false,
     onDismiss: () -> Unit,
     onSelectTab: (Long) -> Unit,
     onNewTab: (Boolean) -> Unit,
     onCloseTab: (Long) -> Unit,
     onClearAllTabs: () -> Unit,
+    onToggleTabLock: (Long) -> Unit = {},
     onCreateGroup: (name: String, colorHex: Long, incognito: Boolean, tabIds: List<Long>) -> Unit,
     onAddTabToGroup: (tabId: Long, groupId: String) -> Unit,
     onDeleteGroup: (groupId: String) -> Unit,
@@ -176,6 +202,8 @@ fun RecentStyleTabSwitcher(
     }
 
     val closingTabIds = remember { mutableStateListOf<Long>() }
+    val staggeredFlyUpTabIds = remember { mutableStateListOf<Long>() }
+    var isClearingAll by remember { mutableStateOf(false) }
     val pendingPostCloseTabId = remember { mutableStateOf<Long?>(null) }
 
     val pagerState = rememberPagerState(
@@ -235,8 +263,52 @@ fun RecentStyleTabSwitcher(
         }
     }
 
+    fun showLockedMessage() {
+        Toast.makeText(context, "Locked", Toast.LENGTH_SHORT).show()
+    }
+
+    fun triggerClearAllAnimated() {
+        if (isClearingAll) return
+        val unlockedIds = tabs.filterNot { it.isLocked }.map { it.id }
+        if (unlockedIds.isEmpty()) {
+            if (tabs.isNotEmpty()) showLockedMessage()
+            return
+        }
+        isClearingAll = true
+        activeGroupFilterId = null
+        suppressNextSwipeSound = true
+        BreezeSoundEffects.play(context, BreezeSoundEvent.TAB_CLOSE)
+        scope.launch {
+            try {
+                // Animate unlocked tabs flying upward one-by-one with smooth stagger.
+                unlockedIds.forEachIndexed { idx, id ->
+                    if (id !in staggeredFlyUpTabIds) {
+                        staggeredFlyUpTabIds.add(id)
+                    }
+                    if (id !in closingTabIds) {
+                        closingTabIds.add(id)
+                    }
+                    if (idx < unlockedIds.lastIndex) {
+                        delay(70L)
+                    }
+                }
+                delay(280L)
+                onClearAllTabs()
+            } finally {
+                staggeredFlyUpTabIds.clear()
+                closingTabIds.clear()
+                isClearingAll = false
+            }
+        }
+    }
+
     fun closeTabWithTransition(tabId: Long, closingIndex: Int, runFlyUp: suspend () -> Unit) {
-        if (tabId in closingTabIds) return
+        if (isClearingAll || tabId in closingTabIds) return
+        val target = tabs.firstOrNull { it.id == tabId }
+        if (target?.isLocked == true) {
+            showLockedMessage()
+            return
+        }
         closingTabIds.add(tabId)
         suppressNextSwipeSound = true
         BreezeSoundEffects.play(context, BreezeSoundEvent.TAB_CLOSE)
@@ -260,12 +332,12 @@ fun RecentStyleTabSwitcher(
                 }
                 val slideJob = async {
                     if (neighborIdx >= 0 && neighborIdx in 0..snapshot.lastIndex) {
-                        delay(35)
+                        delay(40)
                         try {
                             pagerState.animateScrollToPage(
                                 page = neighborIdx,
                                 animationSpec = tween(
-                                    durationMillis = 220,
+                                    durationMillis = 240,
                                     easing = FastOutSlowInEasing
                                 )
                             )
@@ -563,6 +635,11 @@ fun RecentStyleTabSwitcher(
                                 previewVersion = previewVersion,
                                 isLandscapeCard = true,
                                 isClosingExternal = tab.id in closingTabIds,
+                                triggerExternalFlyUp = tab.id in staggeredFlyUpTabIds,
+                                onLockedCloseAttempt = { showLockedMessage() },
+                                onToggleLock = { onToggleTabLock(tab.id) },
+                                onClearAllUnlocked = { triggerClearAllAnimated() },
+                                hasUnlockedTabs = tabs.any { !it.isLocked },
                                 onSelect = {
                                     onSelectTab(tab.id)
                                     onDismiss()
@@ -627,6 +704,11 @@ fun RecentStyleTabSwitcher(
                                 previewVersion = previewVersion,
                                 isLandscapeCard = false,
                                 isClosingExternal = tab.id in closingTabIds,
+                                triggerExternalFlyUp = tab.id in staggeredFlyUpTabIds,
+                                onLockedCloseAttempt = { showLockedMessage() },
+                                onToggleLock = { onToggleTabLock(tab.id) },
+                                onClearAllUnlocked = { triggerClearAllAnimated() },
+                                hasUnlockedTabs = tabs.any { !it.isLocked },
                                 onSelect = {
                                     onSelectTab(tab.id)
                                     onDismiss()
@@ -655,11 +737,15 @@ fun RecentStyleTabSwitcher(
             // Bottom floating bar:
             // - Center pill (Clear all | + | Incognito) is strictly centered horizontally and preserved untouched
             // - Side pills (Group & "N Tabs | Edit") are compact, identical in width & height, and aligned in one row
-            val sidePillWidth = 94.dp
+            val sidePillWidth by animateDpAsState(
+                targetValue = if (sidePillIconsOnly) 68.dp else 94.dp,
+                animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                label = "sidePillWidth"
+            )
             val sidePillHeight = 36.dp
             val sidePillIconSize = 15.dp
             val sideBottomPadding = if (isLandscape) 16.dp else 10.dp
-            val centerBottomPadding = if (isLandscape) 16.dp else 62.dp
+            val centerBottomPadding = if (isLandscape) 16.dp else 64.dp
 
             Box(
                 modifier = Modifier
@@ -720,37 +806,44 @@ fun RecentStyleTabSwitcher(
                                         .weight(1f)
                                         .fillMaxHeight()
                                         .clickable { showGroupsDialog = true }
-                                        .padding(horizontal = 4.dp),
+                                        .padding(horizontal = if (sidePillIconsOnly) 2.dp else 4.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally)
+                                        horizontalArrangement = Arrangement.spacedBy(if (sidePillIconsOnly) 0.dp else 3.dp, Alignment.CenterHorizontally)
                                     ) {
                                         Icon(
                                             imageVector = BreezeIcons.TabGroup,
                                             contentDescription = "Tab groups",
                                             tint = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.size(13.dp)
+                                            modifier = Modifier.size(if (sidePillIconsOnly) 15.dp else 13.dp)
                                         )
-                                        Text(
-                                            text = "Group",
-                                            style = MaterialTheme.typography.labelMedium.copy(
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium
-                                            ),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
+                                        AnimatedVisibility(
+                                            visible = !sidePillIconsOnly,
+                                            enter = fadeIn(tween(150)) + expandHorizontally(),
+                                            exit = fadeOut(tween(120)) + shrinkHorizontally()
+                                        ) {
+                                            Text(
+                                                text = "Group",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                ),
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Bottom-right: Combined "N Tabs | Edit" pill (matches exact width, height & row alignment)
+                    // Bottom-right: Combined "N Tabs | Edit" pill (or compact TabCountBadgeGlyph | Edit when Icons Only is ON)
                     val openTabsLabel = if (tabs.size == 1) "1 Tab" else "${tabs.size} Tabs"
+                    val compactBadgeLabel = if (tabs.size > 99) ":D" else tabs.size.toString()
                     Box(
                         modifier = Modifier
                             .width(sidePillWidth)
@@ -781,19 +874,28 @@ fun RecentStyleTabSwitcher(
                                                 onDismiss()
                                             }
                                         }
-                                        .padding(start = 8.dp, end = 4.dp),
+                                        .padding(start = if (sidePillIconsOnly) 4.dp else 8.dp, end = 4.dp),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Text(
-                                        text = openTabsLabel,
-                                        style = MaterialTheme.typography.labelMedium.copy(
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    if (sidePillIconsOnly) {
+                                        TabCountBadgeGlyph(
+                                            label = compactBadgeLabel,
+                                            tint = MaterialTheme.colorScheme.onSurface,
+                                            isTwoDigits = tabs.size >= 10,
+                                            boxSize = 16.dp
+                                        )
+                                    } else {
+                                        Text(
+                                            text = openTabsLabel,
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
                                 VerticalDivider(
                                     modifier = Modifier.height(16.dp),
@@ -819,91 +921,314 @@ fun RecentStyleTabSwitcher(
                     }
                 }
 
-                // Bottom-center: Compact Clear all | + | Incognito pill
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)),
-                    shadowElevation = 8.dp,
+                // Bottom-center: Clean floating pill matching left/right side pills, compact length, with tap feedback
+                val colorScheme = MaterialTheme.colorScheme
+                val haptics = LocalHapticFeedback.current
+                var centerActionInFlight by remember { mutableStateOf(false) }
+
+                val clearAllInteraction = remember { MutableInteractionSource() }
+                val clearAllPressed by clearAllInteraction.collectIsPressedAsState()
+                val clearAllScale by animateFloatAsState(
+                    targetValue = if (clearAllPressed) 0.92f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    label = "clear_all_scale"
+                )
+                val clearAllBg by animateColorAsState(
+                    targetValue = if (clearAllPressed) {
+                        colorScheme.errorContainer.copy(alpha = 0.7f)
+                    } else {
+                        Color.Transparent
+                    },
+                    animationSpec = tween(durationMillis = 100),
+                    label = "clear_all_bg"
+                )
+                val clearAllTextTint by animateColorAsState(
+                    targetValue = if (clearAllPressed) colorScheme.onErrorContainer else colorScheme.onSurface,
+                    animationSpec = tween(durationMillis = 100),
+                    label = "clear_all_tint"
+                )
+
+                val newTabInteraction = remember { MutableInteractionSource() }
+                val newTabPressed by newTabInteraction.collectIsPressedAsState()
+                val newTabTapScale = remember { Animatable(1f) }
+                val newTabRotation = remember { Animatable(0f) }
+                var newTabFlashActive by remember { mutableStateOf(false) }
+                val newTabBg by animateColorAsState(
+                    targetValue = if (newTabPressed || newTabFlashActive) {
+                        colorScheme.primaryContainer.copy(alpha = 0.85f)
+                    } else {
+                        Color.Transparent
+                    },
+                    animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
+                    label = "new_tab_btn_bg"
+                )
+                val newTabIconTint by animateColorAsState(
+                    targetValue = if (newTabPressed || newTabFlashActive) {
+                        colorScheme.onPrimaryContainer
+                    } else {
+                        colorScheme.onSurface
+                    },
+                    animationSpec = tween(durationMillis = 100),
+                    label = "new_tab_btn_tint"
+                )
+                val newTabPressScale by animateFloatAsState(
+                    targetValue = if (newTabPressed) 0.86f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    label = "new_tab_press_scale"
+                )
+
+                val incognitoInteraction = remember { MutableInteractionSource() }
+                val incognitoPressed by incognitoInteraction.collectIsPressedAsState()
+                val incognitoTapScale = remember { Animatable(1f) }
+                val incognitoTilt = remember { Animatable(0f) }
+                var incognitoFlashActive by remember { mutableStateOf(false) }
+                val incognitoBg by animateColorAsState(
+                    targetValue = when {
+                        incognitoPressed || incognitoFlashActive -> colorScheme.primaryContainer.copy(alpha = 0.85f)
+                        isIncognito -> colorScheme.secondaryContainer.copy(alpha = 0.7f)
+                        else -> Color.Transparent
+                    },
+                    animationSpec = tween(durationMillis = 100, easing = FastOutSlowInEasing),
+                    label = "incog_tab_btn_bg"
+                )
+                val incognitoIconTint by animateColorAsState(
+                    targetValue = when {
+                        incognitoPressed || incognitoFlashActive -> colorScheme.onPrimaryContainer
+                        isIncognito -> colorScheme.onSecondaryContainer
+                        else -> colorScheme.onSurface
+                    },
+                    animationSpec = tween(durationMillis = 100),
+                    label = "incog_tab_btn_tint"
+                )
+                val incognitoPressScale by animateFloatAsState(
+                    targetValue = if (incognitoPressed) 0.86f else 1f,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioMediumBouncy,
+                        stiffness = Spring.StiffnessMedium
+                    ),
+                    label = "incog_press_scale"
+                )
+
+                val centerPillHeight = sidePillHeight
+                val dividerColor = colorScheme.outlineVariant
+
+                Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .padding(bottom = centerBottomPadding)
-                        .height(44.dp)
+                        .padding(bottom = (centerBottomPadding - 6.dp).coerceAtLeast(0.dp))
+                        .height(48.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 4.dp)
+                    Surface(
+                        shape = CircleShape,
+                        color = colorScheme.surfaceContainerHigh,
+                        border = BorderStroke(0.5.dp, colorScheme.outlineVariant.copy(alpha = 0.65f)),
+                        shadowElevation = 5.dp,
+                        modifier = Modifier
+                            .height(centerPillHeight)
+                            .testTag("tab_ui_center_pill")
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .clickable(enabled = tabs.isNotEmpty()) {
-                                    activeGroupFilterId = null
-                                    onClearAllTabs()
-                                }
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxHeight()
                         ) {
-                            Text(
-                                text = "Clear all",
-                                style = MaterialTheme.typography.labelMedium.copy(
-                                    fontSize = 12.5.sp,
-                                    fontWeight = FontWeight.Medium
+                            AnimatedVisibility(
+                                visible = showClearAllInPill,
+                                enter = fadeIn(tween(180)) + expandHorizontally(
+                                    animationSpec = tween(210, easing = FastOutSlowInEasing)
                                 ),
-                                color = if (tabs.isNotEmpty()) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
-                                },
-                                maxLines = 1
+                                exit = fadeOut(tween(130)) + shrinkHorizontally(
+                                    animationSpec = tween(170, easing = FastOutSlowInEasing)
+                                )
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.fillMaxHeight()
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxHeight()
+                                            .background(clearAllBg)
+                                            .clickable(
+                                                interactionSource = clearAllInteraction,
+                                                indication = ripple(bounded = true),
+                                                onClick = {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                                    triggerClearAllAnimated()
+                                                }
+                                            )
+                                            .padding(horizontal = 13.dp)
+                                            .testTag("tab_ui_clear_all_button"),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "Clear all",
+                                            style = MaterialTheme.typography.labelLarge.copy(
+                                                fontSize = 12.sp,
+                                                fontWeight = FontWeight.Medium
+                                            ),
+                                            color = clearAllTextTint,
+                                            maxLines = 1,
+                                            modifier = Modifier.graphicsLayer {
+                                                scaleX = clearAllScale
+                                                scaleY = clearAllScale
+                                            }
+                                        )
+                                    }
+                                    VerticalDivider(
+                                        modifier = Modifier.height(16.dp),
+                                        thickness = 0.75.dp,
+                                        color = dividerColor
+                                    )
+                                }
+                            }
+
+                            // "+" New Tab action matching side pills with subtle spin/pop tap feedback
+                            Box(
+                                modifier = Modifier
+                                    .width(if (showClearAllInPill) 40.dp else 46.dp)
+                                    .fillMaxHeight()
+                                    .background(newTabBg)
+                                    .clickable(
+                                        interactionSource = newTabInteraction,
+                                        indication = ripple(bounded = true),
+                                        onClick = {
+                                            if (centerActionInFlight) return@clickable
+                                            centerActionInFlight = true
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            newTabFlashActive = true
+                                            scope.launch {
+                                                val rotJob = launch {
+                                                    newTabRotation.snapTo(0f)
+                                                    newTabRotation.animateTo(
+                                                        90f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = 0.62f,
+                                                            stiffness = Spring.StiffnessMedium
+                                                        )
+                                                    )
+                                                }
+                                                val popJob = launch {
+                                                    newTabTapScale.snapTo(0.84f)
+                                                    newTabTapScale.animateTo(
+                                                        1.14f,
+                                                        animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing)
+                                                    )
+                                                    newTabTapScale.animateTo(
+                                                        1f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                            stiffness = Spring.StiffnessMedium
+                                                        )
+                                                    )
+                                                }
+                                                delay(165L)
+                                                rotJob.cancel()
+                                                popJob.cancel()
+                                                onNewTab(false)
+                                                onDismiss()
+                                            }
+                                        }
+                                    )
+                                    .testTag("tab_ui_new_tab_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "New tab",
+                                    tint = newTabIconTint,
+                                    modifier = Modifier
+                                        .size(19.dp)
+                                        .graphicsLayer {
+                                            val s = newTabPressScale * newTabTapScale.value
+                                            scaleX = s
+                                            scaleY = s
+                                            rotationZ = newTabRotation.value
+                                        }
+                                )
+                            }
+
+                            VerticalDivider(
+                                modifier = Modifier.height(16.dp),
+                                thickness = 0.75.dp,
+                                color = dividerColor
                             )
-                        }
-                        VerticalDivider(
-                            modifier = Modifier.height(18.dp),
-                            thickness = 0.75.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(38.dp)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .clickable {
-                                    onNewTab(false)
-                                    onDismiss()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "New tab",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        VerticalDivider(
-                            modifier = Modifier.height(18.dp),
-                            thickness = 0.75.dp,
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(38.dp)
-                                .fillMaxHeight()
-                                .clip(CircleShape)
-                                .clickable {
-                                    onNewTab(true)
-                                    onDismiss()
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                painter = painterResource(R.drawable.ic_incognito),
-                                contentDescription = "New incognito tab",
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(18.dp)
-                            )
+
+                            // Incognito action matching side pills with subtle tilt/pop tap feedback
+                            Box(
+                                modifier = Modifier
+                                    .width(if (showClearAllInPill) 40.dp else 46.dp)
+                                    .fillMaxHeight()
+                                    .background(incognitoBg)
+                                    .clickable(
+                                        interactionSource = incognitoInteraction,
+                                        indication = ripple(bounded = true),
+                                        onClick = {
+                                            if (centerActionInFlight) return@clickable
+                                            centerActionInFlight = true
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            incognitoFlashActive = true
+                                            scope.launch {
+                                                val tiltJob = launch {
+                                                    incognitoTilt.snapTo(0f)
+                                                    incognitoTilt.animateTo(
+                                                        -12f,
+                                                        animationSpec = tween(durationMillis = 75, easing = FastOutSlowInEasing)
+                                                    )
+                                                    incognitoTilt.animateTo(
+                                                        0f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                            stiffness = Spring.StiffnessMedium
+                                                        )
+                                                    )
+                                                }
+                                                val popJob = launch {
+                                                    incognitoTapScale.snapTo(0.84f)
+                                                    incognitoTapScale.animateTo(
+                                                        1.14f,
+                                                        animationSpec = tween(durationMillis = 90, easing = FastOutSlowInEasing)
+                                                    )
+                                                    incognitoTapScale.animateTo(
+                                                        1f,
+                                                        animationSpec = spring(
+                                                            dampingRatio = Spring.DampingRatioMediumBouncy,
+                                                            stiffness = Spring.StiffnessMedium
+                                                        )
+                                                    )
+                                                }
+                                                delay(165L)
+                                                tiltJob.cancel()
+                                                popJob.cancel()
+                                                onNewTab(true)
+                                                onDismiss()
+                                            }
+                                        }
+                                    )
+                                    .testTag("tab_ui_incognito_button"),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    painter = painterResource(R.drawable.ic_incognito),
+                                    contentDescription = "New incognito tab",
+                                    tint = incognitoIconTint,
+                                    modifier = Modifier
+                                        .size(17.dp)
+                                        .graphicsLayer {
+                                            val s = incognitoPressScale * incognitoTapScale.value
+                                            scaleX = s
+                                            scaleY = s
+                                            rotationZ = incognitoTilt.value
+                                        }
+                                )
+                            }
                         }
                     }
                 }
@@ -927,7 +1252,11 @@ fun RecentStyleTabSwitcher(
                 createGroupForTab = null
                 showCreateGroupDialog = true
             },
-            onDeleteGroup = onDeleteGroup
+            onDeleteGroup = onDeleteGroup,
+            onClearAllUnlockedTabs = {
+                showGroupsDialog = false
+                triggerClearAllAnimated()
+            }
         )
     }
 
@@ -964,6 +1293,11 @@ private fun RecentStyleTabCard(
     previewVersion: Int,
     isLandscapeCard: Boolean,
     isClosingExternal: Boolean = false,
+    triggerExternalFlyUp: Boolean = false,
+    onLockedCloseAttempt: () -> Unit = {},
+    onToggleLock: () -> Unit = {},
+    onClearAllUnlocked: () -> Unit = {},
+    hasUnlockedTabs: Boolean = false,
     onSelect: () -> Unit,
     onAnimateOutThenClose: (runFlyUp: suspend () -> Unit) -> Unit,
     onAddToGroup: (String) -> Unit,
@@ -981,6 +1315,16 @@ private fun RecentStyleTabCard(
     val isClosing = isClosingLocal || isClosingExternal
     var menuExpanded by remember(tab.id) { mutableStateOf(false) }
 
+    LaunchedEffect(triggerExternalFlyUp) {
+        if (triggerExternalFlyUp && !tab.isLocked) {
+            isClosingLocal = true
+            dragOffsetY.animateTo(
+                targetValue = flyOutTargetPx,
+                animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing)
+            )
+        }
+    }
+
     val previewBitmap = remember(tab.id, previewVersion) {
         TabPreviewCache.get(tab.id)
     }
@@ -988,12 +1332,27 @@ private fun RecentStyleTabCard(
     val dragProgress = ((-dragOffsetY.value) / (dismissThresholdPx * 1.4f)).coerceIn(0f, 1f)
     val flyProgress = ((-dragOffsetY.value) / (-flyOutTargetPx)).coerceIn(0f, 1f)
     val borderColor = when {
+        tab.isLocked -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.78f)
         group != null -> Color(group.colorHex).copy(alpha = 0.72f)
         isActive -> MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
         else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
     }
 
+    fun bounceBack() {
+        scope.launch {
+            dragOffsetY.animateTo(
+                0f,
+                spring(dampingRatio = 0.70f, stiffness = Spring.StiffnessMedium)
+            )
+        }
+    }
+
     fun triggerFlyUpClose() {
+        if (tab.isLocked) {
+            onLockedCloseAttempt()
+            bounceBack()
+            return
+        }
         if (isClosing) return
         isClosingLocal = true
         onAnimateOutThenClose {
@@ -1007,7 +1366,7 @@ private fun RecentStyleTabCard(
     Surface(
         shape = RoundedCornerShape(24.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(if (isActive || group != null) 1.5.dp else 0.75.dp, borderColor),
+        border = BorderStroke(if (isActive || group != null || tab.isLocked) 1.5.dp else 0.75.dp, borderColor),
         shadowElevation = if (isActive) 10.dp else 4.dp,
         modifier = modifier
             .graphicsLayer {
@@ -1017,14 +1376,15 @@ private fun RecentStyleTabCard(
                 scaleX = s
                 scaleY = s
             }
-            .pointerInput(tab.id) {
+            .pointerInput(tab.id, tab.isLocked) {
                 val velocityTracker = VelocityTracker()
                 detectVerticalDragGestures(
                     onDragStart = { velocityTracker.resetTracking() },
                     onVerticalDrag = { change, dragAmount ->
                         if (isClosing) return@detectVerticalDragGestures
                         velocityTracker.addPosition(change.uptimeMillis, change.position)
-                        val next = (dragOffsetY.value + dragAmount).coerceAtMost(0f)
+                        val maxPull = if (tab.isLocked) 0.35f else 1f
+                        val next = (dragOffsetY.value + dragAmount * maxPull).coerceAtMost(0f)
                         if (next < 0f || dragOffsetY.value < 0f) {
                             change.consume()
                             scope.launch { dragOffsetY.snapTo(next) }
@@ -1033,22 +1393,20 @@ private fun RecentStyleTabCard(
                     onDragEnd = {
                         if (isClosing) return@detectVerticalDragGestures
                         val vy = velocityTracker.calculateVelocity().y
-                        if (-dragOffsetY.value >= dismissThresholdPx || (vy <= -flickVelocityThresholdPx && dragOffsetY.value < -12f)) {
+                        val wantsClose = -dragOffsetY.value >= dismissThresholdPx ||
+                            (vy <= -flickVelocityThresholdPx && dragOffsetY.value < -12f)
+                        if (wantsClose) {
                             triggerFlyUpClose()
                         } else {
-                            scope.launch {
-                                dragOffsetY.animateTo(
-                                    0f,
-                                    spring(dampingRatio = 0.74f, stiffness = Spring.StiffnessMedium)
-                                )
+                            if (tab.isLocked && -dragOffsetY.value >= dismissThresholdPx * 0.32f) {
+                                onLockedCloseAttempt()
                             }
+                            bounceBack()
                         }
                     },
                     onDragCancel = {
                         if (isClosing) return@detectVerticalDragGestures
-                        scope.launch {
-                            dragOffsetY.animateTo(0f, spring(dampingRatio = 0.78f))
-                        }
+                        bounceBack()
                     }
                 )
             }
@@ -1124,7 +1482,8 @@ private fun RecentStyleTabCard(
                             },
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
                     }
                     if (!isLandscapeCard) {
@@ -1174,9 +1533,9 @@ private fun RecentStyleTabCard(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Close tab",
-                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    imageVector = if (tab.isLocked) Icons.Rounded.Lock else Icons.Rounded.Close,
+                                    contentDescription = if (tab.isLocked) "Tab locked" else "Close tab",
+                                    tint = if (tab.isLocked) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.size(if (isLandscapeCard) 14.dp else 17.dp)
                                 )
                             }
@@ -1189,6 +1548,39 @@ private fun RecentStyleTabCard(
                         shape = RoundedCornerShape(18.dp),
                         containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
                     ) {
+                        // 0. Lock / Unlock tab + Clear all unlocked tabs
+                        DropdownMenuItem(
+                            text = { Text(if (tab.isLocked) "Unlock" else "Lock") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = if (tab.isLocked) BreezeIcons.LockOpen else Icons.Rounded.Lock,
+                                    contentDescription = null,
+                                    tint = if (tab.isLocked) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleLock()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Clear all unlocked tabs") },
+                            enabled = hasUnlockedTabs,
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Delete,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onClearAllUnlocked()
+                            }
+                        )
+                        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+
                         // 1. Add this to Group (already created)
                         Text(
                             text = "Add this to Group",
@@ -1434,8 +1826,11 @@ private fun RecentGroupsPopupDialog(
     onDismiss: () -> Unit,
     onSelectGroup: (String) -> Unit,
     onCreateGroupClick: () -> Unit,
-    onDeleteGroup: (String) -> Unit
+    onDeleteGroup: (String) -> Unit,
+    onClearAllUnlockedTabs: () -> Unit = {}
 ) {
+    val unlockedCount = remember(tabs) { tabs.count { !it.isLocked } }
+    val lockedCount = remember(tabs) { tabs.count { it.isLocked } }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Tab Groups") },
@@ -1451,6 +1846,21 @@ private fun RecentGroupsPopupDialog(
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Create New Group")
+                }
+
+                if (tabs.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick = onClearAllUnlockedTabs,
+                        enabled = unlockedCount > 0,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            if (lockedCount > 0) "Clear $unlockedCount unlocked (keep $lockedCount locked)"
+                            else "Clear all tabs ($unlockedCount)"
+                        )
+                    }
                 }
 
                 Text(

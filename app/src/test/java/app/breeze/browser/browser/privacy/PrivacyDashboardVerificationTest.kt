@@ -123,4 +123,115 @@ class PrivacyDashboardVerificationTest {
         assertFalse(BackupCategory.entries.any { it.name.contains("PASSWORD", ignoreCase = true) })
         assertFalse(BackupCategory.entries.any { it.name.contains("CREDENTIAL", ignoreCase = true) })
     }
+
+    @Test
+    fun certificateOverviewHandlesValidExpiredUnavailableAndHttpStatesHonestly() {
+        val now = 1_700_000_000_000L
+        val valid = PerSiteDashboardBuilder.evaluateCertificateOverview(
+            isHome = false,
+            isHttps = true,
+            hasCertificate = true,
+            issuedTo = "example.com",
+            issuedBy = "Let's Encrypt E6",
+            validNotBeforeMs = now - 10_000L,
+            validNotAfterMs = now + 86_400_000L,
+            nowMs = now
+        )
+        assertTrue(valid.available)
+        assertEquals(CertificateValidityStatus.VALID, valid.validity)
+        assertEquals("example.com", valid.domain)
+        assertEquals("Let's Encrypt E6", valid.issuer)
+
+        val expired = PerSiteDashboardBuilder.evaluateCertificateOverview(
+            isHome = false,
+            isHttps = true,
+            hasCertificate = true,
+            issuedTo = "expired.example.com",
+            issuedBy = "Test CA",
+            validNotBeforeMs = now - 100_000L,
+            validNotAfterMs = now - 1_000L,
+            nowMs = now
+        )
+        assertTrue(expired.available)
+        assertEquals(CertificateValidityStatus.EXPIRED, expired.validity)
+        assertEquals("Expired", expired.validityLabel)
+
+        val missing = PerSiteDashboardBuilder.evaluateCertificateOverview(
+            isHome = false,
+            isHttps = true,
+            hasCertificate = false,
+            issuedTo = null,
+            issuedBy = null,
+            validNotBeforeMs = null,
+            validNotAfterMs = null,
+            nowMs = now
+        )
+        assertFalse(missing.available)
+        assertEquals(CertificateValidityStatus.UNAVAILABLE, missing.validity)
+
+        val http = PerSiteDashboardBuilder.evaluateCertificateOverview(
+            isHome = false,
+            isHttps = false,
+            hasCertificate = false,
+            issuedTo = null,
+            issuedBy = null,
+            validNotBeforeMs = null,
+            validNotAfterMs = null,
+            nowMs = now
+        )
+        assertFalse(http.available)
+        assertEquals(CertificateValidityStatus.NOT_APPLICABLE, http.validity)
+    }
+
+    @Test
+    fun compactPermissionSummaryMatchesSiteRecords() {
+        assertEquals(
+            "Default rules · Tap to manage in Site Settings",
+            PerSiteDashboardBuilder.summarizePermissionsCompact(isHome = false, sitePermissions = emptyList())
+        )
+        val recs = listOf(
+            SitePermissionRecord("example.com", SitePermissionType.LOCATION, PermissionDecision.ALLOW, 1L, 1L),
+            SitePermissionRecord("example.com", SitePermissionType.CAMERA, PermissionDecision.BLOCK, 1L, 1L),
+            SitePermissionRecord("example.com", SitePermissionType.MICROPHONE, PermissionDecision.BLOCK, 1L, 1L)
+        )
+        assertEquals(
+            "1 allowed · 2 blocked",
+            PerSiteDashboardBuilder.summarizePermissionsCompact(isHome = false, sitePermissions = recs)
+        )
+    }
+
+    @Test
+    fun adaptiveSecurityWindowLayoutCoversPortraitLandscapeAndDesktop() {
+        // Portrait phone (e.g. 412x800dp) -> compact single-column vertical card
+        val portrait = resolveSecurityWindowLayout(availableWidthDp = 412f, availableHeightDp = 800f)
+        assertEquals(AdaptiveWindowMode.PORTRAIT_COMPACT, portrait.mode)
+        assertFalse(portrait.useTwoColumns)
+        assertFalse(portrait.pinFooterActions)
+        assertTrue(portrait.cardMaxWidthDp <= 420)
+        assertTrue(portrait.cardMaxHeightDp in 220..640)
+
+        // Landscape phone (e.g. 844x390dp) -> compact centered vertical popup (not stretched across screen)
+        val landscape = resolveSecurityWindowLayout(availableWidthDp = 844f, availableHeightDp = 390f)
+        assertEquals(AdaptiveWindowMode.LANDSCAPE_COMPACT, landscape.mode)
+        assertFalse(landscape.useTwoColumns)
+        assertFalse(landscape.pinFooterActions)
+        assertTrue(landscape.cardMaxHeightDp <= 374)
+        assertTrue(landscape.cardMaxWidthDp in 280..368)
+
+        // Ultra-short split-screen landscape (e.g. 640x270dp) -> safely bounded inside viewport
+        val tinySplit = resolveSecurityWindowLayout(availableWidthDp = 640f, availableHeightDp = 270f)
+        assertEquals(AdaptiveWindowMode.LANDSCAPE_COMPACT, tinySplit.mode)
+        assertFalse(tinySplit.useTwoColumns)
+        assertFalse(tinySplit.pinFooterActions)
+        assertTrue(tinySplit.cardMaxHeightDp <= 254)
+        assertTrue(tinySplit.cardMaxWidthDp <= 368)
+
+        // Laptop / Desktop / Tablet UI (e.g. 1280x800dp) -> compact centered vertical popup
+        val desktop = resolveSecurityWindowLayout(availableWidthDp = 1280f, availableHeightDp = 800f)
+        assertEquals(AdaptiveWindowMode.DESKTOP_EXPANDED, desktop.mode)
+        assertFalse(desktop.useTwoColumns)
+        assertFalse(desktop.pinFooterActions)
+        assertEquals(420, desktop.cardMaxWidthDp)
+        assertTrue(desktop.cardMaxHeightDp in 280..640)
+    }
 }

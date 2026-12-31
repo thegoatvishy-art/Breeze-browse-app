@@ -19,24 +19,34 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.InputStream
+import java.io.RandomAccessFile
 import java.net.HttpURLConnection
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicLongArray
+import java.util.concurrent.atomic.AtomicReference
 
 data class LinkProbeResult(
     val url: String,
@@ -70,6 +80,24 @@ data class DownloadProgressUpdate(
     val tempFilePath: String = ""
 )
 
+data class DownloadSegment(
+    val start: Long,
+    val downloaded: Long,
+    val end: Long
+) {
+    val length: Long get() = (end - start + 1L).coerceAtLeast(0L)
+    val cursor: Long get() = start + downloaded.coerceIn(0L, length)
+    val remaining: Long get() = (length - downloaded.coerceIn(0L, length)).coerceAtLeast(0L)
+    val isComplete: Boolean get() = downloaded >= length
+    val fraction: Float get() = if (length > 0L) (downloaded.toFloat() / length.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class LinkCompatibilityResult(
+    val compatible: Boolean,
+    val reason: String,
+    val probe: LinkProbeResult
+)
+
 data class PartialDownloadMetadata(
     val url: String,
     val destFileName: String,
@@ -79,7 +107,8 @@ data class PartialDownloadMetadata(
     val resumeState: ResumeSupportState,
     val etag: String = "",
     val lastModified: String = "",
-    val singleStreamTempName: String = ""
+    val singleStreamTempName: String = "",
+    val segments: List<DownloadSegment> = emptyList()
 )
 
 /**
@@ -101,6 +130,17 @@ object MultiPartDownloader {
     private const val IO_BUFFER_BYTES = 256 * 1024
     private const val META_SUFFIX = ".breeze.meta"
     private const val SINGLE_PART_SUFFIX = ".part"
+    private const val META_SAVE_INTERVAL_MS = 1_500L
+    private const val PROGRESS_EMIT_INTERVAL_MS = 250L
+    private const val MIN_SPLIT_SEGMENT_BYTES = 64 * 1024L
+    private const val SEGMENT_MAX_RETRIES = 3
+
+    private val fileLocks = ConcurrentHashMap<String, Mutex>()
+
+    private fun lockFor(destFile: File): Mutex {
+        val key = runCatching { destFile.canonicalPath }.getOrDefault(destFile.absolutePath)
+        return fileLocks.computeIfAbsent(key) { Mutex() }
+    }
 
     const val DEFAULT_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36"
@@ -115,6 +155,18 @@ object MultiPartDownloader {
         "APK", "XAPK", "APKS", "EXE", "DMG", "MSI", "DEB",
         "PDF", "DOC", "DOCX", "XLS", "XLSX", "PPT", "PPTX",
         "PNG", "JPG", "JPEG", "WEBP", "GIF", "AVIF", "BMP"
+    )
+
+    private val AMBIGUOUS_EXTENSIONS = setOf(
+        "bin", "dat", "dl", "tmp", "part", "partial", "crdownload", "download",
+        "php", "asp", "aspx", "jsp", "cgi", "do", "action", "cfm", "pl", "py", "ashx", "octet", "html", "htm"
+    )
+
+    private val TRANSFER_TEMP_SUFFIXES = listOf(".part", ".partial", ".crdownload", ".tmp", ".download")
+
+    private val NON_EXT_TITLE_TOKEN_REGEX = Regex(
+        """^(?:\d{1,4}|\d{3,4}p|\d+k|x264|x265|h264|h265|hevc|avc|aac|ac3|eac3|dts|web|webrip|webdl|bluray|bdrip|hdrip|dvdrip|remux|proper|repack|amzn|nf|dsnp|hmax|s\d{1,2}e\d{1,2}|v\d{1,2}|ep?\d{1,3})$""",
+        RegexOption.IGNORE_CASE
     )
 
     private enum class HeaderProfile {
@@ -766,9 +818,18 @@ object MultiPartDownloader {
         }
 
         var rawGuessedName = guessFileName(finalUrl, contentDisp, contentType)
-        var resolvedExt = extractExt(rawGuessedName).ifBlank { extFromMime(contentType) }
+        val mimeExt = extFromMime(contentType)
+        val queryExt = extractFormatFromQuery(finalUrl).ifBlank { extractFormatFromQuery(normalized) }
+        var resolvedExt = sequenceOf(
+            extractExt(rawGuessedName),
+            queryExt,
+            mimeExt
+        ).firstOrNull { it.isNotBlank() && it !in AMBIGUOUS_EXTENSIONS }
+            .orEmpty()
+            .ifBlank { extractExt(rawGuessedName).ifBlank { mimeExt } }
         val hasExplicitBinInUrl = extractExt(finalUrl) == "bin" || extractExt(normalized) == "bin"
-        val isAmbiguousExt = resolvedExt.isBlank() || (resolvedExt == "bin" && !hasExplicitBinInUrl)
+        val isAmbiguousExt = resolvedExt.isBlank() ||
+            (resolvedExt in AMBIGUOUS_EXTENSIONS && !(resolvedExt == "bin" && hasExplicitBinInUrl && mimeExt.isBlank()))
 
         if (ok && isAmbiguousExt && !isHtmlResponse(contentType)) {
             var sniffOpened: OpenConnectionResult? = null
@@ -793,9 +854,19 @@ object MultiPartDownloader {
                     }
                     finalUrl = sniffOpened.finalUrl
                     rawGuessedName = guessFileName(finalUrl, contentDisp, contentType)
-                    resolvedExt = extractExt(rawGuessedName).ifBlank { extFromMime(contentType) }
+                    val sMimeExt = extFromMime(contentType)
+                    val sQueryExt = extractFormatFromQuery(finalUrl)
+                    val sCandidate = sequenceOf(
+                        extractExt(rawGuessedName),
+                        sQueryExt,
+                        sMimeExt
+                    ).firstOrNull { it.isNotBlank() && it !in AMBIGUOUS_EXTENSIONS }
+                    if (!sCandidate.isNullOrBlank()) {
+                        resolvedExt = sCandidate
+                    }
 
-                    val stillAmbiguous = resolvedExt.isBlank() || (resolvedExt == "bin" && !hasExplicitBinInUrl)
+                    val stillAmbiguous = resolvedExt.isBlank() ||
+                        (resolvedExt in AMBIGUOUS_EXTENSIONS && !(resolvedExt == "bin" && hasExplicitBinInUrl))
                     if (stillAmbiguous) {
                         val buf = ByteArray(256)
                         var read = 0
@@ -818,17 +889,19 @@ object MultiPartDownloader {
             }
         }
 
+        val cleanedGuessedName = stripTransferSuffix(rawGuessedName)
         val name = if (resolvedExt.isNotBlank()) {
-            val currentExt = extractExt(rawGuessedName)
+            val currentExt = extractExt(cleanedGuessedName)
             when {
-                currentExt.isBlank() -> "$rawGuessedName.$resolvedExt"
-                currentExt == "bin" && resolvedExt != "bin" -> "${rawGuessedName.substringBeforeLast('.')}.$resolvedExt"
-                else -> rawGuessedName
+                currentExt.isBlank() -> "$cleanedGuessedName.$resolvedExt"
+                currentExt in AMBIGUOUS_EXTENSIONS && resolvedExt !in AMBIGUOUS_EXTENSIONS ->
+                    "${cleanedGuessedName.substringBeforeLast('.', cleanedGuessedName)}.$resolvedExt"
+                else -> cleanedGuessedName
             }
         } else {
-            rawGuessedName
+            cleanedGuessedName
         }
-        val ext = extractExt(name).ifBlank { resolvedExt }
+        val ext = resolvedExt.ifBlank { extractExt(name) }
         InternalProbeResult(
             LinkProbeResult(
                 url = finalUrl,
@@ -845,6 +918,94 @@ object MultiPartDownloader {
             ),
             winningProfile,
             winningCookies
+        )
+    }
+
+    /**
+     * Validates whether a refreshed or manually updated download link is compatible
+     * with an existing partial download before overwriting the URL or resuming.
+     */
+    suspend fun validateReplacementLink(
+        newUrl: String,
+        expectedFileName: String,
+        expectedFileExt: String,
+        savedTotalBytes: Long,
+        savedDownloadedBytes: Long,
+        savedEtag: String,
+        savedLastModified: String,
+        userAgent: String? = null,
+        referer: String? = null,
+        cookies: String? = null,
+        authorization: String? = null
+    ): LinkCompatibilityResult {
+        val probe = probeLink(
+            rawUrl = newUrl,
+            userAgent = userAgent,
+            referer = referer,
+            cookies = cookies,
+            authorization = authorization
+        )
+        if (!probe.ok) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "Link is not reachable (${probe.error.ifBlank { "request failed" }}). Partial file kept safe.",
+                probe = probe
+            )
+        }
+        val expectedExtNorm = expectedFileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
+            .ifBlank { extractExt(expectedFileName) }
+        if ((expectsBinaryFile(expectedFileName, newUrl) || expectedExtNorm.uppercase(Locale.ROOT) in BINARY_EXTENSIONS) && isHtmlResponse(probe.mimeType)) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "Link returned a webpage instead of a downloadable file. Open it in the browser and trigger the real file download.",
+                probe = probe
+            )
+        }
+        if (savedTotalBytes > 0L && probe.contentLength > 0L && probe.contentLength != savedTotalBytes) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "File size mismatch (expected ${savedTotalBytes} bytes, new link is ${probe.contentLength} bytes). Partial file kept safe.",
+                probe = probe
+            )
+        }
+        if (savedDownloadedBytes > 0L && isResourceModified(
+                savedEtag = savedEtag,
+                savedLastModified = savedLastModified,
+                responseEtag = probe.etag,
+                responseLastModified = probe.lastModified
+            )
+        ) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "Remote file has changed (ETag/Last-Modified mismatch). Restart from 0% to download the new version.",
+                probe = probe
+            )
+        }
+        val probeExtNorm = probe.extension.trim().removePrefix(".").lowercase(Locale.ROOT)
+            .ifBlank { extFromMime(probe.mimeType) }
+        if (expectedExtNorm.isNotBlank() &&
+            expectedExtNorm !in AMBIGUOUS_EXTENSIONS &&
+            probeExtNorm.isNotBlank() &&
+            probeExtNorm !in AMBIGUOUS_EXTENSIONS &&
+            expectedExtNorm != probeExtNorm
+        ) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "File type mismatch (expected .$expectedExtNorm, new link is .$probeExtNorm). Partial file kept safe.",
+                probe = probe
+            )
+        }
+        if (savedDownloadedBytes > 0L && probe.resumeState == ResumeSupportState.UNSUPPORTED) {
+            return LinkCompatibilityResult(
+                compatible = false,
+                reason = "New link does not support resuming partial downloads (no HTTP Range support). Restart from 0% instead.",
+                probe = probe
+            )
+        }
+        return LinkCompatibilityResult(
+            compatible = true,
+            reason = if (probe.supportsRange) "Compatible · resumable" else "Compatible",
+            probe = probe
         )
     }
 
@@ -941,17 +1102,49 @@ object MultiPartDownloader {
         }
     }
 
+    private fun stripTransferSuffix(rawName: String): String {
+        var cur = rawName.trim()
+        while (true) {
+            val lower = cur.lowercase(Locale.ROOT)
+            val matched = TRANSFER_TEMP_SUFFIXES.firstOrNull { suffix ->
+                lower.endsWith(suffix) && cur.length > suffix.length + 1
+            } ?: break
+            val candidate = cur.dropLast(matched.length)
+            // Only strip transfer suffix when something meaningful remains (e.g. movie.mkv.part -> movie.mkv)
+            cur = if (candidate.contains('.')) candidate else break
+        }
+        return cur
+    }
+
     private fun extractFormatFromQuery(url: String): String {
         val rawQuery = url.substringAfter('?', "").substringBefore('#')
         if (rawQuery.isBlank()) return ""
-        val allowed = setOf("jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg", "mp4", "mkv", "webm", "mov", "m3u8", "mp3", "m4a")
+        val allowed = setOf(
+            "jpg", "jpeg", "png", "webp", "gif", "avif", "bmp", "svg",
+            "mp4", "mkv", "webm", "mov", "avi", "flv", "m4v", "ts", "wmv", "m3u8",
+            "mp3", "m4a", "flac", "wav", "ogg", "aac", "opus",
+            "zip", "rar", "7z", "pdf", "apk"
+        )
         for (pair in rawQuery.split('&')) {
             val eq = pair.indexOf('=')
             if (eq <= 0) continue
-            val k = pair.substring(0, eq).lowercase(Locale.ROOT)
-            if (k != "format" && k != "fm" && k != "ext") continue
-            val v = pair.substring(eq + 1).trim().removePrefix(".").lowercase(Locale.ROOT)
-            if (v in allowed) return v
+            val k = runCatching { URLDecoder.decode(pair.substring(0, eq), "UTF-8") }
+                .getOrDefault(pair.substring(0, eq))
+                .lowercase(Locale.ROOT)
+                .trim()
+            val vRaw = runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }
+                .getOrDefault(pair.substring(eq + 1))
+                .trim()
+            when (k) {
+                "format", "fm", "ext" -> {
+                    val v = vRaw.removePrefix(".").lowercase(Locale.ROOT)
+                    if (v in allowed) return v
+                }
+                "response-content-type", "content-type", "mime", "ct" -> {
+                    val mExt = extFromMime(vRaw)
+                    if (mExt.isNotBlank()) return mExt
+                }
+            }
         }
         return ""
     }
@@ -1028,6 +1221,7 @@ object MultiPartDownloader {
             val stateRaw = map["resumeState"] ?: ResumeSupportState.UNKNOWN.name
             val state = ResumeSupportState.entries.firstOrNull { it.name == stateRaw }
                 ?: ResumeSupportState.UNKNOWN
+            val parsedSegments = parseSegments(map["segments"].orEmpty())
             PartialDownloadMetadata(
                 url = map["url"].orEmpty(),
                 destFileName = map["destFileName"]?.ifBlank { destFile.name } ?: destFile.name,
@@ -1037,12 +1231,13 @@ object MultiPartDownloader {
                 resumeState = state,
                 etag = map["etag"].orEmpty(),
                 lastModified = map["lastModified"].orEmpty(),
-                singleStreamTempName = map["singleStreamTempName"].orEmpty()
+                singleStreamTempName = map["singleStreamTempName"].orEmpty(),
+                segments = parsedSegments
             )
         }.getOrNull()
     }
 
-    internal fun writeMetadata(destFile: File, meta: PartialDownloadMetadata) {
+    internal fun writeMetadata(destFile: File, meta: PartialDownloadMetadata, fsync: Boolean = false) {
         val metaFile = metadataFileFor(destFile)
         runCatching {
             val body = buildString {
@@ -1055,18 +1250,97 @@ object MultiPartDownloader {
                 append("etag=").append(escapeMetaValue(meta.etag)).append('\n')
                 append("lastModified=").append(escapeMetaValue(meta.lastModified)).append('\n')
                 append("singleStreamTempName=").append(escapeMetaValue(meta.singleStreamTempName)).append('\n')
+                if (meta.segments.isNotEmpty()) {
+                    append("segments=").append(serializeSegments(meta.segments)).append('\n')
+                }
             }
             val tmp = File(metaFile.parentFile, "${metaFile.name}.tmp")
             FileOutputStream(tmp, false).use { fos ->
                 fos.write(body.toByteArray(Charsets.UTF_8))
                 fos.flush()
-                runCatching { fos.fd.sync() }
+                if (fsync) {
+                    runCatching { fos.fd.sync() }
+                }
             }
             if (!tmp.renameTo(metaFile)) {
                 metaFile.writeText(body, Charsets.UTF_8)
                 tmp.delete()
             }
         }
+    }
+
+    internal fun serializeSegments(segments: List<DownloadSegment>): String =
+        segments.joinToString(";") { "${it.start}:${it.downloaded}:${it.end}" }
+
+    internal fun parseSegments(raw: String): List<DownloadSegment> {
+        if (raw.isBlank()) return emptyList()
+        return raw.split(';').mapNotNull { entry ->
+            val parts = entry.trim().split(':')
+            if (parts.size != 3) return@mapNotNull null
+            val start = parts[0].toLongOrNull() ?: return@mapNotNull null
+            val downloaded = parts[1].toLongOrNull() ?: return@mapNotNull null
+            val end = parts[2].toLongOrNull() ?: return@mapNotNull null
+            if (start < 0L || end < start || downloaded < 0L) return@mapNotNull null
+            val length = end - start + 1L
+            DownloadSegment(start = start, downloaded = downloaded.coerceAtMost(length), end = end)
+        }
+    }
+
+    internal fun initialSegments(totalBytes: Long, parts: Int): List<DownloadSegment> {
+        if (totalBytes <= 0L) return emptyList()
+        val count = parts.coerceIn(1, 32).let { req ->
+            if (totalBytes < MIN_SPLIT_SEGMENT_BYTES * 2L) 1 else minOf(req, (totalBytes / MIN_SPLIT_SEGMENT_BYTES).toInt().coerceAtLeast(1))
+        }
+        val base = totalBytes / count
+        return List(count) { idx ->
+            val start = idx * base
+            val end = if (idx == count - 1) totalBytes - 1L else (start + base - 1L)
+            DownloadSegment(start = start, downloaded = 0L, end = end)
+        }
+    }
+
+    /**
+     * Validates that a segment table forms an exact, contiguous, non-overlapping cover of [0, totalBytes - 1].
+     */
+    internal fun validateSegmentsIntegrity(segments: List<DownloadSegment>, totalBytes: Long): Boolean {
+        if (totalBytes <= 0L || segments.isEmpty()) return false
+        var expectedStart = 0L
+        for (seg in segments) {
+            if (seg.start != expectedStart || seg.end < seg.start) return false
+            if (seg.downloaded < 0L || seg.downloaded > seg.length) return false
+            expectedStart = seg.end + 1L
+        }
+        return expectedStart == totalBytes
+    }
+
+    /**
+     * Safely adjusts a segment list to match a new requested part count WITHOUT discarding
+     * or corrupting any already-downloaded byte.
+     * - Increasing parts splits the largest remaining unfinished ranges at their midpoint.
+     * - Decreasing parts leaves existing intervals intact so workers simply run with lower concurrency.
+     */
+    internal fun rebalanceSegmentsForPartCount(
+        segments: List<DownloadSegment>,
+        targetParts: Int,
+        minSplitBytes: Long = MIN_SPLIT_SEGMENT_BYTES
+    ): List<DownloadSegment> {
+        val safeTarget = targetParts.coerceIn(1, 32)
+        if (segments.isEmpty()) return segments
+        val list = segments.toMutableList()
+        while (list.size < safeTarget) {
+            val splitIdx = list.indices
+                .filter { list[it].remaining >= minSplitBytes * 2L }
+                .maxByOrNull { list[it].remaining }
+                ?: break
+            val seg = list[splitIdx]
+            val mid = seg.cursor + (seg.remaining / 2L)
+            if (mid <= seg.cursor || mid > seg.end) break
+            val left = DownloadSegment(start = seg.start, downloaded = seg.downloaded, end = mid - 1L)
+            val right = DownloadSegment(start = mid, downloaded = 0L, end = seg.end)
+            list[splitIdx] = left
+            list.add(splitIdx + 1, right)
+        }
+        return list
     }
 
     private fun escapeMetaValue(raw: String): String =
@@ -1169,6 +1443,49 @@ object MultiPartDownloader {
         if (!outputDir.exists()) outputDir.mkdirs()
 
         val destFile = resolveDestinationFile(outputDir, fileName, existingFilePath, overwriteExisting)
+        // Per-file Mutex guarantees two coroutines can NEVER write/truncate/rename the same file concurrently.
+        lockFor(destFile).withLock {
+            downloadFileToDirLocked(
+                url = url,
+                destFile = destFile,
+                partsRequested = partsRequested,
+                retryLimit = retryLimit,
+                retryIntervalSec = retryIntervalSec,
+                speedLimitKBps = speedLimitKBps,
+                userAgent = userAgent,
+                referer = referer,
+                cookies = cookies,
+                authorization = authorization,
+                existingFilePath = existingFilePath,
+                overwriteExisting = overwriteExisting,
+                savedEtag = savedEtag,
+                savedLastModified = savedLastModified,
+                savedTotalBytes = savedTotalBytes,
+                savedPartsCount = savedPartsCount,
+                onProgress = onProgress
+            )
+        }
+    }
+
+    private suspend fun downloadFileToDirLocked(
+        url: String,
+        destFile: File,
+        partsRequested: Int,
+        retryLimit: Int,
+        retryIntervalSec: Int,
+        speedLimitKBps: Int,
+        userAgent: String?,
+        referer: String?,
+        cookies: String?,
+        authorization: String?,
+        existingFilePath: String?,
+        overwriteExisting: Boolean,
+        savedEtag: String,
+        savedLastModified: String,
+        savedTotalBytes: Long,
+        savedPartsCount: Int,
+        onProgress: (DownloadProgressUpdate) -> Unit
+    ): Result<File> {
         val tempSingleFile = singleTempFileFor(destFile)
         if (overwriteExisting) {
             runCatching {
@@ -1182,16 +1499,25 @@ object MultiPartDownloader {
         val sidecar = if (!overwriteExisting) readMetadata(destFile) else null
         val effectiveSavedEtag = savedEtag.ifBlank { sidecar?.etag.orEmpty() }
         val effectiveSavedLastMod = savedLastModified.ifBlank { sidecar?.lastModified.orEmpty() }
-        val priorPartsHint = when {
-            sidecar != null && sidecar.partsCount > 1 && existingMultiPartBytes(destFile, sidecar.partsCount) > 0L -> sidecar.partsCount
-            savedPartsCount > 1 && existingMultiPartBytes(destFile, savedPartsCount) > 0L -> savedPartsCount
-            else -> 0
+        val savedSegments = if (!overwriteExisting && sidecar != null && sidecar.totalBytes > 0L &&
+            validateSegmentsIntegrity(sidecar.segments, sidecar.totalBytes)
+        ) {
+            sidecar.segments
+        } else {
+            emptyList()
         }
-        val hasExistingSinglePartial = !overwriteExisting && (
+        val legacyPartsHint = if (savedSegments.isEmpty()) {
+            when {
+                sidecar != null && sidecar.partsCount > 1 && existingMultiPartBytes(destFile, sidecar.partsCount) > 0L -> sidecar.partsCount
+                savedPartsCount > 1 && existingMultiPartBytes(destFile, savedPartsCount) > 0L -> savedPartsCount
+                else -> 0
+            }
+        } else 0
+        val hasExistingSinglePartial = !overwriteExisting && savedSegments.isEmpty() && (
             (tempSingleFile.isFile && tempSingleFile.length() > 0L) ||
                 (!existingFilePath.isNullOrBlank() && destFile.isFile && destFile.length() > 0L)
             )
-        val hasAnyPartial = priorPartsHint > 0 || hasExistingSinglePartial
+        val hasAnyPartial = savedSegments.isNotEmpty() || legacyPartsHint > 0 || hasExistingSinglePartial
 
         val probed = probeLinkInternal(
             rawUrl = url,
@@ -1212,7 +1538,7 @@ object MultiPartDownloader {
         if (expectsBinaryFile(destFile.name, targetUrl) && probe.ok && isHtmlResponse(probe.mimeType)) {
             val msg = "Server returned a webpage instead of ${destFile.name}. Open the link in browser and trigger download again."
             CrashDiagnosticsLogger.logDownloadEvent("Rejected HTML", msg, LogSeverity.WARN)
-            return@withContext Result.failure(IllegalStateException(msg))
+            return Result.failure(IllegalStateException(msg))
         }
 
         // Reject resume cleanly if the remote resource changed its ETag or Last-Modified since partial bytes were saved.
@@ -1225,7 +1551,7 @@ object MultiPartDownloader {
         ) {
             val msg = "Remote file changed on server (ETag/Last-Modified mismatch). Existing partial file preserved — restart to download the new version."
             CrashDiagnosticsLogger.logDownloadEvent("Resource changed", "${destFile.name}: $msg", LogSeverity.WARN)
-            return@withContext Result.failure(ResumeRejectedException(msg, probe.resumeState))
+            return Result.failure(ResumeRejectedException(msg, probe.resumeState))
         }
 
         val activeEtag = probe.etag.ifBlank { effectiveSavedEtag }
@@ -1237,20 +1563,19 @@ object MultiPartDownloader {
             else -> 0L
         }
 
+        if (savedSegments.isNotEmpty() && sidecar != null && sidecar.totalBytes > 0L && total > 0L && total != sidecar.totalBytes) {
+            val msg = "Remote file size changed (${sidecar.totalBytes} -> $total bytes). Existing partial file preserved — restart to re-download."
+            CrashDiagnosticsLogger.logDownloadEvent("Size mismatch", "${destFile.name}: $msg", LogSeverity.WARN)
+            return Result.failure(ResumeRejectedException(msg, probe.resumeState))
+        }
+
         val activeResumeState = when {
             probe.resumeState == ResumeSupportState.SUPPORTED -> ResumeSupportState.SUPPORTED
             hasAnyPartial && probe.resumeState == ResumeSupportState.UNKNOWN -> sidecar?.resumeState ?: ResumeSupportState.UNKNOWN
             else -> probe.resumeState
         }
 
-        // Keep original segment count if partial segment files already exist on disk!
-        var effectiveParts = when {
-            priorPartsHint > 1 -> priorPartsHint
-            hasExistingSinglePartial -> 1
-            activeResumeState == ResumeSupportState.SUPPORTED && total > 64 * 1024L ->
-                partsRequested.coerceIn(1, 32)
-            else -> 1
-        }
+        val requestedParts = partsRequested.coerceIn(1, 32)
         val maxAttempts = if (retryLimit == 0) Int.MAX_VALUE else retryLimit.coerceIn(1, 20)
 
         val singleResumeTarget = when {
@@ -1259,20 +1584,56 @@ object MultiPartDownloader {
             else -> tempSingleFile
         }
 
+        // Legacy .part0..N path ONLY for pre-existing downloads created before the unified segment manifest.
+        var useLegacyParts = legacyPartsHint > 1
+        var legacyParts = legacyPartsHint
+
+        // Determine if we can run the unified positional FileChannel engine (supports lossless increase/decrease of parts!).
+        val canUseSegmented = !useLegacyParts &&
+            total > MIN_SPLIT_SEGMENT_BYTES &&
+            (savedSegments.isNotEmpty() || (activeResumeState == ResumeSupportState.SUPPORTED && (requestedParts > 1 || hasExistingSinglePartial))) &&
+            !(hasExistingSinglePartial && singleResumeTarget.canonicalPath == destFile.canonicalPath)
+
+        var currentSegments: List<DownloadSegment> = when {
+            !canUseSegmented -> emptyList()
+            savedSegments.isNotEmpty() && total == sidecar?.totalBytes -> {
+                val safeDataLen = if (tempSingleFile.isFile) tempSingleFile.length() else 0L
+                val clamped = savedSegments.map { seg ->
+                    val maxAllowedFromDisk = (safeDataLen - seg.start).coerceIn(0L, seg.length)
+                    seg.copy(downloaded = minOf(seg.downloaded, maxAllowedFromDisk))
+                }
+                if (requestedParts > clamped.size && activeResumeState == ResumeSupportState.SUPPORTED) {
+                    rebalanceSegmentsForPartCount(clamped, requestedParts)
+                } else {
+                    clamped
+                }
+            }
+            hasExistingSinglePartial && tempSingleFile.isFile && tempSingleFile.length() in 1L..total -> {
+                val existingLen = tempSingleFile.length()
+                val baseSeg = listOf(DownloadSegment(start = 0L, downloaded = existingLen, end = total - 1L))
+                if (requestedParts > 1 && activeResumeState == ResumeSupportState.SUPPORTED) {
+                    rebalanceSegmentsForPartCount(baseSeg, requestedParts)
+                } else {
+                    baseSeg
+                }
+            }
+            else -> initialSegments(total, requestedParts)
+        }
+
         var attempt = 0
         var lastError: Exception? = null
-        while (attempt < maxAttempts && coroutineContext.isActive) {
+        while (attempt < maxAttempts && currentCoroutineContext().isActive) {
             attempt++
             try {
-                if (effectiveParts > 1 && total > 0L) {
-                    val existingSegBytes = existingMultiPartBytes(destFile, effectiveParts)
+                if (useLegacyParts && total > 0L) {
+                    val existingSegBytes = existingMultiPartBytes(destFile, legacyParts)
                     try {
                         runMultiPart(
                             url = targetUrl,
                             expectedFileName = destFile.name,
                             totalBytes = total,
-                            parts = effectiveParts,
-                            maxConcurrentParts = effectiveParts,
+                            parts = legacyParts,
+                            maxConcurrentParts = minOf(legacyParts, requestedParts),
                             speedLimitKBps = speedLimitKBps,
                             destFile = destFile,
                             userAgent = userAgent,
@@ -1285,10 +1646,8 @@ object MultiPartDownloader {
                             onProgress = onProgress
                         )
                     } catch (rnse: RangeNotSupportedException) {
-                        val savedNow = existingMultiPartBytes(destFile, effectiveParts)
+                        val savedNow = existingMultiPartBytes(destFile, legacyParts)
                         if (savedNow > 0L || existingSegBytes > 0L) {
-                            // Server throttled/rejected parallel connections AFTER partial bytes were saved!
-                            // Retry remaining segments sequentially (1 active connection) without losing a single byte!
                             CrashDiagnosticsLogger.logDownloadEvent(
                                 "Parallel fallback",
                                 "Retrying remaining segments sequentially (saved=$savedNow bytes): ${rnse.message}",
@@ -1298,7 +1657,7 @@ object MultiPartDownloader {
                                 url = targetUrl,
                                 expectedFileName = destFile.name,
                                 totalBytes = total,
-                                parts = effectiveParts,
+                                parts = legacyParts,
                                 maxConcurrentParts = 1,
                                 speedLimitKBps = speedLimitKBps,
                                 destFile = destFile,
@@ -1312,9 +1671,85 @@ object MultiPartDownloader {
                                 onProgress = onProgress
                             )
                         } else {
-                            // Zero bytes written yet: safe to switch to single-stream download.
-                            cleanPartFiles(destFile, effectiveParts)
-                            effectiveParts = 1
+                            cleanPartFiles(destFile, legacyParts)
+                            useLegacyParts = false
+                            legacyParts = 1
+                            runSingleStreamWithFallbacks(
+                                url = targetUrl,
+                                expectedFileName = destFile.name,
+                                totalBytes = total,
+                                speedLimitKBps = speedLimitKBps,
+                                destFile = destFile,
+                                partialFile = tempSingleFile,
+                                userAgent = userAgent,
+                                referer = referer,
+                                cookies = effectiveCookies,
+                                authorization = authorization,
+                                etag = activeEtag,
+                                lastModified = activeLastMod,
+                                preferredProfile = winningProfile,
+                                resumeState = rnse.resumeState,
+                                onProgress = onProgress
+                            )
+                        }
+                    }
+                } else if (currentSegments.isNotEmpty() && total > 0L) {
+                    try {
+                        runSegmentedDownload(
+                            url = targetUrl,
+                            expectedFileName = destFile.name,
+                            totalBytes = total,
+                            initialSegs = currentSegments,
+                            maxConcurrentParts = requestedParts,
+                            speedLimitKBps = speedLimitKBps,
+                            destFile = destFile,
+                            dataFile = tempSingleFile,
+                            userAgent = userAgent,
+                            referer = referer,
+                            cookies = effectiveCookies,
+                            authorization = authorization,
+                            etag = activeEtag,
+                            lastModified = activeLastMod,
+                            headerProfile = winningProfile,
+                            onProgress = onProgress
+                        )
+                    } catch (rnse: RangeNotSupportedException) {
+                        val reloadedMeta = readMetadata(destFile)
+                        val savedNow = reloadedMeta?.segments?.sumOf { it.downloaded } ?: (reloadedMeta?.downloadedBytes ?: 0L)
+                        if (savedNow > 0L) {
+                            // Server throttled parallel connections after bytes were already written.
+                            // Continue remaining segments strictly sequentially (1 active connection) with zero corruption!
+                            val updatedSegs = reloadedMeta?.segments?.takeIf { validateSegmentsIntegrity(it, total) } ?: currentSegments
+                            currentSegments = updatedSegs
+                            CrashDiagnosticsLogger.logDownloadEvent(
+                                "Parallel fallback",
+                                "Continuing segmented download sequentially (saved=$savedNow bytes): ${rnse.message}",
+                                LogSeverity.WARN
+                            )
+                            runSegmentedDownload(
+                                url = targetUrl,
+                                expectedFileName = destFile.name,
+                                totalBytes = total,
+                                initialSegs = updatedSegs,
+                                maxConcurrentParts = 1,
+                                speedLimitKBps = speedLimitKBps,
+                                destFile = destFile,
+                                dataFile = tempSingleFile,
+                                userAgent = userAgent,
+                                referer = referer,
+                                cookies = effectiveCookies,
+                                authorization = authorization,
+                                etag = activeEtag,
+                                lastModified = activeLastMod,
+                                headerProfile = winningProfile,
+                                onProgress = onProgress
+                            )
+                        } else {
+                            // Zero real bytes written yet (file may only be pre-allocated with zeros):
+                            // delete the pre-allocated temp file and fall back cleanly to single-stream download.
+                            currentSegments = emptyList()
+                            runCatching { metadataFileFor(destFile).delete() }
+                            runCatching { if (tempSingleFile.exists()) tempSingleFile.delete() }
                             runSingleStreamWithFallbacks(
                                 url = targetUrl,
                                 expectedFileName = destFile.name,
@@ -1354,7 +1789,7 @@ object MultiPartDownloader {
                     )
                 }
                 metadataFileFor(destFile).delete()
-                return@withContext Result.success(destFile)
+                return Result.success(destFile)
             } catch (ce: CancellationException) {
                 throw ce
             } catch (e: ResumeRejectedException) {
@@ -1367,7 +1802,7 @@ object MultiPartDownloader {
                 if (e.code in setOf(401, 403, 404, 410, 416)) {
                     break
                 }
-                if (!coroutineContext.isActive) break
+                if (!currentCoroutineContext().isActive) break
                 if (attempt < maxAttempts) {
                     delay(retryIntervalSec.coerceIn(1, 60) * 1000L)
                 }
@@ -1377,13 +1812,19 @@ object MultiPartDownloader {
                 if (e.message?.contains("webpage instead of", ignoreCase = true) == true) {
                     break
                 }
-                if (!coroutineContext.isActive) break
+                if (!currentCoroutineContext().isActive) break
+                if (currentSegments.isNotEmpty()) {
+                    val latest = readMetadata(destFile)?.segments
+                    if (!latest.isNullOrEmpty() && validateSegmentsIntegrity(latest, total)) {
+                        currentSegments = latest
+                    }
+                }
                 if (attempt < maxAttempts) {
                     delay(retryIntervalSec.coerceIn(1, 60) * 1000L)
                 }
             }
         }
-        Result.failure(lastError ?: IllegalStateException("Download failed"))
+        return Result.failure(lastError ?: IllegalStateException("Download failed"))
     }
 
     private fun resolveDestinationFile(
@@ -1416,6 +1857,343 @@ object MultiPartDownloader {
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun writeBufferFullyAt(channel: FileChannel, bytes: ByteArray, length: Int, fileOffset: Long) {
+        val buf = ByteBuffer.wrap(bytes, 0, length)
+        var pos = fileOffset
+        while (buf.hasRemaining()) {
+            val written = channel.write(buf, pos)
+            if (written <= 0) throw IOException("Disk write returned 0 bytes at offset $pos")
+            pos += written
+        }
+    }
+
+    /**
+     * Zero-copy, thread-safe positional download engine inspired by 1DM / ADM / ClintBrowser:
+     * - All parallel segment workers write directly into exact byte offsets of a single `.part` file via `FileChannel.write(buf, pos)` (pwrite64).
+     * - Eliminates the slow, double-disk-space `.merging` copy step on completion (instant O(1) rename to final `.mkv` / `.mp4`).
+     * - Supports lossless increasing/decreasing of part count across pause/resume without moving or discarding any byte.
+     * - Handles CDN-capped 206 responses by looping within each segment until its exact range is filled.
+     * - Retries transient per-segment errors without aborting healthy sibling workers.
+     * - Strictly verifies contiguous coverage and exact `dataFile.length() == totalBytes` before renaming to `destFile`.
+     */
+    private suspend fun runSegmentedDownload(
+        url: String,
+        expectedFileName: String,
+        totalBytes: Long,
+        initialSegs: List<DownloadSegment>,
+        maxConcurrentParts: Int,
+        speedLimitKBps: Int,
+        destFile: File,
+        dataFile: File,
+        userAgent: String?,
+        referer: String?,
+        cookies: String?,
+        authorization: String?,
+        etag: String,
+        lastModified: String,
+        headerProfile: HeaderProfile,
+        onProgress: (DownloadProgressUpdate) -> Unit
+    ) = coroutineScope {
+        require(validateSegmentsIntegrity(initialSegs, totalBytes)) {
+            "Segment manifest integrity check failed for $expectedFileName"
+        }
+        val segCount = initialSegs.size
+        val segStarts = LongArray(segCount) { initialSegs[it].start }
+        val segEnds = LongArray(segCount) { initialSegs[it].end }
+        val segDownloaded = AtomicLongArray(segCount)
+        var initialTotal = 0L
+        for (i in 0 until segCount) {
+            segDownloaded.set(i, initialSegs[i].downloaded)
+            initialTotal += initialSegs[i].downloaded
+        }
+
+        val activeConcurrency = maxConcurrentParts.coerceIn(1, segCount)
+        val perPartLimit = if (speedLimitKBps > 0) maxOf(8, speedLimitKBps / activeConcurrency) else 0
+        val ifRange = selectIfRangeValidator(etag, lastModified)
+        val semaphore = Semaphore(activeConcurrency)
+        val currentEtagRef = AtomicReference(etag)
+        val currentModRef = AtomicReference(lastModified)
+
+        fun snapshotSegments(): List<DownloadSegment> = List(segCount) { i ->
+            val len = segEnds[i] - segStarts[i] + 1L
+            DownloadSegment(
+                start = segStarts[i],
+                downloaded = segDownloaded.get(i).coerceIn(0L, len),
+                end = segEnds[i]
+            )
+        }
+
+        fun snapshotFractionsAndTotal(): Pair<List<Float>, Long> {
+            var totalRead = 0L
+            val fractions = List(segCount) { i ->
+                val len = (segEnds[i] - segStarts[i] + 1L).coerceAtLeast(1L)
+                val dl = segDownloaded.get(i).coerceIn(0L, len)
+                totalRead += dl
+                (dl.toFloat() / len.toFloat()).coerceIn(0f, 1f)
+            }
+            return fractions to totalRead
+        }
+
+        val lastMetaWriteMs = AtomicLong(0L)
+        fun persistAndEmit(speedBps: Long, state: ResumeSupportState = ResumeSupportState.SUPPORTED, forceMeta: Boolean = false, fsyncMeta: Boolean = false) {
+            val (fractions, totalRead) = snapshotFractionsAndTotal()
+            val now = System.currentTimeMillis()
+            val prevMeta = lastMetaWriteMs.get()
+            if (forceMeta || (now - prevMeta >= META_SAVE_INTERVAL_MS && lastMetaWriteMs.compareAndSet(prevMeta, now))) {
+                if (forceMeta) lastMetaWriteMs.set(now)
+                writeMetadata(
+                    destFile,
+                    PartialDownloadMetadata(
+                        url = url,
+                        destFileName = destFile.name,
+                        totalBytes = totalBytes,
+                        partsCount = segCount,
+                        downloadedBytes = totalRead.coerceAtMost(totalBytes),
+                        resumeState = state,
+                        etag = currentEtagRef.get(),
+                        lastModified = currentModRef.get(),
+                        singleStreamTempName = dataFile.name,
+                        segments = snapshotSegments()
+                    ),
+                    fsync = fsyncMeta
+                )
+            }
+            onProgress(
+                DownloadProgressUpdate(
+                    downloadedBytes = totalRead.coerceAtMost(totalBytes),
+                    totalBytes = totalBytes,
+                    speedBytesPerSec = speedBps,
+                    partsProgress = fractions,
+                    resumable = state == ResumeSupportState.SUPPORTED,
+                    resumeState = state,
+                    activeParts = activeConcurrency,
+                    etag = currentEtagRef.get(),
+                    lastModified = currentModRef.get(),
+                    filePath = destFile.absolutePath,
+                    tempFilePath = dataFile.absolutePath
+                )
+            )
+        }
+
+        val lastEmitMs = AtomicLong(System.currentTimeMillis())
+        val lastSampleBytes = AtomicLong(initialTotal)
+        val smoothedSpeed = AtomicLong(0L)
+        val rangeRejected = AtomicBoolean(false)
+        val rangeRejectReason = AtomicReference("")
+        val rangeRejectState = AtomicReference(ResumeSupportState.UNSUPPORTED)
+
+        // Seed immediate restored progress.
+        persistAndEmit(speedBps = 0L, forceMeta = true)
+
+        RandomAccessFile(dataFile, "rw").use { raf ->
+            // Pre-allocate full file length when possible so parallel pwrite offsets never race on file growth.
+            if (raf.length() < totalBytes) {
+                runCatching { raf.setLength(totalBytes) }
+            }
+            val channel = raf.channel
+            try {
+                val jobs = (0 until segCount).map { idx ->
+                    async(Dispatchers.IO) {
+                        val segStart = segStarts[idx]
+                        val segEnd = segEnds[idx]
+                        val segLen = segEnd - segStart + 1L
+                        if (segDownloaded.get(idx) >= segLen) return@async
+
+                        semaphore.withPermit {
+                            var segRetries = 0
+                            while (segDownloaded.get(idx) < segLen) {
+                                currentCoroutineContext().ensureActive()
+                                if (rangeRejected.get()) return@withPermit
+                                val already = segDownloaded.get(idx).coerceIn(0L, segLen)
+                                val reqStart = segStart + already
+                                if (reqStart > segEnd) break
+
+                                var opened: OpenConnectionResult? = null
+                                var bytesThisResponse = 0L
+                                try {
+                                    opened = openWithRedirects(
+                                        initialUrl = url,
+                                        method = "GET",
+                                        userAgent = userAgent,
+                                        referer = referer,
+                                        cookies = cookies,
+                                        authorization = authorization,
+                                        rangeHeader = "bytes=$reqStart-$segEnd",
+                                        ifRangeHeader = ifRange,
+                                        timeoutMs = READ_TIMEOUT_MS,
+                                        profile = headerProfile
+                                    )
+                                    val code = opened.responseCode
+                                    val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
+                                    val rEtag = opened.connection.getHeaderField("ETag").orEmpty().trim()
+                                    val rMod = opened.connection.getHeaderField("Last-Modified").orEmpty().trim()
+
+                                    if (expectsBinaryFile(expectedFileName, opened.finalUrl) && isHtmlResponse(ctype)) {
+                                        throw IllegalStateException("Server returned a webpage instead of $expectedFileName")
+                                    }
+                                    if (code == HttpURLConnection.HTTP_OK) {
+                                        rangeRejected.set(true)
+                                        rangeRejectReason.set("HTTP 200 on range bytes=$reqStart-$segEnd")
+                                        rangeRejectState.set(ResumeSupportState.UNSUPPORTED)
+                                        if (already > 0L || initialTotal > 0L) {
+                                            throw ResumeRejectedException(
+                                                "Server returned HTTP 200 instead of 206 while resuming segment ${idx + 1}/$segCount. Partial data preserved.",
+                                                ResumeSupportState.UNSUPPORTED
+                                            )
+                                        }
+                                        throw RangeNotSupportedException("HTTP 200 on parallel range", ResumeSupportState.UNSUPPORTED)
+                                    }
+                                    if (code == 403 || code == 416 || code == 429 || code == 503) {
+                                        if ((code == 429 || code == 503) && segRetries < SEGMENT_MAX_RETRIES) {
+                                            segRetries++
+                                            delay(350L * segRetries)
+                                            continue
+                                        }
+                                        rangeRejected.set(true)
+                                        rangeRejectReason.set("HTTP $code on parallel range")
+                                        rangeRejectState.set(if (code == 416) ResumeSupportState.UNKNOWN else ResumeSupportState.SUPPORTED)
+                                        throw RangeNotSupportedException("HTTP $code on parallel range", rangeRejectState.get())
+                                    }
+                                    if (code != HttpURLConnection.HTTP_PARTIAL) {
+                                        throw HttpStatusException(code, formatHttpError(code, expectedFileName))
+                                    }
+                                    if (isResourceModified(currentEtagRef.get(), currentModRef.get(), rEtag, rMod)) {
+                                        throw ResumeRejectedException(
+                                            "Remote resource changed during segment ${idx + 1}/$segCount resume (ETag/Last-Modified mismatch). Partial data preserved.",
+                                            ResumeSupportState.SUPPORTED
+                                        )
+                                    }
+                                    if (rEtag.isNotBlank() && currentEtagRef.get().isBlank()) currentEtagRef.set(rEtag)
+                                    if (rMod.isNotBlank() && currentModRef.get().isBlank()) currentModRef.set(rMod)
+
+                                    val contentRange = opened.connection.getHeaderField("Content-Range")
+                                    if (!isValidPartialRange(contentRange, expectedStart = reqStart, expectedTotal = totalBytes)) {
+                                        rangeRejected.set(true)
+                                        rangeRejectReason.set("Invalid Content-Range: $contentRange")
+                                        rangeRejectState.set(ResumeSupportState.UNKNOWN)
+                                        throw ResumeRejectedException(
+                                            "Server returned invalid Content-Range '$contentRange' (expected start=$reqStart, total=$totalBytes). Partial data preserved.",
+                                            ResumeSupportState.UNKNOWN
+                                        )
+                                    }
+
+                                    val remainingForSeg = segEnd - reqStart + 1L
+                                    val buf = ByteArray(IO_BUFFER_BYTES)
+                                    val windowStart = System.nanoTime()
+                                    var bytesInWindow = 0L
+                                    var writePos = reqStart
+
+                                    opened.connection.inputStream.use { input ->
+                                        while (bytesThisResponse < remainingForSeg) {
+                                            currentCoroutineContext().ensureActive()
+                                            if (rangeRejected.get()) break
+                                            val toRead = (remainingForSeg - bytesThisResponse).coerceAtMost(buf.size.toLong()).toInt()
+                                            val r = input.read(buf, 0, toRead)
+                                            if (r <= 0) break
+                                            // Write exact bytes to positional offset BEFORE incrementing segDownloaded!
+                                            writeBufferFullyAt(channel, buf, r, writePos)
+                                            writePos += r
+                                            bytesThisResponse += r
+                                            bytesInWindow += r
+                                            segDownloaded.addAndGet(idx, r.toLong())
+
+                                            val now = System.currentTimeMillis()
+                                            val prevEmit = lastEmitMs.get()
+                                            if (now - prevEmit >= PROGRESS_EMIT_INTERVAL_MS && lastEmitMs.compareAndSet(prevEmit, now)) {
+                                                val (_, totalRead) = snapshotFractionsAndTotal()
+                                                val deltaBytes = (totalRead - lastSampleBytes.getAndSet(totalRead)).coerceAtLeast(0L)
+                                                val deltaSec = ((now - prevEmit) / 1000.0).coerceAtLeast(0.1)
+                                                val instantBps = (deltaBytes / deltaSec).toLong()
+                                                val prevSpeed = smoothedSpeed.get()
+                                                val liveSpeed = if (prevSpeed <= 0L) instantBps else ((prevSpeed * 0.45) + (instantBps * 0.55)).toLong()
+                                                smoothedSpeed.set(liveSpeed)
+                                                persistAndEmit(speedBps = liveSpeed)
+                                            }
+                                            if (perPartLimit > 0) {
+                                                val targetNanos = (bytesInWindow / (perPartLimit * 1024.0)) * 1_000_000_000.0
+                                                val elapsedNanos = (System.nanoTime() - windowStart).toDouble()
+                                                val sleepMs = ((targetNanos - elapsedNanos) / 1_000_000.0).toLong()
+                                                if (sleepMs in 1..1500) {
+                                                    delay(sleepMs)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Reset retry counter whenever progress was made (handles CDN-capped 206 responses cleanly).
+                                    if (bytesThisResponse > 0L) {
+                                        segRetries = 0
+                                    } else {
+                                        segRetries++
+                                        if (segRetries > SEGMENT_MAX_RETRIES) {
+                                            throw IOException("Segment ${idx + 1}/$segCount stalled with 0 bytes")
+                                        }
+                                        delay(300L * segRetries)
+                                    }
+                                } catch (ce: CancellationException) {
+                                    throw ce
+                                } catch (e: ResumeRejectedException) {
+                                    throw e
+                                } catch (e: RangeNotSupportedException) {
+                                    throw e
+                                } catch (e: HttpStatusException) {
+                                    throw e
+                                } catch (ioe: IOException) {
+                                    if (rangeRejected.get()) return@withPermit
+                                    segRetries++
+                                    if (segRetries > SEGMENT_MAX_RETRIES) throw ioe
+                                    delay(350L * segRetries)
+                                } finally {
+                                    opened?.connection?.disconnect()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                jobs.awaitAll()
+                if (rangeRejected.get()) {
+                    throw RangeNotSupportedException(rangeRejectReason.get(), rangeRejectState.get())
+                }
+            } finally {
+                // Force-flush all written pages & persist exact segment offsets on pause, cancel, error, or finish.
+                runCatching { channel.force(true) }
+                persistAndEmit(speedBps = 0L, forceMeta = true, fsyncMeta = true)
+            }
+        }
+
+        currentCoroutineContext().ensureActive()
+
+        val finalSegs = snapshotSegments()
+        if (!validateSegmentsIntegrity(finalSegs, totalBytes) || !finalSegs.all { it.isComplete }) {
+            val doneBytes = finalSegs.sumOf { it.downloaded }
+            throw IllegalStateException("Incomplete segmented download ($doneBytes/$totalBytes bytes) — partial data preserved")
+        }
+        val actualFileLen = dataFile.length()
+        if (actualFileLen != totalBytes) {
+            throw IOException("File integrity check failed ($actualFileLen != $totalBytes bytes) — partial data preserved")
+        }
+
+        // Instant O(1) atomic rename from .part to final destination (zero extra disk space, zero merge copy!).
+        finalizeSingleTempFile(dataFile, destFile)
+        val finalLen = destFile.length()
+        onProgress(
+            DownloadProgressUpdate(
+                downloadedBytes = finalLen,
+                totalBytes = maxOf(totalBytes, finalLen),
+                speedBytesPerSec = 0L,
+                partsProgress = List(segCount) { 1f },
+                resumable = true,
+                resumeState = ResumeSupportState.SUPPORTED,
+                activeParts = activeConcurrency,
+                etag = currentEtagRef.get(),
+                lastModified = currentModRef.get(),
+                filePath = destFile.absolutePath,
+                tempFilePath = ""
+            )
+        )
     }
 
     private suspend fun runMultiPart(
@@ -1472,21 +2250,33 @@ object MultiPartDownloader {
             return fractions to totalRead
         }
 
-        fun persistSidecarAndEmit(speedBps: Long, state: ResumeSupportState = ResumeSupportState.SUPPORTED) {
+        val lastMetaWriteMs = AtomicLong(0L)
+        fun persistSidecarAndEmit(
+            speedBps: Long,
+            state: ResumeSupportState = ResumeSupportState.SUPPORTED,
+            forceMeta: Boolean = false,
+            fsyncMeta: Boolean = false
+        ) {
             val (fractions, totalRead) = snapshotFractionsAndTotal()
-            writeMetadata(
-                destFile,
-                PartialDownloadMetadata(
-                    url = url,
-                    destFileName = destFile.name,
-                    totalBytes = totalBytes,
-                    partsCount = parts,
-                    downloadedBytes = totalRead.coerceAtMost(totalBytes),
-                    resumeState = state,
-                    etag = currentEtagRef.get(),
-                    lastModified = currentModRef.get()
+            val now = System.currentTimeMillis()
+            val prevMeta = lastMetaWriteMs.get()
+            if (forceMeta || (now - prevMeta >= META_SAVE_INTERVAL_MS && lastMetaWriteMs.compareAndSet(prevMeta, now))) {
+                if (forceMeta) lastMetaWriteMs.set(now)
+                writeMetadata(
+                    destFile,
+                    PartialDownloadMetadata(
+                        url = url,
+                        destFileName = destFile.name,
+                        totalBytes = totalBytes,
+                        partsCount = parts,
+                        downloadedBytes = totalRead.coerceAtMost(totalBytes),
+                        resumeState = state,
+                        etag = currentEtagRef.get(),
+                        lastModified = currentModRef.get()
+                    ),
+                    fsync = fsyncMeta
                 )
-            )
+            }
             onProgress(
                 DownloadProgressUpdate(
                     downloadedBytes = totalRead.coerceAtMost(totalBytes),
@@ -1603,12 +2393,13 @@ object MultiPartDownloader {
                             opened.connection.inputStream.use { input ->
                                 FileOutputStream(partFiles[idx], append).use { output ->
                                     copyWithThrottle(input, output, perPartLimit, maxBytesToWrite = remainingForSeg) { added ->
-                                        if (rangeRejected.get() || !isActive) return@copyWithThrottle false
+                                        if (!isActive) throw CancellationException("Download paused")
+                                        if (rangeRejected.get()) return@copyWithThrottle false
                                         segWrittenThisCall += added
                                         partBytes.addAndGet(idx, added)
                                         val now = System.currentTimeMillis()
                                         val prevEmit = lastEmitMs.get()
-                                        if (now - prevEmit >= 250L && lastEmitMs.compareAndSet(prevEmit, now)) {
+                                        if (now - prevEmit >= PROGRESS_EMIT_INTERVAL_MS && lastEmitMs.compareAndSet(prevEmit, now)) {
                                             val (_, totalRead) = snapshotFractionsAndTotal()
                                             val deltaBytes = (totalRead - lastSampleBytes.getAndSet(totalRead)).coerceAtLeast(0L)
                                             val deltaSec = ((now - prevEmit) / 1000.0).coerceAtLeast(0.1)
@@ -1639,7 +2430,7 @@ object MultiPartDownloader {
             }
         } finally {
             // Always persist exact flushed byte offsets on pause, cancellation, or error.
-            persistSidecarAndEmit(speedBps = 0L)
+            persistSidecarAndEmit(speedBps = 0L, forceMeta = true, fsyncMeta = true)
         }
 
         // Verify all parts arrived intact before merging into destination file
@@ -1775,27 +2566,33 @@ object MultiPartDownloader {
         var effectiveTotal = totalBytes
         var readSoFar = existingBytes
 
-        fun persistAndEmit(speedBps: Long, done: Boolean = false) {
+        var lastMetaWriteMs = 0L
+        fun persistAndEmit(speedBps: Long, done: Boolean = false, forceMeta: Boolean = false, fsyncMeta: Boolean = false) {
             val frac = when {
                 done -> 1f
                 effectiveTotal > 0L -> (readSoFar.toFloat() / effectiveTotal.toFloat()).coerceIn(0f, 1f)
                 else -> 0f
             }
             if (!done) {
-                writeMetadata(
-                    destFile,
-                    PartialDownloadMetadata(
-                        url = url,
-                        destFileName = destFile.name,
-                        totalBytes = effectiveTotal,
-                        partsCount = 1,
-                        downloadedBytes = readSoFar,
-                        resumeState = activeResumeState,
-                        etag = activeEtag,
-                        lastModified = activeLastMod,
-                        singleStreamTempName = partialFile.name
+                val now = System.currentTimeMillis()
+                if (forceMeta || now - lastMetaWriteMs >= META_SAVE_INTERVAL_MS) {
+                    lastMetaWriteMs = now
+                    writeMetadata(
+                        destFile,
+                        PartialDownloadMetadata(
+                            url = url,
+                            destFileName = destFile.name,
+                            totalBytes = effectiveTotal,
+                            partsCount = 1,
+                            downloadedBytes = readSoFar,
+                            resumeState = activeResumeState,
+                            etag = activeEtag,
+                            lastModified = activeLastMod,
+                            singleStreamTempName = partialFile.name
+                        ),
+                        fsync = fsyncMeta
                     )
-                )
+                }
             }
             onProgress(
                 DownloadProgressUpdate(
@@ -1923,14 +2720,15 @@ object MultiPartDownloader {
             var lastSampleBytes = readSoFar
             var smoothedSpeed = 0L
 
+            var completedNormally = false
             try {
                 opened.connection.inputStream.use { input ->
                     FileOutputStream(partialFile, isResumed).use { output ->
                         copyWithThrottle(input, output, speedLimitKBps) { added ->
-                            if (!isActive) return@copyWithThrottle false
+                            if (!isActive) throw CancellationException("Download paused")
                             readSoFar += added
                             val now = System.currentTimeMillis()
-                            if (now - lastEmitMs >= 250L) {
+                            if (now - lastEmitMs >= PROGRESS_EMIT_INTERVAL_MS) {
                                 val deltaBytes = (readSoFar - lastSampleBytes).coerceAtLeast(0L)
                                 val deltaSec = ((now - lastEmitMs) / 1000.0).coerceAtLeast(0.1)
                                 val instantBps = (deltaBytes / deltaSec).toLong()
@@ -1942,23 +2740,34 @@ object MultiPartDownloader {
                             true
                         }
                         output.flush()
+                        runCatching { output.fd.sync() }
                     }
                 }
+                completedNormally = true
             } finally {
                 // Flush final exact byte count on pause, cancel, or network drop so metadata agrees with file size.
-                if (partialFile.isFile) {
+                if (partialFile.isFile && !completedNormally) {
                     readSoFar = partialFile.length()
-                    persistAndEmit(speedBps = 0L, done = false)
+                    persistAndEmit(speedBps = 0L, done = false, forceMeta = true, fsyncMeta = true)
                 }
             }
 
-            if (expectsBinaryFile(expectedFileName, opened.finalUrl) && partialFile.length() == 0L) {
+            currentCoroutineContext().ensureActive()
+
+            val downloadedLen = partialFile.length()
+            if (expectsBinaryFile(expectedFileName, opened.finalUrl) && downloadedLen == 0L) {
                 throw IllegalStateException("Downloaded file was empty")
+            }
+            // CRITICAL INTEGRITY CHECK: Never rename a truncated/incomplete .part file to its final extension (e.g. .mkv)!
+            if (effectiveTotal > 0L && downloadedLen != effectiveTotal) {
+                readSoFar = downloadedLen
+                persistAndEmit(speedBps = 0L, done = false, forceMeta = true, fsyncMeta = true)
+                throw IOException("Incomplete download ($downloadedLen / $effectiveTotal bytes) — partial data preserved")
             }
 
             finalizeSingleTempFile(partialFile, destFile)
             readSoFar = destFile.length()
-            persistAndEmit(speedBps = 0L, done = true)
+            persistAndEmit(speedBps = 0L, done = true, forceMeta = true)
         } finally {
             opened?.connection?.disconnect()
         }
@@ -2214,26 +3023,42 @@ object MultiPartDownloader {
     }
 
     fun guessFileName(url: String, contentDisposition: String?, mimeType: String): String {
-        parseContentDispositionFileName(contentDisposition)?.let { return it }
-        extractFileNameFromQuery(url)?.let { qName ->
+        parseContentDispositionFileName(contentDisposition)?.let { return stripTransferSuffix(it) }
+        extractFileNameFromQuery(url)?.let { qNameRaw ->
+            val qName = stripTransferSuffix(qNameRaw)
             val qExt = extractExt(qName)
-            val mExt = extFromMime(mimeType)
-            return if (qExt.isNotBlank() || mExt.isBlank()) qName else "$qName.$mExt"
+            val mExt = extFromMime(mimeType).ifBlank { extractFormatFromQuery(url) }
+            return when {
+                qExt.isNotBlank() && qExt !in AMBIGUOUS_EXTENSIONS -> qName
+                mExt.isNotBlank() && mExt !in AMBIGUOUS_EXTENSIONS -> {
+                    val base = if (qExt in AMBIGUOUS_EXTENSIONS) qName.substringBeforeLast('.', qName) else qName
+                    "$base.$mExt"
+                }
+                else -> qName
+            }
         }
         val clean = url.substringBefore('?').substringBefore('#')
         val rawLast = clean.substringAfterLast('/').substringBefore(';').trim()
-        val decodedLast = runCatching { URLDecoder.decode(rawLast, "UTF-8") }.getOrDefault(rawLast).trim()
-        if (decodedLast.isNotBlank() && extractExt(decodedLast).isNotBlank()) {
+        val decodedLast = stripTransferSuffix(
+            runCatching { URLDecoder.decode(rawLast, "UTF-8") }.getOrDefault(rawLast).trim()
+        )
+        val pathExt = extractExt(decodedLast)
+        val ext = extFromMime(mimeType).ifBlank { extractFormatFromQuery(url) }
+        if (decodedLast.isNotBlank() && pathExt.isNotBlank() && pathExt !in AMBIGUOUS_EXTENSIONS) {
             return decodedLast
         }
-        val ext = extFromMime(mimeType)
         val genericSegments = setOf("download", "dl", "file", "get", "stream", "video", "media", "watch")
         if (ext.isNotBlank()) {
-            return if (decodedLast.length in 2..80 &&
-                decodedLast.lowercase(Locale.ROOT) !in genericSegments &&
-                !decodedLast.matches(Regex("""^[0-9a-f-]{24,}$""", RegexOption.IGNORE_CASE))
+            val baseCandidate = if (pathExt in AMBIGUOUS_EXTENSIONS) {
+                decodedLast.substringBeforeLast('.', decodedLast)
+            } else {
+                decodedLast
+            }
+            return if (baseCandidate.length in 2..80 &&
+                baseCandidate.lowercase(Locale.ROOT) !in genericSegments &&
+                !baseCandidate.matches(Regex("""^[0-9a-f-]{24,}$""", RegexOption.IGNORE_CASE))
             ) {
-                "$decodedLast.$ext"
+                "$baseCandidate.$ext"
             } else {
                 "download.$ext"
             }
@@ -2241,52 +3066,115 @@ object MultiPartDownloader {
         return decodedLast.ifBlank { "download" }
     }
 
+    fun isLikelyFileExtension(ext: String): Boolean {
+        val norm = ext.trim().removePrefix(".").lowercase(Locale.ROOT)
+        if (norm.isEmpty() || norm.length > 6 || !norm.all { it.isLetterOrDigit() }) return false
+        if (NON_EXT_TITLE_TOKEN_REGEX.matches(norm)) return false
+        return true
+    }
+
+    fun isAmbiguousExtension(ext: String): Boolean {
+        val norm = ext.trim().removePrefix(".").lowercase(Locale.ROOT)
+        return norm.isBlank() || norm in AMBIGUOUS_EXTENSIONS
+    }
+
     fun extractExt(nameOrUrl: String): String {
         val clean = nameOrUrl.substringBefore('?').substringBefore('#').trim()
-        val decoded = runCatching { URLDecoder.decode(clean, "UTF-8") }.getOrDefault(clean)
+        val decoded = stripTransferSuffix(
+            runCatching { URLDecoder.decode(clean, "UTF-8") }.getOrDefault(clean)
+        )
         val last = decoded.substringAfterLast('/').trim()
         val idx = last.lastIndexOf('.')
         if (idx <= 0 || idx == last.length - 1) return ""
         val candidate = last.substring(idx + 1).trim()
-        if (candidate.length > 6 || !candidate.all { it.isLetterOrDigit() }) return ""
+        if (!isLikelyFileExtension(candidate)) return ""
         return candidate.lowercase(Locale.ROOT)
     }
 
     /**
      * Splits a filename/URL into editable `(baseName, extensionWithoutDot)` pair.
-     * Example: `"abc.mp3"` -> `("abc", "mp3")`, URL without ext + `image/png` -> `("download", "png")`.
+     * Example: `"abc.mp3"` -> `("abc", "mp3")`, `"Movie.2026.1080p"` + `.mkv` URL -> `("Movie.2026.1080p", "mkv")`.
      */
     fun splitFileNameAndExt(
         rawName: String,
         url: String = "",
         mimeType: String = ""
     ): Pair<String, String> {
-        val trimmedRaw = rawName.trim()
-        val urlExplicitExt = extractExt(url)
+        val trimmedRaw = stripTransferSuffix(rawName.trim())
+        val queryFileName = if (url.isNotBlank()) extractFileNameFromQuery(url)?.let(::stripTransferSuffix) else null
+        val urlExplicitExt = sequenceOf(
+            extractExt(url),
+            queryFileName?.let(::extractExt).orEmpty(),
+            extractFormatFromQuery(url)
+        ).firstOrNull { it.isNotBlank() && it !in AMBIGUOUS_EXTENSIONS }
+            .orEmpty()
+            .ifBlank { extractExt(url) }
         val mimeLower = mimeType.lowercase(Locale.ROOT)
+        val mimeExt = extFromMime(mimeLower).lowercase(Locale.ROOT)
         val isGenericBinPlaceholder = trimmedRaw.equals("downloadfile.bin", ignoreCase = true) ||
             (trimmedRaw.equals("download.bin", ignoreCase = true) && urlExplicitExt != "bin") ||
-            (trimmedRaw.equals("downloadfile", ignoreCase = true))
+            trimmedRaw.equals("downloadfile", ignoreCase = true)
         val candidateName = if (trimmedRaw.isBlank() || (isGenericBinPlaceholder && (mimeLower.isBlank() || mimeLower.contains("octet-stream")))) {
             if (url.isNotBlank()) guessFileName(url, null, mimeType) else ""
         } else {
             trimmedRaw
         }
-        val decoded = runCatching { URLDecoder.decode(candidateName, "UTF-8") }.getOrDefault(candidateName)
-            .substringBefore('?').substringBefore('#').substringAfterLast('/').trim()
+        val decoded = stripTransferSuffix(
+            runCatching { URLDecoder.decode(candidateName, "UTF-8") }.getOrDefault(candidateName)
+                .substringBefore('?').substringBefore('#').substringAfterLast('/').trim()
+        )
         val dotIdx = decoded.lastIndexOf('.')
-        val nameHasExt = dotIdx > 0 && dotIdx < decoded.length - 1 &&
-            decoded.substring(dotIdx + 1).let { it.length in 1..6 && it.all(Char::isLetterOrDigit) }
+        val rawSuffix = if (dotIdx > 0 && dotIdx < decoded.length - 1) decoded.substring(dotIdx + 1).trim() else ""
+        val nameHasExt = rawSuffix.isNotEmpty() && isLikelyFileExtension(rawSuffix)
 
-        val extFromName = if (nameHasExt) decoded.substring(dotIdx + 1).lowercase(Locale.ROOT) else ""
+        val extFromName = if (nameHasExt) rawSuffix.lowercase(Locale.ROOT) else ""
         val baseName = if (nameHasExt) decoded.substring(0, dotIdx).trim() else decoded
-        val resolvedExt = extFromName
-            .ifBlank { urlExplicitExt }
-            .ifBlank { extFromMime(mimeLower).lowercase(Locale.ROOT) }
+        val resolvedExt = sequenceOf(
+            extFromName,
+            urlExplicitExt,
+            mimeExt
+        ).firstOrNull { it.isNotBlank() && it !in AMBIGUOUS_EXTENSIONS }
+            .orEmpty()
+            .ifBlank { extFromName.ifBlank { urlExplicitExt }.ifBlank { mimeExt } }
         val resolvedBase = baseName.ifBlank {
             if (url.isNotBlank()) "download" else ""
         }
         return resolvedBase to resolvedExt
+    }
+
+    fun mimeTypeForExtension(ext: String): String {
+        return when (ext.trim().removePrefix(".").lowercase(Locale.ROOT)) {
+            "mkv" -> "video/x-matroska"
+            "mp4", "m4v" -> "video/mp4"
+            "webm" -> "video/webm"
+            "mov" -> "video/quicktime"
+            "avi" -> "video/x-msvideo"
+            "flv" -> "video/x-flv"
+            "wmv" -> "video/x-ms-wmv"
+            "ts" -> "video/mp2t"
+            "3gp" -> "video/3gpp"
+            "m3u8" -> "application/x-mpegURL"
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg", "opus" -> "audio/ogg"
+            "aac" -> "audio/aac"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "avif" -> "image/avif"
+            "pdf" -> "application/pdf"
+            "zip" -> "application/zip"
+            "rar" -> "application/vnd.rar"
+            "7z" -> "application/x-7z-compressed"
+            "tar" -> "application/x-tar"
+            "gz" -> "application/gzip"
+            "apk" -> "application/vnd.android.package-archive"
+            "txt" -> "text/plain"
+            else -> "*/*"
+        }
     }
 
     private fun extFromMime(mime: String): String {

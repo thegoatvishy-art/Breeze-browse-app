@@ -167,7 +167,7 @@ object CrashDiagnosticsLogger {
     @Volatile
     private var installedHandler: Thread.UncaughtExceptionHandler? = null
 
-    fun install(context: Context) {
+    fun install(context: Context, deferDiskWork: Boolean = false) {
         val app = context.applicationContext ?: context
         appContext = app
         enabledCache = runCatching {
@@ -175,13 +175,21 @@ object CrashDiagnosticsLogger {
                 .getBoolean(KEY_ENABLED, true)
         }.getOrDefault(true)
 
-        synchronized(lock) {
+        val cleanupLegacyLogs = {
             runCatching {
                 val dir = File(app.filesDir, DIR_NAME)
                 if (!dir.exists()) dir.mkdirs()
                 // Remove legacy routine activity logs that previously recorded visited sites/events.
                 File(dir, ACTIVITY_FILE_NAME).takeIf { it.exists() }?.delete()
                 File(dir, ACTIVITY_ARCHIVE_FILE_NAME).takeIf { it.exists() }?.delete()
+            }
+            Unit
+        }
+
+        var shouldRunDeferredInit = false
+        synchronized(lock) {
+            if (!deferDiskWork) {
+                cleanupLegacyLogs()
             }
             if (installed) {
                 val current = Thread.getDefaultUncaughtExceptionHandler()
@@ -190,9 +198,13 @@ object CrashDiagnosticsLogger {
                     previousHandler = current
                     Thread.setDefaultUncaughtExceptionHandler(ours)
                 }
+                if (!deferDiskWork) {
+                    recordPreviousProcessExitReasons(app)
+                }
                 return
             }
             installed = true
+            shouldRunDeferredInit = deferDiskWork
             previousHandler = Thread.getDefaultUncaughtExceptionHandler()
             val handler = Thread.UncaughtExceptionHandler { thread, throwable ->
                 runCatching {
@@ -206,7 +218,17 @@ object CrashDiagnosticsLogger {
             installedHandler = handler
             Thread.setDefaultUncaughtExceptionHandler(handler)
         }
-        recordPreviousProcessExitReasons(app)
+        if (shouldRunDeferredInit) {
+            Thread({
+                cleanupLegacyLogs()
+                recordPreviousProcessExitReasons(app)
+            }, "breeze-diagnostics-init").apply {
+                isDaemon = true
+                priority = Thread.MIN_PRIORITY
+            }.start()
+        } else {
+            recordPreviousProcessExitReasons(app)
+        }
     }
 
     /**

@@ -68,6 +68,7 @@ fun BreezeTheme(
     dynamicBgTintEnabled: Boolean = true,
     dynamicBgTintIntensity: Float = ThemeTintMath.DEFAULT_INTENSITY,
     colorPalette: MaterialColorPalette = MaterialColorPalette.LAVENDER,
+    customAccentSeed: Long = ColorPaletteEngine.DEFAULT_CUSTOM_SEED_ARGB,
     isIncognito: Boolean = false,
     content: @Composable () -> Unit
 ) {
@@ -156,6 +157,70 @@ fun BreezeTheme(
             outlineVariant = Color(0xFF2E3136)
         )
         dynamicScheme != null -> dynamicScheme
+        colorPalette == MaterialColorPalette.CUSTOM -> {
+            val g = ColorPaletteEngine.generateScheme(
+                seedArgb = customAccentSeed,
+                useDark = useDark,
+                usePureAmoled = usePureAmoled
+            )
+            if (useDark) {
+                darkColorScheme(
+                    primary = Color(g.primary),
+                    onPrimary = Color(g.onPrimary),
+                    primaryContainer = Color(g.primaryContainer),
+                    onPrimaryContainer = Color(g.onPrimaryContainer),
+                    secondary = Color(g.secondary),
+                    onSecondary = Color(g.onSecondary),
+                    secondaryContainer = Color(g.secondaryContainer),
+                    onSecondaryContainer = Color(g.onSecondaryContainer),
+                    tertiary = Color(g.tertiary),
+                    onTertiary = Color(g.onTertiary),
+                    tertiaryContainer = Color(g.tertiaryContainer),
+                    onTertiaryContainer = Color(g.onTertiaryContainer),
+                    background = Color(g.background),
+                    onBackground = Color(g.onBackground),
+                    surface = Color(g.surface),
+                    onSurface = Color(g.onSurface),
+                    surfaceVariant = Color(g.surfaceVariant),
+                    onSurfaceVariant = Color(g.onSurfaceVariant),
+                    surfaceContainerLowest = Color(g.surfaceContainerLowest),
+                    surfaceContainerLow = Color(g.surfaceContainerLow),
+                    surfaceContainer = Color(g.surfaceContainer),
+                    surfaceContainerHigh = Color(g.surfaceContainerHigh),
+                    surfaceContainerHighest = Color(g.surfaceContainerHighest),
+                    outline = Color(g.outline),
+                    outlineVariant = Color(g.outlineVariant)
+                )
+            } else {
+                lightColorScheme(
+                    primary = Color(g.primary),
+                    onPrimary = Color(g.onPrimary),
+                    primaryContainer = Color(g.primaryContainer),
+                    onPrimaryContainer = Color(g.onPrimaryContainer),
+                    secondary = Color(g.secondary),
+                    onSecondary = Color(g.onSecondary),
+                    secondaryContainer = Color(g.secondaryContainer),
+                    onSecondaryContainer = Color(g.onSecondaryContainer),
+                    tertiary = Color(g.tertiary),
+                    onTertiary = Color(g.onTertiary),
+                    tertiaryContainer = Color(g.tertiaryContainer),
+                    onTertiaryContainer = Color(g.onTertiaryContainer),
+                    background = Color(g.background),
+                    onBackground = Color(g.onBackground),
+                    surface = Color(g.surface),
+                    onSurface = Color(g.onSurface),
+                    surfaceVariant = Color(g.surfaceVariant),
+                    onSurfaceVariant = Color(g.onSurfaceVariant),
+                    surfaceContainerLowest = Color(g.surfaceContainerLowest),
+                    surfaceContainerLow = Color(g.surfaceContainerLow),
+                    surfaceContainer = Color(g.surfaceContainer),
+                    surfaceContainerHigh = Color(g.surfaceContainerHigh),
+                    surfaceContainerHighest = Color(g.surfaceContainerHighest),
+                    outline = Color(g.outline),
+                    outlineVariant = Color(g.outlineVariant)
+                )
+            }
+        }
         useDark -> {
             val primary = Color(colorPalette.primaryDark)
             val container = Color(colorPalette.containerDark)

@@ -1,7 +1,8 @@
 package app.breeze.browser.ui.components
 
-import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -15,32 +16,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.path
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -56,20 +45,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.TextRange
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import app.breeze.browser.R
 import app.breeze.browser.browser.UrlUtils
 import app.breeze.browser.data.FavoriteSite
@@ -95,70 +79,44 @@ private val DEFAULT_TRENDING_SEARCHES = listOf(
 )
 
 /**
- * Full-screen Chrome-style search page displaying live Search Suggestions,
- * Favorite Suggestions, History matches, and Trending Searches.
- * Pressing Back cleanly hides the keyboard and dismisses the overlay so the
- * toolbar never retains a lingering cursor or hidden side icons.
+ * Search page content ONLY (Search Suggestions, Favorite Suggestions, History, Trending Searches).
+ * Rendered inside the Scaffold content area below (or above in BOTTOM toolbar mode) the REAL
+ * browser toolbar search bar so the page transition NEVER moves, replaces, or interferes with
+ * the search bar's independent horizontal stretch animation.
  */
 @Composable
 fun SearchOverlayPage(
     visible: Boolean,
-    initialQuery: String,
+    query: String,
     isIncognito: Boolean,
     selectedEngine: SearchEngine,
-    customSearchName: String = "",
     favorites: List<FavoriteSite>,
     history: List<HistoryItem>,
-    onSelectEngine: (SearchEngine) -> Unit,
+    onFillQuery: (String) -> Unit,
     onSubmitQuery: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
-    onDismiss: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn() + slideInVertically { it / 16 },
-        exit = fadeOut() + slideOutVertically { it / 16 },
+        enter = fadeIn(tween(190, easing = FastOutSlowInEasing)) +
+            slideInVertically(tween(230, easing = FastOutSlowInEasing)) { it / 18 },
+        exit = fadeOut(tween(140, easing = FastOutSlowInEasing)) +
+            slideOutVertically(tween(180, easing = FastOutSlowInEasing)) { it / 18 },
         modifier = modifier
     ) {
         val keyboardController = LocalSoftwareKeyboardController.current
-        val focusRequester = remember { FocusRequester() }
-        var fieldValue by remember(initialQuery) {
-            mutableStateOf(
-                TextFieldValue(
-                    text = initialQuery,
-                    selection = TextRange(0, initialQuery.length)
-                )
-            )
-        }
         var liveSuggestions by remember { mutableStateOf<List<String>>(emptyList()) }
-
-        BackHandler(enabled = visible) {
-            keyboardController?.hide()
-            onDismiss()
-        }
-
-        LaunchedEffect(visible) {
-            if (visible) {
-                delay(60)
-                runCatching { focusRequester.requestFocus() }
-                keyboardController?.show()
-            }
-        }
-
-        val queryText = fieldValue.text.trim()
+        val queryText = query.trim()
 
         // Debounced live search suggestions over HTTPS (fails silently offline)
         LaunchedEffect(queryText, selectedEngine, isIncognito) {
-            if (queryText.length < 2 || queryText.contains("://") || queryText.contains(" ")) {
-                if (queryText.length < 2) {
-                    liveSuggestions = emptyList()
-                    return@LaunchedEffect
-                }
+            if (queryText.length < 2) {
+                liveSuggestions = emptyList()
+                return@LaunchedEffect
             }
             delay(180)
-            val fetched = fetchSearchSuggestions(queryText, selectedEngine)
-            liveSuggestions = fetched
+            liveSuggestions = fetchSearchSuggestions(queryText, selectedEngine)
         }
 
         val filteredFavorites = remember(favorites, queryText) {
@@ -179,142 +137,20 @@ fun SearchOverlayPage(
         }
 
         val showDirectUrlRow = remember(queryText) {
-            queryText.isNotBlank() && (queryText.contains(".") || queryText.startsWith("http://") || queryText.startsWith("https://"))
+            queryText.isNotBlank() && (
+                queryText.contains(".") ||
+                    queryText.startsWith("http://") ||
+                    queryText.startsWith("https://")
+                )
         }
 
         Surface(
             color = MaterialTheme.colorScheme.background,
             modifier = Modifier
                 .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .imePadding()
+                .testTag("search_results_page")
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Top elevated search input pill
-                Surface(
-                    shape = CircleShape,
-                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                    shadowElevation = 4.dp,
-                    border = BorderStroke(
-                        0.75.dp,
-                        MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.65f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp)
-                        .height(50.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(
-                            onClick = {
-                                keyboardController?.hide()
-                                onDismiss()
-                            },
-                            modifier = Modifier.size(42.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                contentDescription = "Close search",
-                                tint = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-
-                        SearchEngineSelectorButton(
-                            selectedEngine = selectedEngine,
-                            customSearchName = customSearchName,
-                            onSelectEngine = onSelectEngine,
-                            compactInPill = true
-                        )
-
-                        Spacer(modifier = Modifier.width(8.dp))
-
-                        Box(
-                            modifier = Modifier.weight(1f),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            BasicTextField(
-                                value = fieldValue,
-                                onValueChange = { fieldValue = it },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    fontSize = 15.5.sp
-                                ),
-                                cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                                keyboardOptions = KeyboardOptions(
-                                    keyboardType = KeyboardType.Uri,
-                                    imeAction = ImeAction.Search
-                                ),
-                                keyboardActions = KeyboardActions(
-                                    onSearch = {
-                                        val q = fieldValue.text.trim()
-                                        if (q.isNotEmpty()) {
-                                            keyboardController?.hide()
-                                            onSubmitQuery(q)
-                                        }
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .focusRequester(focusRequester),
-                                decorationBox = { inner ->
-                                    if (fieldValue.text.isEmpty()) {
-                                        Text(
-                                            text = if (isIncognito) {
-                                                "Search privately with ${selectedEngine.label}"
-                                            } else {
-                                                "Search or type URL"
-                                            },
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            fontSize = 15.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    inner()
-                                }
-                            )
-                        }
-
-                        if (fieldValue.text.isNotEmpty()) {
-                            IconButton(
-                                onClick = { fieldValue = TextFieldValue("") },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Close,
-                                    contentDescription = "Clear search",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        } else {
-                            IconButton(
-                                onClick = {
-                                    val q = fieldValue.text.trim()
-                                    if (q.isNotEmpty()) {
-                                        keyboardController?.hide()
-                                        onSubmitQuery(q)
-                                    }
-                                },
-                                modifier = Modifier.size(40.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Search,
-                                    contentDescription = "Search",
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
                 HorizontalDivider(
                     thickness = 0.5.dp,
                     color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
@@ -322,7 +158,7 @@ fun SearchOverlayPage(
 
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(vertical = 10.dp),
+                    contentPadding = PaddingValues(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     // Direct search / navigate row for current query
@@ -331,14 +167,22 @@ fun SearchOverlayPage(
                             SearchSuggestionRow(
                                 icon = {
                                     Icon(
-                                        imageVector = if (showDirectUrlRow) Icons.AutoMirrored.Rounded.KeyboardArrowRight else Icons.Rounded.Search,
+                                        imageVector = if (showDirectUrlRow) {
+                                            Icons.AutoMirrored.Rounded.KeyboardArrowRight
+                                        } else {
+                                            Icons.Rounded.Search
+                                        },
                                         contentDescription = null,
                                         tint = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.size(20.dp)
                                     )
                                 },
                                 title = queryText,
-                                subtitle = if (showDirectUrlRow) "Open website or search" else "Search with ${selectedEngine.label}",
+                                subtitle = if (showDirectUrlRow) {
+                                    "Open website or search"
+                                } else {
+                                    "Search with ${selectedEngine.label}"
+                                },
                                 onClick = {
                                     keyboardController?.hide()
                                     onSubmitQuery(queryText)
@@ -348,7 +192,7 @@ fun SearchOverlayPage(
                         }
                     }
 
-                    // Live Search Suggestions
+                    // 1. Live Search Suggestions
                     if (liveSuggestions.isNotEmpty()) {
                         item(key = "hdr_suggestions") {
                             SearchSectionHeader("Search Suggestions")
@@ -369,14 +213,12 @@ fun SearchOverlayPage(
                                     keyboardController?.hide()
                                     onSubmitQuery(suggestion)
                                 },
-                                onFill = {
-                                    fieldValue = TextFieldValue(suggestion, TextRange(suggestion.length))
-                                }
+                                onFill = { onFillQuery(suggestion) }
                             )
                         }
                     }
 
-                    // Favorite Suggestions
+                    // 2. Favorite Suggestions
                     if (filteredFavorites.isNotEmpty()) {
                         item(key = "hdr_favorites") {
                             SearchSectionHeader("Favorite Suggestions")
@@ -427,8 +269,8 @@ fun SearchOverlayPage(
                         }
                     }
 
-                    // History
-                    if (filteredHistory.isNotEmpty() && !isIncognito) {
+                    // 3. History of Recents (consistent across tap and swipe entry methods)
+                    if (filteredHistory.isNotEmpty()) {
                         item(key = "hdr_history") {
                             SearchSectionHeader("History")
                         }
@@ -448,39 +290,33 @@ fun SearchOverlayPage(
                                     keyboardController?.hide()
                                     onOpenUrl(item.url)
                                 },
-                                onFill = {
-                                    fieldValue = TextFieldValue(item.url, TextRange(item.url.length))
-                                }
+                                onFill = { onFillQuery(item.url) }
                             )
                         }
                     }
 
-                    // Trending Searches (shown when query is blank or few suggestions)
-                    if (queryText.isBlank() || liveSuggestions.isEmpty()) {
-                        item(key = "hdr_trending") {
-                            SearchSectionHeader("Trending Searches")
-                        }
-                        items(DEFAULT_TRENDING_SEARCHES, key = { "trend_$it" }) { trend ->
-                            SearchSuggestionRow(
-                                icon = {
-                                    Icon(
-                                        imageVector = SearchOverlayIcons.TrendingUp,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                },
-                                title = trend,
-                                subtitle = null,
-                                onClick = {
-                                    keyboardController?.hide()
-                                    onSubmitQuery(trend)
-                                },
-                                onFill = {
-                                    fieldValue = TextFieldValue(trend, TextRange(trend.length))
-                                }
-                            )
-                        }
+                    // 4. Trending Searches (always shown consistently across tap and swipe)
+                    item(key = "hdr_trending") {
+                        SearchSectionHeader("Trending Searches")
+                    }
+                    items(DEFAULT_TRENDING_SEARCHES, key = { "trend_$it" }) { trend ->
+                        SearchSuggestionRow(
+                            icon = {
+                                Icon(
+                                    imageVector = SearchOverlayIcons.TrendingUp,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            },
+                            title = trend,
+                            subtitle = null,
+                            onClick = {
+                                keyboardController?.hide()
+                                onSubmitQuery(trend)
+                            },
+                            onFill = { onFillQuery(trend) }
+                        )
                     }
                 }
             }
@@ -619,4 +455,3 @@ private object SearchOverlayIcons {
         }.build()
     }
 }
-

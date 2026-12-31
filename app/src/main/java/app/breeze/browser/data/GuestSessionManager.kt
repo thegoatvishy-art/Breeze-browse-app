@@ -20,6 +20,9 @@ object GuestSessionManager {
     const val GUEST_PREFS_PREFIX = "breeze_guest_prefs_"
     const val MARKER_FILE_NAME = "session.marker"
 
+    @Volatile
+    private var activeSessionId: String? = null
+
     data class GuestSessionHandle(
         val sessionId: String,
         val directory: File,
@@ -28,6 +31,7 @@ object GuestSessionManager {
 
     fun startSession(filesDir: File): GuestSessionHandle {
         val sessionId = UUID.randomUUID().toString().replace("-", "").take(16)
+        activeSessionId = sessionId
         val dir = File(filesDir, "$GUEST_DIR_PREFIX$sessionId")
         if (!dir.exists()) dir.mkdirs()
         val marker = File(dir, MARKER_FILE_NAME)
@@ -47,11 +51,13 @@ object GuestSessionManager {
 
     fun endSession(filesDir: File, handle: GuestSessionHandle?): Boolean {
         if (handle == null) return true
+        if (activeSessionId == handle.sessionId) activeSessionId = null
         return deleteGuestDirectory(filesDir, handle.directory)
     }
 
     fun endSession(context: Context, handle: GuestSessionHandle?): Boolean {
         if (handle == null) return true
+        if (activeSessionId == handle.sessionId) activeSessionId = null
         val dirDeleted = deleteGuestDirectory(context.filesDir, handle.directory)
         val prefsDeleted = deleteGuestPrefs(context, handle.prefsName)
         runCatching { ProfileWebViewManager.deleteGuestSessionData() }
@@ -84,6 +90,35 @@ object GuestSessionManager {
         return dirsRemoved + prefsRemoved
     }
 
+    /**
+     * Defers abandoned Guest session and Chromium profile cleanup off the main thread during cold
+     * launch so WebView provider initialization never delays the splash icon or first frame.
+     */
+    fun cleanupAbandonedSessionsAsync(context: Context) {
+        val app = context.applicationContext ?: context
+        Thread({
+            val skipId = activeSessionId
+            val filesDir = app.filesDir
+            if (filesDir.isDirectory) {
+                filesDir.listFiles()?.forEach { child ->
+                    if (child.isDirectory &&
+                        child.name.startsWith(GUEST_DIR_PREFIX) &&
+                        (skipId == null || child.name != "$GUEST_DIR_PREFIX$skipId")
+                    ) {
+                        deleteGuestDirectory(filesDir, child)
+                    }
+                }
+            }
+            cleanupAbandonedPrefs(app, skipSessionId = skipId)
+            if (activeSessionId == null) {
+                runCatching { ProfileWebViewManager.deleteGuestSessionData() }
+            }
+        }, "breeze-guest-cleanup").apply {
+            isDaemon = true
+            priority = Thread.MIN_PRIORITY
+        }.start()
+    }
+
     private fun deleteGuestDirectory(filesDir: File, targetDir: File): Boolean {
         return runCatching {
             val canonicalRoot = filesDir.canonicalFile
@@ -105,7 +140,7 @@ object GuestSessionManager {
         }.getOrDefault(false)
     }
 
-    private fun cleanupAbandonedPrefs(context: Context): Int {
+    private fun cleanupAbandonedPrefs(context: Context, skipSessionId: String? = null): Int {
         val sharedPrefsDir = File(context.applicationInfo.dataDir, "shared_prefs")
         if (!sharedPrefsDir.isDirectory) return 0
         val files = sharedPrefsDir.listFiles() ?: return 0
@@ -114,6 +149,9 @@ object GuestSessionManager {
             val name = file.name
             if (name.startsWith(GUEST_PREFS_PREFIX) && name.endsWith(".xml")) {
                 val prefsName = name.removeSuffix(".xml")
+                if (skipSessionId != null && prefsName == "$GUEST_PREFS_PREFIX$skipSessionId") {
+                    continue
+                }
                 if (deleteGuestPrefs(context, prefsName)) removed++
             }
         }

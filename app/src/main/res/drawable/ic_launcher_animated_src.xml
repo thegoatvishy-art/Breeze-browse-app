@@ -20,7 +20,7 @@
             android:name="beam_group"
             android:pivotX="60"
             android:pivotY="60"
-            android:rotation="-90">
+            android:rotation="0">
             <path
                 android:pathData="M34.2,42.8 A31,31 0 0,1 83.2,39.4"
                 android:fillColor="#00000000"

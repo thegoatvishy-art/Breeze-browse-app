@@ -191,6 +191,7 @@ class BrowserStore(private val context: Context) {
                 isIncognito = o.optBoolean("isIncognito", false),
                 desktopMode = o.optBoolean("desktopMode", false),
                 pinned = o.optBoolean("pinned", false),
+                isLocked = o.optBoolean("isLocked", false),
                 groupId = gid,
                 parentTabId = parentId,
                 provenance = prov,
@@ -216,6 +217,7 @@ class BrowserStore(private val context: Context) {
                     .put("isIncognito", t.isIncognito)
                     .put("desktopMode", t.desktopMode)
                     .put("pinned", t.pinned)
+                    .put("isLocked", t.isLocked)
                     .put("groupId", t.groupId ?: JSONObject.NULL)
                     .put("parentTabId", t.parentTabId ?: JSONObject.NULL)
                     .put("provenance", t.provenance.name)
@@ -433,9 +435,17 @@ class BrowserStore(private val context: Context) {
 
     fun loadColorPalette(): MaterialColorPalette {
         val raw = prefs.getString(KEY_COLOR_PALETTE, MaterialColorPalette.LAVENDER.name)
+        if (raw == "VIOLET") return MaterialColorPalette.LAVENDER
         return MaterialColorPalette.entries.firstOrNull { it.name == raw } ?: MaterialColorPalette.LAVENDER
     }
     fun saveColorPalette(palette: MaterialColorPalette) { prefs.edit().putString(KEY_COLOR_PALETTE, palette.name).apply() }
+
+    fun loadCustomAccentSeed(): Long =
+        prefs.getLong(KEY_CUSTOM_ACCENT_SEED, app.breeze.browser.ui.theme.ColorPaletteEngine.DEFAULT_CUSTOM_SEED_ARGB) or (0xFFL shl 24)
+    fun saveCustomAccentSeed(argb: Long) {
+        val opaque = (0xFFL shl 24) or (argb and 0xFFFFFFL)
+        prefs.edit().putLong(KEY_CUSTOM_ACCENT_SEED, opaque).apply()
+    }
 
     fun loadForceDarkWeb(): Boolean = prefs.getBoolean(KEY_FORCE_DARK_WEB, false)
     fun saveForceDarkWeb(enabled: Boolean) { prefs.edit().putBoolean(KEY_FORCE_DARK_WEB, enabled).apply() }
@@ -689,7 +699,7 @@ class BrowserStore(private val context: Context) {
                 savedById[id] = AdBlockSubscriptionSource(
                     id = id,
                     name = name,
-                    enabled = o.optBoolean("enabled", false),
+                    enabled = o.optBoolean("enabled", true),
                     url = o.optString("url", ""),
                     isBuiltIn = o.optBoolean("isBuiltIn", false),
                     regionLabel = o.optString("regionLabel", "Custom"),
@@ -873,6 +883,8 @@ class BrowserStore(private val context: Context) {
                 customSearchUrlTemplate = o.optString("customSearchUrlTemplate", ""),
                 customHomepage = o.optString("customHomepage", ""),
                 defaultIncognito = o.optBoolean("defaultIncognito", false),
+                showClearAllInTabPill = o.optBoolean("showClearAllInTabPill", true),
+                tabPillIconsOnly = o.optBoolean("tabPillIconsOnly", true),
                 systemFontScale = o.optInt("systemFontScale", 100).coerceIn(80, 140),
                 dnsProvider = o.optString("dnsProvider", "System default"),
                 appLockEnabled = o.optBoolean("appLockEnabled", false),
@@ -901,12 +913,29 @@ class BrowserStore(private val context: Context) {
                     }
                 } ?: defaultSearchPillEngines(),
                 longPressToolbarAction = o.optString("longPressToolbarAction", "Tab manager"),
+                toolbarLongPressShortcuts = o.optJSONObject("toolbarLongPressShortcuts")?.let { mapObj ->
+                    val raw = buildMap<String, String> {
+                        val keys = mapObj.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            put(key, mapObj.optString(key, ToolbarQuickShortcut.NONE.id))
+                        }
+                    }
+                    deserializeToolbarLongPressShortcuts(raw)
+                } ?: defaultToolbarLongPressShortcuts(),
                 keyboardShortcuts = shortcuts,
                 webDebuggingEnabled = o.optBoolean("webDebuggingEnabled", false),
                 warnSslErrors = o.optBoolean("warnSslErrors", true),
                 soundSettings = o.optJSONObject("soundSettings")?.let { so ->
+                    val migratedHomeOff = prefs.getBoolean("sound_home_swipe_default_off_v1", false)
+                    val loadedHomeSwipe = if (!migratedHomeOff) {
+                        prefs.edit().putBoolean("sound_home_swipe_default_off_v1", true).apply()
+                        false
+                    } else {
+                        so.optBoolean("homeSwipeSearchSound", false)
+                    }
                     SoundSettingsState(
-                        homeSwipeSearchSound = so.optBoolean("homeSwipeSearchSound", true),
+                        homeSwipeSearchSound = loadedHomeSwipe,
                         downloadCompleteSound = so.optBoolean("downloadCompleteSound", true),
                         downloadStartSound = so.optBoolean("downloadStartSound", true),
                         pageSwipeRefreshSound = so.optBoolean("pageSwipeRefreshSound", true),
@@ -914,7 +943,12 @@ class BrowserStore(private val context: Context) {
                         tabSwipeSound = so.optBoolean("tabSwipeSound", true),
                         tapSound = so.optBoolean("tapSound", false)
                     )
-                } ?: SoundSettingsState()
+                } ?: run {
+                    if (!prefs.getBoolean("sound_home_swipe_default_off_v1", false)) {
+                        prefs.edit().putBoolean("sound_home_swipe_default_off_v1", true).apply()
+                    }
+                    SoundSettingsState()
+                }
             )
         } catch (_: Exception) {
             ExtraSettingsState()
@@ -946,6 +980,8 @@ class BrowserStore(private val context: Context) {
             .put("customSearchUrlTemplate", s.customSearchUrlTemplate)
             .put("customHomepage", s.customHomepage)
             .put("defaultIncognito", s.defaultIncognito)
+            .put("showClearAllInTabPill", s.showClearAllInTabPill)
+            .put("tabPillIconsOnly", s.tabPillIconsOnly)
             .put("systemFontScale", s.systemFontScale)
             .put("dnsProvider", s.dnsProvider)
             .put("appLockEnabled", s.appLockEnabled)
@@ -964,6 +1000,14 @@ class BrowserStore(private val context: Context) {
             .put("searchEnginePillEnabled", s.searchEnginePillEnabled)
             .put("searchEnginePillOrder", org.json.JSONArray(s.searchEnginePillOrder.map { it.name }))
             .put("longPressToolbarAction", s.longPressToolbarAction)
+            .put(
+                "toolbarLongPressShortcuts",
+                JSONObject().apply {
+                    serializeToolbarLongPressShortcuts(s.toolbarLongPressShortcuts).forEach { (k, v) ->
+                        put(k, v)
+                    }
+                }
+            )
             .put("keyboardShortcuts", scObj)
             .put("webDebuggingEnabled", s.webDebuggingEnabled)
             .put("warnSslErrors", s.warnSslErrors)
@@ -1125,6 +1169,7 @@ class BrowserStore(private val context: Context) {
                 .put("dynamicBgTintEnabled", loadDynamicBgTintEnabled())
                 .put("dynamicBgTintIntensity", loadDynamicBgTintIntensity().toDouble())
                 .put("colorPalette", loadColorPalette().name)
+                .put("customAccentSeed", loadCustomAccentSeed())
                 .put("forceDarkWeb", loadForceDarkWeb())
                 .put("httpsOnlyMode", loadHttpsOnlyMode())
                 .put("globalJsEnabled", loadJavaScriptEnabled())
@@ -1152,6 +1197,7 @@ class BrowserStore(private val context: Context) {
                         .put("isIncognito", t.isIncognito)
                         .put("desktopMode", t.desktopMode)
                         .put("pinned", t.pinned)
+                        .put("isLocked", t.isLocked)
                         .put("groupId", t.groupId ?: JSONObject.NULL)
                 )
             }
@@ -1268,7 +1314,8 @@ class BrowserStore(private val context: Context) {
                 if (root.has("useDynamicColor")) editor.putBoolean(KEY_USE_DYNAMIC_COLOR, root.getBoolean("useDynamicColor"))
                 if (root.has("dynamicBgTintEnabled")) editor.putBoolean(KEY_DYNAMIC_BG_TINT_ENABLED, root.getBoolean("dynamicBgTintEnabled"))
                 if (root.has("dynamicBgTintIntensity")) editor.putFloat(KEY_DYNAMIC_BG_TINT_INTENSITY, root.optDouble("dynamicBgTintIntensity", 1.0).toFloat().coerceIn(0f, 1f))
-                root.optString("colorPalette").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_COLOR_PALETTE, it) }
+                root.optString("colorPalette").takeIf { it.isNotBlank() }?.let { editor.putString(KEY_COLOR_PALETTE, if (it == "VIOLET") MaterialColorPalette.LAVENDER.name else it) }
+                if (root.has("customAccentSeed")) editor.putLong(KEY_CUSTOM_ACCENT_SEED, (0xFFL shl 24) or (root.optLong("customAccentSeed") and 0xFFFFFFL))
                 if (root.has("forceDarkWeb")) editor.putBoolean(KEY_FORCE_DARK_WEB, root.getBoolean("forceDarkWeb"))
                 if (root.has("httpsOnlyMode")) editor.putBoolean(KEY_HTTPS_ONLY, root.getBoolean("httpsOnlyMode"))
                 if (root.has("globalJsEnabled")) editor.putBoolean(KEY_JS_ENABLED, root.getBoolean("globalJsEnabled"))
@@ -1329,6 +1376,7 @@ class BrowserStore(private val context: Context) {
                                 isIncognito = o.optBoolean("isIncognito", false),
                                 desktopMode = o.optBoolean("desktopMode", false),
                                 pinned = o.optBoolean("pinned", false),
+                                isLocked = o.optBoolean("isLocked", false),
                                 groupId = gid
                             )
                         )
@@ -1454,6 +1502,7 @@ class BrowserStore(private val context: Context) {
                             desktopSite = if (obj.has("desktop") && !obj.isNull("desktop")) obj.getBoolean("desktop") else null,
                             thirdPartyCookiesAllowed = if (obj.has("cookies3p") && !obj.isNull("cookies3p")) obj.getBoolean("cookies3p") else null,
                             externalAppsAllowed = if (obj.has("extApps") && !obj.isNull("extApps")) obj.getBoolean("extApps") else null,
+                            nightModeEnabled = if (obj.has("nightMode") && !obj.isNull("nightMode")) obj.getBoolean("nightMode") else null,
                             lastVisitedMs = obj.optLong("lastVisitedMs", 0L)
                         )
                     )
@@ -1476,6 +1525,7 @@ class BrowserStore(private val context: Context) {
             if (cfg.desktopSite != null) obj.put("desktop", cfg.desktopSite)
             if (cfg.thirdPartyCookiesAllowed != null) obj.put("cookies3p", cfg.thirdPartyCookiesAllowed)
             if (cfg.externalAppsAllowed != null) obj.put("extApps", cfg.externalAppsAllowed)
+            if (cfg.nightModeEnabled != null) obj.put("nightMode", cfg.nightModeEnabled)
             if (cfg.lastVisitedMs > 0L) obj.put("lastVisitedMs", cfg.lastVisitedMs)
             arr.put(obj)
         }
@@ -1814,18 +1864,21 @@ class BrowserStore(private val context: Context) {
                     }
                 }
             } else HomeCustomizationState().enabledShortcuts
+            val rawHideFavorites = o.optBoolean("hideFavorites", false)
+            val rawFavoritesLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("favoritesLayout") } ?: TileLayoutStyle.ROUND
+            val normalizedFavoritesLayout = if (rawHideFavorites) TileLayoutStyle.HIDDEN else rawFavoritesLayout
             HomeCustomizationState(
                 hideAppIcon = o.optBoolean("hideAppIcon", false),
                 hideAppName = o.optBoolean("hideAppName", false),
                 hideSearchBar = o.optBoolean("hideSearchBar", false),
-                hideFavorites = o.optBoolean("hideFavorites", false),
+                hideFavorites = normalizedFavoritesLayout == TileLayoutStyle.HIDDEN,
                 showDateTime = o.optBoolean("showDateTime", true),
                 showMicIcon = o.optBoolean("showMicIcon", false),
                 showLensIcon = o.optBoolean("showLensIcon", false),
                 enabledShortcuts = shortcuts,
                 shortcutsLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("shortcutsLayout") } ?: TileLayoutStyle.PILL,
                 shortcutsColored = o.optBoolean("shortcutsColored", true),
-                favoritesLayout = TileLayoutStyle.entries.firstOrNull { it.name == o.optString("favoritesLayout") } ?: TileLayoutStyle.ROUND,
+                favoritesLayout = normalizedFavoritesLayout,
                 favoritesColored = o.optBoolean("favoritesColored", false),
                 favoriteIconStyle = FavoriteIconStyle.entries.firstOrNull { it.name == o.optString("favoriteIconStyle") } ?: FavoriteIconStyle.GENERIC_TEXT,
                 showRecentActivity = o.optBoolean("showRecentActivity", false),
@@ -1837,11 +1890,12 @@ class BrowserStore(private val context: Context) {
     fun saveHomeCustomization(s: HomeCustomizationState) {
         val arr = JSONArray()
         s.enabledShortcuts.forEach { arr.put(it.name) }
+        val isFavoritesHidden = s.favoritesLayout == TileLayoutStyle.HIDDEN
         val o = JSONObject()
             .put("hideAppIcon", s.hideAppIcon)
             .put("hideAppName", s.hideAppName)
             .put("hideSearchBar", s.hideSearchBar)
-            .put("hideFavorites", s.hideFavorites)
+            .put("hideFavorites", isFavoritesHidden)
             .put("showDateTime", s.showDateTime)
             .put("showMicIcon", s.showMicIcon)
             .put("showLensIcon", s.showLensIcon)
@@ -1891,20 +1945,38 @@ class BrowserStore(private val context: Context) {
                     }
                 }
             } else emptySet()
+            val ordArr = o.optJSONArray("optionOrder")
+            val optionOrder = if (ordArr != null) {
+                SideWindowOption.normalizeOptionOrder(
+                    buildList {
+                        for (i in 0 until ordArr.length()) {
+                            SideWindowOption.entries.firstOrNull { it.name == ordArr.optString(i) }?.let(::add)
+                        }
+                    }
+                )
+            } else SideWindowOption.entries.toList()
             val scArr = o.optJSONArray("topShortcuts")
-            val shortcuts = if (scArr != null) {
+            var shortcuts = if (scArr != null) {
                 buildList {
                     for (i in 0 until scArr.length()) {
                         SideWindowShortcutId.entries.firstOrNull { it.name == scArr.optString(i) }?.let(::add)
                     }
                 }.take(8)
             } else SideWindowCustomizationState().topShortcuts
+            val hScArr = o.optJSONArray("hiddenShortcuts")
+            val hiddenShortcuts = if (hScArr != null) {
+                buildSet {
+                    for (i in 0 until hScArr.length()) {
+                        SideWindowShortcutId.entries.firstOrNull { it.name == hScArr.optString(i) }?.let(::add)
+                    }
+                }.intersect(shortcuts.toSet())
+            } else emptySet()
             var layout = SideWindowShortcutLayout.entries.firstOrNull { it.name == o.optString("shortcutLayout") }
                 ?: SideWindowShortcutLayout.COLORED
             var heightPct = o.optDouble("windowHeightPercent", 1.0).toFloat().coerceIn(0f, 1f)
             val bottomOffsetPct = o.optDouble("bottomOffsetPercent", 0.0).toFloat().coerceIn(0f, 1f)
+            var migrated = false
             if (!prefs.getBoolean("side_window_defaults_v2", false)) {
-                var migrated = false
                 if (layout == SideWindowShortcutLayout.MATERIAL) {
                     layout = SideWindowShortcutLayout.COLORED
                     migrated = true
@@ -1913,38 +1985,61 @@ class BrowserStore(private val context: Context) {
                     heightPct = 1.0f
                     migrated = true
                 }
-                val loaded = SideWindowCustomizationState(
-                    hiddenOptions = hidden,
-                    topShortcuts = shortcuts,
-                    shortcutLayout = layout,
-                    windowHeightPercent = heightPct,
-                    bottomOffsetPercent = bottomOffsetPct
-                )
                 prefs.edit().putBoolean("side_window_defaults_v2", true).apply()
-                if (migrated) saveSideWindowCustomization(loaded)
-                return loaded
             }
-            SideWindowCustomizationState(
+            val shortcutsColored = if (o.has("shortcutsColored")) {
+                o.optBoolean("shortcutsColored", layout == SideWindowShortcutLayout.COLORED)
+            } else {
+                layout == SideWindowShortcutLayout.COLORED
+            }
+            if (!prefs.getBoolean("side_window_back_shortcut_v3", false)) {
+                if (SideWindowShortcutId.BACK !in shortcuts) {
+                    val mutable = shortcuts.toMutableList()
+                    val fwdIdx = mutable.indexOf(SideWindowShortcutId.FORWARD)
+                    val insertIdx = if (fwdIdx >= 0) fwdIdx else 0
+                    if (mutable.size >= 8) {
+                        mutable.removeAt(mutable.lastIndex)
+                    }
+                    mutable.add(insertIdx, SideWindowShortcutId.BACK)
+                    shortcuts = mutable.take(8)
+                    migrated = true
+                }
+                prefs.edit().putBoolean("side_window_back_shortcut_v3", true).apply()
+            }
+            val loaded = SideWindowCustomizationState(
                 hiddenOptions = hidden,
+                hiddenShortcuts = hiddenShortcuts.intersect(shortcuts.toSet()),
+                optionOrder = optionOrder,
                 topShortcuts = shortcuts,
                 shortcutLayout = layout,
+                shortcutsColored = shortcutsColored,
                 windowHeightPercent = heightPct,
                 bottomOffsetPercent = bottomOffsetPct
             )
+            if (migrated) saveSideWindowCustomization(loaded)
+            loaded
         } catch (_: Exception) { SideWindowCustomizationState() }
     }
 
     fun saveSideWindowCustomization(s: SideWindowCustomizationState) {
         val hArr = JSONArray(); s.hiddenOptions.forEach { hArr.put(it.name) }
-        val scArr = JSONArray(); s.topShortcuts.take(8).forEach { scArr.put(it.name) }
+        val ordArr = JSONArray(); SideWindowOption.normalizeOptionOrder(s.optionOrder).forEach { ordArr.put(it.name) }
+        val normalizedShortcuts = s.topShortcuts.take(8)
+        val scArr = JSONArray(); normalizedShortcuts.forEach { scArr.put(it.name) }
+        val hScArr = JSONArray()
+        s.hiddenShortcuts.intersect(normalizedShortcuts.toSet()).forEach { hScArr.put(it.name) }
         val o = JSONObject()
             .put("hiddenOptions", hArr)
+            .put("hiddenShortcuts", hScArr)
+            .put("optionOrder", ordArr)
             .put("topShortcuts", scArr)
             .put("shortcutLayout", s.shortcutLayout.name)
+            .put("shortcutsColored", s.shortcutsColored)
             .put("windowHeightPercent", s.windowHeightPercent.coerceIn(0f, 1f).toDouble())
             .put("bottomOffsetPercent", s.bottomOffsetPercent.coerceIn(0f, 1f).toDouble())
         prefs.edit()
             .putBoolean("side_window_defaults_v2", true)
+            .putBoolean("side_window_back_shortcut_v3", true)
             .putString(KEY_SIDE_WINDOW_CUSTOM, o.toString())
             .apply()
     }
@@ -1962,7 +2057,8 @@ class BrowserStore(private val context: Context) {
                 showHistoryIcon = o.optBoolean("showHistoryIcon", false),
                 showNewTabIcon = o.optBoolean("showNewTabIcon", false),
                 showReloadIcon = o.optBoolean("showReloadIcon", false),
-                showFavoriteIcon = o.optBoolean("showFavoriteIcon", false)
+                showFavoriteIcon = o.optBoolean("showFavoriteIcon", false),
+                showMediaGrabberIcon = o.optBoolean("showMediaGrabberIcon", true)
             )
         } catch (_: Exception) { ToolbarCustomizationState() }
     }
@@ -1978,6 +2074,7 @@ class BrowserStore(private val context: Context) {
             .put("showNewTabIcon", s.showNewTabIcon)
             .put("showReloadIcon", s.showReloadIcon)
             .put("showFavoriteIcon", s.showFavoriteIcon)
+            .put("showMediaGrabberIcon", s.showMediaGrabberIcon)
         prefs.edit().putString(KEY_TOOLBAR_CUSTOM, o.toString()).apply()
     }
 
@@ -2061,6 +2158,7 @@ class BrowserStore(private val context: Context) {
         const val KEY_DYNAMIC_BG_TINT_ENABLED = "dynamic_bg_tint_enabled"
         const val KEY_DYNAMIC_BG_TINT_INTENSITY = "dynamic_bg_tint_intensity"
         const val KEY_COLOR_PALETTE = "color_palette"
+        const val KEY_CUSTOM_ACCENT_SEED = "custom_accent_seed"
         const val KEY_FORCE_DARK_WEB = "force_dark_web"
         const val KEY_HTTPS_ONLY = "https_only_mode"
         const val KEY_JS_ENABLED = "javascript_enabled"

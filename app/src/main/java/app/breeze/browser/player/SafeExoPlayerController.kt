@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.view.SurfaceView
+import android.view.TextureView
 import androidx.annotation.OptIn
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
@@ -142,6 +143,7 @@ class SafeExoPlayerController(
         Manifest.permission.WAKE_LOCK
     ) == PackageManager.PERMISSION_GRANTED
     private var attachedSurfaceView: SurfaceView? = null
+    private var attachedTextureView: TextureView? = null
 
     val trackSelector: DefaultTrackSelector = DefaultTrackSelector(appContext).apply {
         val normLang = SubtitleEngine.normalizeLanguageTag(preferredSubtitleLanguage)
@@ -215,7 +217,7 @@ class SafeExoPlayerController(
 
         player.repeatMode = if (looping) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
         player.volume = if (mutedByDefault) 0f else 1f
-        player.playbackParameters = PlaybackParameters(initialSpeed.coerceIn(0.5f, 2.5f))
+        player.playbackParameters = PlaybackParameters(initialSpeed.coerceIn(0.5f, 4.0f))
         player.addListener(listener)
 
         CrashDiagnosticsLogger.logPlayerEvent(
@@ -323,6 +325,44 @@ class SafeExoPlayerController(
         }
     }
 
+    fun attachTextureView(textureView: TextureView?) {
+        if (isReleased) return
+        runOnMain {
+            if (isReleased) return@runOnMain
+            if (textureView == null) {
+                attachedTextureView?.let { runCatching { player.clearVideoTextureView(it) } }
+                attachedTextureView = null
+                return@runOnMain
+            }
+            val id = System.identityHashCode(textureView)
+            if (attachedTextureView !== textureView && guard.tryAttachSurface(id)) {
+                attachedSurfaceView?.let { runCatching { player.clearVideoSurfaceView(it) } }
+                attachedSurfaceView = null
+                attachedTextureView = textureView
+                runCatching { player.setVideoTextureView(textureView) }
+                    .onFailure { err ->
+                        CrashDiagnosticsLogger.logError("VideoPlayer", "setVideoTextureView failed", err)
+                    }
+            }
+        }
+    }
+
+    fun detachTextureView(textureView: TextureView) {
+        if (isReleased) return
+        val id = System.identityHashCode(textureView)
+        if (guard.tryDetachSurface(id) || attachedTextureView === textureView) {
+            attachedTextureView = null
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                runCatching { player.clearVideoTextureView(textureView) }
+            } else {
+                mainHandler.postAtFrontOfQueue {
+                    runCatching { player.clearVideoTextureView(textureView) }
+                }
+            }
+            CrashDiagnosticsLogger.logPlayerEvent("exo_texture_detached")
+        }
+    }
+
     fun currentTracksSnapshot(): Tracks {
         if (isReleased) return Tracks.EMPTY
         return runCatching { player.currentTracks }.getOrDefault(Tracks.EMPTY)
@@ -406,6 +446,10 @@ class SafeExoPlayerController(
                 runCatching { player.clearVideoSurfaceView(sv) }
             }
             attachedSurfaceView = null
+            attachedTextureView?.let { tv ->
+                runCatching { player.clearVideoTextureView(tv) }
+            }
+            attachedTextureView = null
             runCatching { player.clearVideoSurface() }
             runCatching { player.removeListener(listener) }
             runCatching { player.stop() }

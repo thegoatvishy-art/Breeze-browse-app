@@ -347,6 +347,40 @@ object BreezeIcons {
         }
     }
 
+    val ReorderHandle: ImageVector by lazy {
+        simpleIcon("BreezeReorderHandle") {
+            path(fill = SolidColor(Color.Black)) {
+                // Top bar
+                moveTo(5f, 6.2f)
+                horizontalLineTo(19f)
+                curveTo(19.55f, 6.2f, 20f, 6.65f, 20f, 7.2f)
+                curveTo(20f, 7.75f, 19.55f, 8.2f, 19f, 8.2f)
+                horizontalLineTo(5f)
+                curveTo(4.45f, 8.2f, 4f, 7.75f, 4f, 7.2f)
+                curveTo(4f, 6.65f, 4.45f, 6.2f, 5f, 6.2f)
+                close()
+                // Middle bar
+                moveTo(5f, 11.0f)
+                horizontalLineTo(19f)
+                curveTo(19.55f, 11.0f, 20f, 11.45f, 20f, 12.0f)
+                curveTo(20f, 12.55f, 19.55f, 13.0f, 19f, 13.0f)
+                horizontalLineTo(5f)
+                curveTo(4.45f, 13.0f, 4f, 12.55f, 4f, 12.0f)
+                curveTo(4f, 11.45f, 4.45f, 11.0f, 5f, 11.0f)
+                close()
+                // Bottom bar
+                moveTo(5f, 15.8f)
+                horizontalLineTo(19f)
+                curveTo(19.55f, 15.8f, 20f, 16.25f, 20f, 16.8f)
+                curveTo(20f, 17.35f, 19.55f, 17.8f, 19f, 17.8f)
+                horizontalLineTo(5f)
+                curveTo(4.45f, 17.8f, 4f, 17.35f, 4f, 16.8f)
+                curveTo(4f, 16.25f, 4.45f, 15.8f, 5f, 15.8f)
+                close()
+            }
+        }
+    }
+
     val Incognito: ImageVector by lazy {
         simpleIcon("BreezeIncognito") {
             path(fill = SolidColor(Color.Black)) {
@@ -501,6 +535,55 @@ object BreezeIcons {
                 lineTo(18f, 9f)
                 lineTo(10f, 17f)
                 close()
+            }
+        }
+    }
+
+    val ShieldOutline: ImageVector by lazy {
+        simpleIcon("BreezeShieldOutline") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 2.5f)
+                lineTo(4.5f, 5.8f)
+                verticalLineTo(11.2f)
+                curveTo(4.5f, 16.05f, 7.7f, 20.55f, 12f, 21.8f)
+                curveTo(16.3f, 20.55f, 19.5f, 16.05f, 19.5f, 11.2f)
+                verticalLineTo(5.8f)
+                close()
+            }
+        }
+    }
+
+    val ShieldSlashOutline: ImageVector by lazy {
+        simpleIcon("BreezeShieldSlashOutline") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(12f, 2.5f)
+                lineTo(4.5f, 5.8f)
+                verticalLineTo(11.2f)
+                curveTo(4.5f, 16.05f, 7.7f, 20.55f, 12f, 21.8f)
+                curveTo(16.3f, 20.55f, 19.5f, 16.05f, 19.5f, 11.2f)
+                verticalLineTo(5.8f)
+                close()
+            }
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round
+            ) {
+                moveTo(7.4f, 8.6f)
+                lineTo(16.6f, 17.0f)
             }
         }
     }
@@ -679,6 +762,43 @@ object BreezeIcons {
         }
     }
 
+    val LockOpen: ImageVector by lazy {
+        simpleIcon("BreezeLockOpen") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(18f, 8f)
+                horizontalLineTo(17f)
+                verticalLineTo(6f)
+                curveTo(17f, 3.24f, 14.76f, 1f, 12f, 1f)
+                reflectiveCurveTo(7f, 3.24f, 7f, 6f)
+                horizontalLineTo(9f)
+                curveTo(9f, 4.34f, 10.34f, 3f, 12f, 3f)
+                reflectiveCurveTo(15f, 4.34f, 15f, 6f)
+                verticalLineTo(8f)
+                horizontalLineTo(6f)
+                curveTo(4.9f, 8f, 4f, 8.9f, 4f, 10f)
+                verticalLineTo(20f)
+                curveTo(4f, 21.1f, 4.9f, 22f, 6f, 22f)
+                horizontalLineTo(18f)
+                curveTo(19.1f, 22f, 20f, 21.1f, 20f, 20f)
+                verticalLineTo(10f)
+                curveTo(20f, 8.9f, 19.1f, 8f, 18f, 8f)
+                close()
+                moveTo(18f, 20f)
+                horizontalLineTo(6f)
+                verticalLineTo(10f)
+                horizontalLineTo(18f)
+                verticalLineTo(20f)
+                close()
+                moveTo(12f, 17f)
+                curveTo(13.1f, 17f, 14f, 16.1f, 14f, 15f)
+                reflectiveCurveTo(13.1f, 13f, 12f, 13f)
+                reflectiveCurveTo(10f, 13.9f, 10f, 15f)
+                reflectiveCurveTo(10.9f, 17f, 12f, 17f)
+                close()
+            }
+        }
+    }
+
     val Lens: ImageVector by lazy {
         simpleIcon("BreezeLens") {
             path(fill = SolidColor(Color.Black)) {
@@ -806,6 +926,70 @@ object BreezeIcons {
         }
     }
 
+    val ThemeBadge: ImageVector by lazy {
+        simpleIcon("BreezeThemeBadge") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(20f, 8.69f)
+                verticalLineTo(4f)
+                horizontalLineTo(15.31f)
+                lineTo(12f, 0.69f)
+                lineTo(8.69f, 4f)
+                horizontalLineTo(4f)
+                verticalLineTo(8.69f)
+                lineTo(0.69f, 12f)
+                lineTo(4f, 15.31f)
+                verticalLineTo(20f)
+                horizontalLineTo(8.69f)
+                lineTo(12f, 23.31f)
+                lineTo(15.31f, 20f)
+                horizontalLineTo(20f)
+                verticalLineTo(15.31f)
+                lineTo(23.31f, 12f)
+                lineTo(20f, 8.69f)
+                close()
+                moveTo(12f, 18f)
+                verticalLineTo(6f)
+                curveTo(15.31f, 6f, 18f, 8.69f, 18f, 12f)
+                reflectiveCurveTo(15.31f, 18f, 12f, 18f)
+                close()
+            }
+        }
+    }
+
+    val DarkModeStars: ImageVector by lazy {
+        simpleIcon("BreezeDarkModeStars") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(11.1f, 3.05f)
+                curveTo(6.5f, 3.5f, 3f, 7.35f, 3f, 12f)
+                curveTo(3f, 16.97f, 7.03f, 21f, 12f, 21f)
+                curveTo(15.65f, 21f, 18.8f, 18.82f, 20.22f, 15.7f)
+                curveTo(19.2f, 16.1f, 18.08f, 16.3f, 16.9f, 16.3f)
+                curveTo(12.2f, 16.3f, 8.4f, 12.5f, 8.4f, 7.8f)
+                curveTo(8.4f, 5.95f, 9.0f, 4.25f, 10.0f, 2.86f)
+                curveTo(10.36f, 2.88f, 10.74f, 2.95f, 11.1f, 3.05f)
+                close()
+                moveTo(18f, 4f)
+                lineTo(18.9f, 6.1f)
+                lineTo(21f, 7f)
+                lineTo(18.9f, 7.9f)
+                lineTo(18f, 10f)
+                lineTo(17.1f, 7.9f)
+                lineTo(15f, 7f)
+                lineTo(17.1f, 6.1f)
+                close()
+                moveTo(14f, 2f)
+                lineTo(14.55f, 3.45f)
+                lineTo(16f, 4f)
+                lineTo(14.55f, 4.55f)
+                lineTo(14f, 6f)
+                lineTo(13.45f, 4.55f)
+                lineTo(12f, 4f)
+                lineTo(13.45f, 3.45f)
+                close()
+            }
+        }
+    }
+
     val TabGroup: ImageVector by lazy {
         simpleIcon("BreezeTabGroup") {
             path(fill = SolidColor(Color.Black)) {
@@ -817,6 +1001,111 @@ object BreezeIcons {
                 curveTo(21.1f, 18f, 22f, 17.1f, 22f, 16f); verticalLineTo(4f)
                 curveTo(22f, 2.9f, 21.1f, 2f, 20f, 2f); close()
                 moveTo(20f, 16f); horizontalLineTo(8f); verticalLineTo(4f); horizontalLineTo(20f); verticalLineTo(16f); close()
+            }
+        }
+    }
+
+    val Undo: ImageVector by lazy {
+        simpleIcon("BreezeUndo") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12.5f, 8f)
+                curveTo(9.85f, 8f, 7.45f, 8.99f, 5.6f, 10.6f)
+                lineTo(2f, 7f)
+                verticalLineTo(16f)
+                horizontalLineTo(11f)
+                lineTo(7.38f, 12.38f)
+                curveTo(8.77f, 11.22f, 10.54f, 10.5f, 12.5f, 10.5f)
+                curveTo(16.04f, 10.5f, 19.05f, 12.81f, 20.1f, 16f)
+                lineTo(22.47f, 15.22f)
+                curveTo(21.08f, 11.03f, 17.15f, 8f, 12.5f, 8f)
+                close()
+            }
+        }
+    }
+
+    val Redo: ImageVector by lazy {
+        simpleIcon("BreezeRedo") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(18.4f, 10.6f)
+                curveTo(16.55f, 8.99f, 14.15f, 8f, 11.5f, 8f)
+                curveTo(6.85f, 8f, 2.92f, 11.03f, 1.54f, 15.22f)
+                lineTo(3.9f, 16f)
+                curveTo(4.95f, 12.81f, 7.95f, 10.5f, 11.5f, 10.5f)
+                curveTo(13.45f, 10.5f, 15.23f, 11.22f, 16.62f, 12.38f)
+                lineTo(13f, 16f)
+                horizontalLineTo(22f)
+                verticalLineTo(7f)
+                lineTo(18.4f, 10.6f)
+                close()
+            }
+        }
+    }
+
+    val Shrink: ImageVector by lazy {
+        simpleIcon("BreezeShrink") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(22f, 3.41f)
+                lineTo(16.71f, 8.7f)
+                lineTo(20f, 12f)
+                horizontalLineTo(12f)
+                verticalLineTo(4f)
+                lineTo(15.29f, 7.29f)
+                lineTo(20.59f, 2f)
+                lineTo(22f, 3.41f)
+                close()
+                moveTo(3.41f, 22f)
+                lineTo(8.7f, 16.71f)
+                lineTo(12f, 20f)
+                verticalLineTo(12f)
+                horizontalLineTo(4f)
+                lineTo(7.29f, 15.29f)
+                lineTo(2f, 20.59f)
+                lineTo(3.41f, 22f)
+                close()
+            }
+        }
+    }
+
+    val Expand: ImageVector by lazy {
+        simpleIcon("BreezeExpand") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(21f, 11f)
+                verticalLineTo(3f)
+                horizontalLineTo(13f)
+                lineTo(16.29f, 6.29f)
+                lineTo(6.29f, 16.29f)
+                lineTo(3f, 13f)
+                verticalLineTo(21f)
+                horizontalLineTo(11f)
+                lineTo(7.71f, 17.71f)
+                lineTo(17.71f, 7.71f)
+                lineTo(21f, 11f)
+                close()
+            }
+        }
+    }
+
+    val Visibility: ImageVector by lazy {
+        simpleIcon("BreezeVisibility") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(12f, 4.5f)
+                curveTo(7f, 4.5f, 2.73f, 7.61f, 1f, 12f)
+                curveTo(2.73f, 16.39f, 7f, 19.5f, 12f, 19.5f)
+                reflectiveCurveTo(21.27f, 16.39f, 23f, 12f)
+                curveTo(21.27f, 7.61f, 17f, 4.5f, 12f, 4.5f)
+                close()
+                moveTo(12f, 17f)
+                curveTo(9.24f, 17f, 7f, 14.76f, 7f, 12f)
+                reflectiveCurveTo(9.24f, 7f, 12f, 7f)
+                reflectiveCurveTo(17f, 9.24f, 17f, 12f)
+                reflectiveCurveTo(14.76f, 17f, 12f, 17f)
+                close()
+                moveTo(12f, 9f)
+                curveTo(10.34f, 9f, 9f, 10.34f, 9f, 12f)
+                reflectiveCurveTo(10.34f, 15f, 12f, 15f)
+                reflectiveCurveTo(15f, 13.66f, 15f, 12f)
+                reflectiveCurveTo(13.66f, 9f, 12f, 9f)
+                close()
             }
         }
     }

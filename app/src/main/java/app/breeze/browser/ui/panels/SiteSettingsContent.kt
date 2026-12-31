@@ -95,7 +95,9 @@ internal fun LazyListScope.siteSettingsItems(
     onResetSiteSettings: (String) -> Unit,
     onOpenSiteUrl: (String) -> Unit,
     onClearBrowsingData: () -> Unit,
-    onEndPrivateSession: () -> Unit
+    onEndPrivateSession: () -> Unit,
+    installedAppsCount: Int = 0,
+    onOpenInstalledApps: () -> Unit = {}
 ) {
     // 1. Site Details sub-screen
     if (selectedSiteHost != null) {
@@ -231,8 +233,18 @@ internal fun LazyListScope.siteSettingsItems(
                     SiteNavRow(
                         title = SiteSettingsSubSection.BEHAVIOR_CLEANUP.title,
                         subtitle = if (sitePolicy.clearOnExit.anySelected) "Clear on Exit active" else "Desktop site & auto-cleanup",
-                        showDivider = false,
+                        showDivider = true,
                         onClick = { onSelectSub(SiteSettingsSubSection.BEHAVIOR_CLEANUP) }
+                    )
+                    SiteNavRow(
+                        title = "Installed web apps",
+                        subtitle = if (installedAppsCount == 0) {
+                            "No web apps installed"
+                        } else {
+                            "$installedAppsCount installed · Icons, permissions & data"
+                        },
+                        showDivider = false,
+                        onClick = onOpenInstalledApps
                     )
                 }
             }

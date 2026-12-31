@@ -20,14 +20,20 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -187,29 +193,33 @@ fun MediaGrabberSheet(
         onDismissRequest = { dismissAnimated(onDismiss) },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val configuration = LocalConfiguration.current
-        val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
         val travelPx = with(density) { 18.dp.toPx() }
         BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = if (isLandscape) 8.dp else 0.dp),
+                .fillMaxSize()
+                .windowInsetsPadding(
+                    WindowInsets.systemBars
+                        .union(WindowInsets.displayCutout)
+                        .union(WindowInsets.ime)
+                )
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
+            val isDesktop = maxWidth >= 600.dp && maxHeight >= 500.dp
+            val isLandscape = maxWidth > maxHeight && !isDesktop
             val maxDialogWidth = if (isLandscape) 380.dp else 440.dp
-            val maxDialogHeight = if (isLandscape) (maxHeight * 0.90f).coerceAtLeast(240.dp) else 640.dp
+            val maxDialogHeight = when {
+                isDesktop -> (maxHeight - 32.dp).coerceIn(280.dp, 640.dp)
+                isLandscape -> (maxHeight - 16.dp).coerceIn(220.dp, 440.dp)
+                else -> (maxHeight - 24.dp).coerceIn(240.dp, 640.dp)
+            }
         Surface(
-            shape = RoundedCornerShape(28.dp),
+            shape = RoundedCornerShape(if (isLandscape) 22.dp else 28.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
             border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
-                .then(
-                    if (isLandscape) {
-                        Modifier.widthIn(max = maxDialogWidth)
-                    } else {
-                        Modifier.fillMaxWidth().widthIn(max = maxDialogWidth)
-                    }
-                )
+                .widthIn(max = maxDialogWidth)
+                .fillMaxWidth()
                 .heightIn(max = maxDialogHeight)
                 .graphicsLayer {
                     val p = animProgress.value

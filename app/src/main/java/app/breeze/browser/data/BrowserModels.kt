@@ -264,6 +264,71 @@ val TOOLBAR_LONG_PRESS_OPTIONS: List<String> = listOf(
     "None"
 )
 
+enum class ToolbarIconId(val id: String, val label: String) {
+    HOME("home", "Homepage"),
+    GRABBER("grabber", "Media grabber"),
+    DOWNLOADS("downloads", "Downloads"),
+    TABS("tabs", "Tabs"),
+    NEW_TAB("new_tab", "New tab"),
+    MENU("menu", "More menu"),
+    SAVE("save", "Save page"),
+    FAVORITE("favorite", "Favorites"),
+    HISTORY("history", "History"),
+    RELOAD("reload", "Reload"),
+    SECURITY("security", "Security"),
+    BACK("back", "Back"),
+    FORWARD("forward", "Forward")
+}
+
+enum class ToolbarQuickShortcut(val id: String, val label: String) {
+    RELOAD_TAB("reload_tab", "Reload Tab"),
+    NEW_INCOGNITO_TAB("new_incognito_tab", "New Incognito Tab"),
+    NEW_TAB("new_tab", "New Tab"),
+    OPEN_SETTINGS("open_settings", "Open Settings"),
+    NIGHT_MODE("night_mode", "Night Mode"),
+    COPY_CURRENT_LINK("copy_current_link", "Copy Current Link"),
+    TRANSLATE_PAGE("translate_page", "Translate Page"),
+    BLOCK_ELEMENTS("block_elements", "Block Elements"),
+    GRABBER("grabber", "Grabber"),
+    NONE("none", "None")
+}
+
+fun defaultToolbarLongPressShortcuts(): Map<ToolbarIconId, ToolbarQuickShortcut> =
+    ToolbarIconId.entries.associateWith { ToolbarQuickShortcut.NONE }
+
+fun resolveToolbarLongPressShortcut(
+    assignments: Map<ToolbarIconId, ToolbarQuickShortcut>,
+    icon: ToolbarIconId
+): ToolbarQuickShortcut = assignments[icon] ?: ToolbarQuickShortcut.NONE
+
+fun assignToolbarLongPressShortcut(
+    assignments: Map<ToolbarIconId, ToolbarQuickShortcut>,
+    icon: ToolbarIconId,
+    shortcut: ToolbarQuickShortcut
+): Map<ToolbarIconId, ToolbarQuickShortcut> {
+    val updated = LinkedHashMap<ToolbarIconId, ToolbarQuickShortcut>(ToolbarIconId.entries.size)
+    ToolbarIconId.entries.forEach { entry ->
+        updated[entry] = if (entry == icon) shortcut else (assignments[entry] ?: ToolbarQuickShortcut.NONE)
+    }
+    return updated
+}
+
+fun serializeToolbarLongPressShortcuts(
+    assignments: Map<ToolbarIconId, ToolbarQuickShortcut>
+): Map<String, String> = buildMap {
+    ToolbarIconId.entries.forEach { icon ->
+        val shortcut = resolveToolbarLongPressShortcut(assignments, icon)
+        put(icon.id, shortcut.id)
+    }
+}
+
+fun deserializeToolbarLongPressShortcuts(
+    raw: Map<String, String>
+): Map<ToolbarIconId, ToolbarQuickShortcut> = ToolbarIconId.entries.associateWith { icon ->
+    val shortcutId = raw[icon.id]
+    ToolbarQuickShortcut.entries.firstOrNull { it.id == shortcutId } ?: ToolbarQuickShortcut.NONE
+}
+
 val TRANSLATE_LANGUAGES: List<Pair<String, String>> = listOf(
     "en" to "English",
     "es" to "Spanish",
@@ -317,11 +382,11 @@ enum class MaterialColorPalette(
     val surfaceLight: Long
 ) {
     LAVENDER("Lavender", 0xFF9EA4E8, 0xFF282A3D, 0xFF1B1B24, 0xFF4B63B8, 0xFFE4E8FA, 0xFFF6F7FD),
-    VIOLET("Violet", 0xFFC5A5FF, 0xFF33264D, 0xFF1A1524, 0xFF6750A4, 0xFFECE3FF, 0xFFFAF6FF),
     OCEAN("Ocean", 0xFF7EC8FF, 0xFF17344A, 0xFF111A24, 0xFF0061A4, 0xFFD6EBFF, 0xFFF3F9FF),
     MINT("Mint", 0xFF6EE0B4, 0xFF14382D, 0xFF111D1A, 0xFF0D6F52, 0xFFD1F3E6, 0xFFF2FBF7),
     PEACH("Peach", 0xFFFFB593, 0xFF3F261C, 0xFF1F1613, 0xFF9E4520, 0xFFFFE4D8, 0xFFFFF7F3),
-    ROSE("Rose", 0xFFFFAED2, 0xFF412134, 0xFF1E141A, 0xFF9C3466, 0xFFFFE0EF, 0xFFFFF5FA)
+    ROSE("Rose", 0xFFFFAED2, 0xFF412134, 0xFF1E141A, 0xFF9C3466, 0xFFFFE0EF, 0xFFFFF5FA),
+    CUSTOM("Custom", 0xFFC5A5FF, 0xFF33264D, 0xFF1A1524, 0xFF6750A4, 0xFFECE3FF, 0xFFFAF6FF)
 }
 
 enum class ActivePanel {
@@ -457,6 +522,8 @@ data class ExtraSettingsState(
     val customSearchUrlTemplate: String = "",
     val customHomepage: String = "",
     val defaultIncognito: Boolean = false,
+    val showClearAllInTabPill: Boolean = true,
+    val tabPillIconsOnly: Boolean = true,
     val systemFontScale: Int = 100,
     val dnsProvider: String = "System default",
     val appLockEnabled: Boolean = false,
@@ -475,6 +542,7 @@ data class ExtraSettingsState(
     val searchEnginePillEnabled: Boolean = true,
     val searchEnginePillOrder: List<SearchEngine> = defaultSearchPillEngines(),
     val longPressToolbarAction: String = "Tab manager",
+    val toolbarLongPressShortcuts: Map<ToolbarIconId, ToolbarQuickShortcut> = defaultToolbarLongPressShortcuts(),
     val keyboardShortcuts: Map<String, String> = defaultKeyboardShortcuts(),
     val webDebuggingEnabled: Boolean = false,
     val warnSslErrors: Boolean = true,
@@ -483,7 +551,7 @@ data class ExtraSettingsState(
 
 @Immutable
 data class SoundSettingsState(
-    val homeSwipeSearchSound: Boolean = true,
+    val homeSwipeSearchSound: Boolean = false,
     val downloadCompleteSound: Boolean = true,
     val downloadStartSound: Boolean = true,
     val pageSwipeRefreshSound: Boolean = true,
@@ -605,6 +673,7 @@ data class BrowserTab(
     val canGoForward: Boolean = false,
     val desktopMode: Boolean = false,
     val pinned: Boolean = false,
+    val isLocked: Boolean = false,
     val groupId: String? = null,
     val parentTabId: Long? = null,
     val provenance: TabProvenance = if (url.isBlank()) TabProvenance.HOME else TabProvenance.USER_ENTERED,
@@ -691,8 +760,19 @@ data class DownloadItem(
     val isActiveTabEntry: Boolean
         get() = !isCompleted && !isScheduled && status != STATUS_CANCELLED
 
+    val displayName: String
+        get() {
+            val cleanBase = fileName.trim().ifBlank { "download" }
+            val cleanExt = fileExt.trim().removePrefix(".").lowercase()
+            return if (cleanExt.isNotBlank() && !cleanBase.lowercase().endsWith(".$cleanExt")) {
+                "$cleanBase.$cleanExt"
+            } else {
+                cleanBase
+            }
+        }
+
     val category: DownloadCategory
-        get() = DownloadCategory.detect(fileName, mimeType)
+        get() = DownloadCategory.detect(displayName, mimeType)
 
     companion object {
         const val STATUS_DOWNLOADING = "Downloading"
@@ -757,6 +837,7 @@ data class SiteConfig(
     val desktopSite: Boolean? = null,
     val thirdPartyCookiesAllowed: Boolean? = null,
     val externalAppsAllowed: Boolean? = null,
+    val nightModeEnabled: Boolean? = null,
     val lastVisitedMs: Long = 0L
 )
 
@@ -766,6 +847,37 @@ data class BlockedElementRule(
     val host: String,
     val cssSelector: String,
     val createdAtMs: Long
+)
+
+enum class SecurityIconStatus {
+    NEUTRAL,
+    SECURE,
+    WARNING,
+    INSECURE
+}
+
+fun resolveSecurityIconStatus(
+    isHome: Boolean,
+    isHttps: Boolean,
+    mixedContentCount: Int,
+    mixedContentBlockedCount: Int,
+    sslWarningCount: Int,
+    isProtectionActive: Boolean
+): SecurityIconStatus = when {
+    isHome -> SecurityIconStatus.NEUTRAL
+    !isHttps || sslWarningCount > 0 -> SecurityIconStatus.INSECURE
+    mixedContentCount > 0 || mixedContentBlockedCount > 0 || !isProtectionActive -> SecurityIconStatus.WARNING
+    else -> SecurityIconStatus.SECURE
+}
+
+@Immutable
+data class PickedElementBox(
+    val selector: String,
+    val tagName: String,
+    val left: Float,
+    val top: Float,
+    val width: Float,
+    val height: Float
 )
 
 @Immutable
@@ -778,8 +890,66 @@ data class ElementPickerState(
     val top: Float = 0f,
     val width: Float = 0f,
     val height: Float = 0f,
-    val isPreviewHidden: Boolean = false
-)
+    val isPreviewHidden: Boolean = false,
+    val selectedElements: List<PickedElementBox> = emptyList(),
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false
+) {
+    val selectedCount: Int
+        get() = if (selectedElements.isNotEmpty()) selectedElements.size else if (selector.isNotBlank()) 1 else 0
+
+    val selectedSelectors: List<String>
+        get() = if (selectedElements.isNotEmpty()) {
+            selectedElements.map { it.selector }.filter { it.isNotBlank() }.distinct()
+        } else if (selector.isNotBlank()) {
+            listOf(selector)
+        } else {
+            emptyList()
+        }
+
+    val displayBoxes: List<PickedElementBox>
+        get() = if (selectedElements.isNotEmpty()) {
+            selectedElements
+        } else if (selector.isNotBlank()) {
+            listOf(PickedElementBox(selector, tagName, left, top, width, height))
+        } else {
+            emptyList()
+        }
+}
+
+fun mergeUniqueBlockedElementRules(
+    existingRules: List<BlockedElementRule>,
+    host: String,
+    selectors: List<String>,
+    nowMs: Long,
+    idProvider: () -> String
+): Pair<List<BlockedElementRule>, Int> {
+    val cleanHost = host.trim().lowercase()
+    if (cleanHost.isEmpty()) return existingRules to 0
+    val existingForHost = existingRules
+        .filter { it.host.equals(cleanHost, ignoreCase = true) }
+        .map { it.cssSelector.trim() }
+        .toMutableSet()
+    val toPrepend = mutableListOf<BlockedElementRule>()
+    selectors.forEach { raw ->
+        val sel = raw.trim()
+        if (sel.isNotEmpty() && existingForHost.add(sel)) {
+            toPrepend.add(
+                BlockedElementRule(
+                    id = idProvider(),
+                    host = cleanHost,
+                    cssSelector = sel,
+                    createdAtMs = nowMs
+                )
+            )
+        }
+    }
+    return if (toPrepend.isEmpty()) {
+        existingRules to 0
+    } else {
+        (toPrepend.asReversed() + existingRules) to toPrepend.size
+    }
+}
 
 enum class TabSwitcherStyle(val label: String, val description: String) {
     CLASSIC("Classic", "Legacy tab grid"),
@@ -888,6 +1058,18 @@ enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
     EXIT("Exit", isToggleOption = false);
 
     companion object {
+        fun normalizeOptionOrder(order: List<SideWindowOption>): List<SideWindowOption> {
+            val seen = LinkedHashSet<SideWindowOption>()
+            order.forEach { seen.add(it) }
+            entries.forEach { seen.add(it) }
+            return seen.toList()
+        }
+
+        fun orderedVisibleOptions(
+            order: List<SideWindowOption>,
+            hiddenOptions: Set<SideWindowOption>
+        ): List<SideWindowOption> = normalizeOptionOrder(order).filter { it !in hiddenOptions }
+
         fun partitionVisibleOptions(
             hiddenOptions: Set<SideWindowOption>
         ): Pair<List<SideWindowOption>, List<SideWindowOption>> {
@@ -898,6 +1080,7 @@ enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
 }
 
 enum class SideWindowShortcutId(val label: String) {
+    BACK("Back"),
     FORWARD("Forward"),
     RELOAD("Reload"),
     BOOKMARK("Bookmark"),
@@ -912,30 +1095,110 @@ enum class SideWindowShortcutId(val label: String) {
     READER("Reader")
 }
 
-enum class SideWindowShortcutLayout(val label: String) {
-    COLORED("Colored Pill"),
-    MATERIAL("Material"),
-    PILL("Pill shape"),
-    SQUIRCLE("Circular squircle")
+enum class SideWindowShortcutLayout(val label: String, val shortLabel: String) {
+    COLORED("Colored Pill", "Pill"),
+    PILL("Pill", "Pill"),
+    SQUARE("Square", "Square"),
+    MATERIAL("Material", "Material"),
+    ROUND("Round", "Round"),
+    SQUIRCLE("Circular Squircle", "Squircle"),
+    NONE("None (no layout)", "None");
+
+    val effectiveShape: SideWindowShortcutLayout
+        get() = if (this == COLORED) PILL else this
+
+    companion object {
+        val selectableShapes: List<SideWindowShortcutLayout> = listOf(
+            PILL,
+            SQUARE,
+            MATERIAL,
+            ROUND,
+            SQUIRCLE,
+            NONE
+        )
+    }
 }
 
 @Immutable
 data class SideWindowCustomizationState(
     val hiddenOptions: Set<SideWindowOption> = emptySet(),
+    val hiddenShortcuts: Set<SideWindowShortcutId> = emptySet(),
+    val optionOrder: List<SideWindowOption> = SideWindowOption.entries.toList(),
     val topShortcuts: List<SideWindowShortcutId> = listOf(
+        SideWindowShortcutId.BACK,
         SideWindowShortcutId.FORWARD,
         SideWindowShortcutId.RELOAD,
         SideWindowShortcutId.BOOKMARK,
         SideWindowShortcutId.DOWNLOAD,
         SideWindowShortcutId.SITE_INFO,
         SideWindowShortcutId.NEW_TAB,
-        SideWindowShortcutId.INCOGNITO,
-        SideWindowShortcutId.HISTORY
+        SideWindowShortcutId.INCOGNITO
     ),
     val shortcutLayout: SideWindowShortcutLayout = SideWindowShortcutLayout.COLORED,
+    val shortcutsColored: Boolean = true,
     val windowHeightPercent: Float = 1.0f,
     val bottomOffsetPercent: Float = 0.0f
-)
+) {
+    val effectiveShortcutShape: SideWindowShortcutLayout
+        get() = shortcutLayout.effectiveShape
+
+    val isShortcutsColored: Boolean
+        get() = shortcutsColored || shortcutLayout == SideWindowShortcutLayout.COLORED
+
+    fun withOptionOrder(newOrder: List<SideWindowOption>): SideWindowCustomizationState {
+        return copy(optionOrder = SideWindowOption.normalizeOptionOrder(newOrder))
+    }
+
+    fun withTopShortcutsOrder(newOrder: List<SideWindowShortcutId>): SideWindowCustomizationState {
+        val seen = LinkedHashSet<SideWindowShortcutId>()
+        newOrder.forEach { seen.add(it) }
+        val normalized = seen.toList().take(8)
+        return copy(
+            topShortcuts = normalized,
+            hiddenShortcuts = hiddenShortcuts.intersect(normalized.toSet())
+        )
+    }
+
+    fun toggleShortcutVisibility(shortcut: SideWindowShortcutId, visible: Boolean): SideWindowCustomizationState {
+        val updatedHidden = if (visible) hiddenShortcuts - shortcut else hiddenShortcuts + shortcut
+        return copy(hiddenShortcuts = updatedHidden)
+    }
+
+    fun orderedVisibleShortcuts(): List<SideWindowShortcutId> {
+        return topShortcuts.filter { it !in hiddenShortcuts }.take(8)
+    }
+
+    fun toggleOptionVisibility(option: SideWindowOption, visible: Boolean): SideWindowCustomizationState {
+        val updatedHidden = if (visible) hiddenOptions - option else hiddenOptions + option
+        return copy(hiddenOptions = updatedHidden)
+    }
+
+    fun withShortcutShape(shape: SideWindowShortcutLayout): SideWindowCustomizationState {
+        val normalizedShape = shape.effectiveShape
+        val keepColored = isShortcutsColored
+        val nextLayout = if (normalizedShape == SideWindowShortcutLayout.PILL && keepColored) {
+            SideWindowShortcutLayout.COLORED
+        } else {
+            normalizedShape
+        }
+        return copy(
+            shortcutLayout = nextLayout,
+            shortcutsColored = keepColored
+        )
+    }
+
+    fun withShortcutsColored(colored: Boolean): SideWindowCustomizationState {
+        val nextLayout = if (!colored && shortcutLayout == SideWindowShortcutLayout.COLORED) {
+            SideWindowShortcutLayout.PILL
+        } else {
+            shortcutLayout
+        }
+        return copy(
+            shortcutsColored = colored,
+            shortcutLayout = nextLayout
+        )
+    }
+}
 
 @Immutable
 data class ToolbarCustomizationState(
@@ -947,7 +1210,8 @@ data class ToolbarCustomizationState(
     val showHistoryIcon: Boolean = false,
     val showNewTabIcon: Boolean = false,
     val showReloadIcon: Boolean = false,
-    val showFavoriteIcon: Boolean = false
+    val showFavoriteIcon: Boolean = false,
+    val showMediaGrabberIcon: Boolean = true
 )
 
 enum class BackupCategory(val label: String, val description: String) {

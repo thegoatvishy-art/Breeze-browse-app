@@ -502,11 +502,11 @@ fun HomePage(
                     scaleY = pageScale
                 },
             contentPadding = if (isLandscape) {
-                PaddingValues(horizontal = 16.dp, vertical = 12.dp)
+                PaddingValues(horizontal = 16.dp, vertical = 6.dp)
             } else {
-                PaddingValues(horizontal = 16.dp, vertical = 20.dp)
+                PaddingValues(horizontal = 16.dp, vertical = 8.dp)
             },
-            verticalArrangement = Arrangement.spacedBy(if (isLandscape) 16.dp else 24.dp)
+            verticalArrangement = Arrangement.spacedBy(if (isLandscape) 12.dp else 14.dp)
         ) {
             // Portrait top bar row: Date & Time (left) and Theme + Customization icons (right)
             if (!isLandscape && (homeCustomization.showDateTime || homeCustomization.showThemeAndEditPill)) {
@@ -583,7 +583,7 @@ fun HomePage(
                         )
                     }
                     if (!homeCustomization.hideSearchBar) {
-                        Spacer(modifier = Modifier.height(20.dp))
+                        Spacer(modifier = Modifier.height(14.dp))
                         HomeSearchBar(
                             selectedEngine = selectedEngine,
                             customSearchName = customSearchName,
@@ -631,7 +631,7 @@ fun HomePage(
             }
 
             // Favorites Sites Grid + "+" Button
-            if (!homeCustomization.hideFavorites && homeCustomization.favoritesLayout != TileLayoutStyle.HIDDEN) {
+            if (homeCustomization.favoritesLayout != TileLayoutStyle.HIDDEN) {
                 item {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     Text(

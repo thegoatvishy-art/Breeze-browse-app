@@ -2,10 +2,14 @@ package app.breeze.browser.data
 
 import android.content.Context
 import android.media.AudioAttributes
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioTrack
-import android.media.ToneGenerator
+import android.media.SoundPool
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.EnumMap
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import kotlin.math.PI
 import kotlin.math.exp
@@ -22,19 +26,31 @@ enum class BreezeSoundEvent {
 }
 
 /**
- * Ultra-lightweight pure-Android synthesized UI sound effects (zero bundled MP3/OGG assets).
- * Plays gentle harmonic chimes on a single daemon thread routed to STREAM_MUSIC so sounds
- * remain audible whenever media volume is enabled.
+ * Low-latency polyphonic UI sound effects powered by Android [SoundPool].
+ * Synthesizes compact PCM WAV clips once into `cacheDir/breeze_sfx/` and preloads
+ * them so rapid taps and swipes play immediately (< 5 ms) without blocking or dropping.
  */
 object BreezeSoundEffects {
 
     private const val SAMPLE_RATE = 44_100
-    private val executor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "breeze-sfx").apply {
+    private const val CACHE_SUBDIR = "breeze_sfx_v2"
+
+    private val initExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "breeze-sfx-init").apply {
             isDaemon = true
-            priority = Thread.MIN_PRIORITY + 2
+            priority = Thread.NORM_PRIORITY
         }
     }
+
+    private val initLock = Any()
+    @Volatile
+    private var initialized = false
+    @Volatile
+    private var soundPool: SoundPool? = null
+    private val sampleIds = EnumMap<BreezeSoundEvent, Int>(BreezeSoundEvent::class.java)
+    private val sampleIdToEvent = ConcurrentHashMap<Int, BreezeSoundEvent>()
+    private val loadedSampleIds = ConcurrentHashMap<Int, Boolean>()
+    private val pendingPlayEvents = ConcurrentHashMap<BreezeSoundEvent, Boolean>()
 
     @Volatile
     var currentSettings: SoundSettingsState = SoundSettingsState()
@@ -51,6 +67,13 @@ object BreezeSoundEffects {
         }
     }
 
+    /** Pre-warms the SoundPool and synthesized clips off the main thread. */
+    fun warmUp(context: Context?) {
+        val appCtx = context?.applicationContext ?: return
+        if (initialized && soundPool != null) return
+        ensureInitializedAsync(appCtx)
+    }
+
     fun play(
         context: Context?,
         event: BreezeSoundEvent,
@@ -62,16 +85,93 @@ object BreezeSoundEffects {
         val musicVolume = runCatching { am.getStreamVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(1)
         if (musicVolume <= 0) return
 
-        executor.execute {
+        val pool = soundPool
+        val sampleId = synchronized(sampleIds) { sampleIds[event] }
+        if (pool != null && sampleId != null && loadedSampleIds[sampleId] == true) {
+            val streamId = runCatching {
+                pool.play(sampleId, 1.0f, 1.0f, if (event == BreezeSoundEvent.TAP) 1 else 2, 0, 1.0f)
+            }.getOrDefault(0)
+            if (streamId != 0) return
+        }
+
+        // Queue play as soon as the clip finishes loading on cold launch.
+        pendingPlayEvents[event] = true
+        ensureInitializedAsync(appCtx)
+    }
+
+    private fun ensureInitializedAsync(appCtx: Context) {
+        synchronized(initLock) {
+            if (initialized && soundPool != null) return
+            initialized = true
+        }
+        initExecutor.execute {
             runCatching {
-                val samples = synthesizeEvent(event)
-                if (!playPcm(samples)) {
-                    playToneFallback(event)
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                val pool = SoundPool.Builder()
+                    .setMaxStreams(8)
+                    .setAudioAttributes(attrs)
+                    .build()
+                pool.setOnLoadCompleteListener { sp, sampleId, status ->
+                    if (status == 0) {
+                        loadedSampleIds[sampleId] = true
+                        val event = sampleIdToEvent[sampleId]
+                        if (event != null && pendingPlayEvents.remove(event) == true && isEnabled(event)) {
+                            runCatching {
+                                sp.play(sampleId, 1.0f, 1.0f, if (event == BreezeSoundEvent.TAP) 1 else 2, 0, 1.0f)
+                            }
+                        }
+                    }
+                }
+
+                val dir = File(appCtx.cacheDir, CACHE_SUBDIR).apply { mkdirs() }
+                soundPool = pool
+
+                for (event in BreezeSoundEvent.entries) {
+                    val wavFile = File(dir, "${event.name.lowercase()}.wav")
+                    if (!wavFile.exists() || wavFile.length() < 44L) {
+                        val pcm = synthesizeEvent(event)
+                        writeWavFile(wavFile, pcm, SAMPLE_RATE)
+                    }
+                    val id = pool.load(wavFile.absolutePath, 1)
+                    if (id > 0) {
+                        synchronized(sampleIds) {
+                            sampleIds[event] = id
+                        }
+                        sampleIdToEvent[id] = event
+                    }
                 }
             }.onFailure { err ->
-                CrashDiagnosticsLogger.logError("SoundEffects", "Playback failed for $event", err)
-                runCatching { playToneFallback(event) }
+                synchronized(initLock) { initialized = false }
+                CrashDiagnosticsLogger.logError("SoundEffects", "SoundPool init failed", err)
             }
+        }
+    }
+
+    private fun writeWavFile(file: File, pcm: ShortArray, sampleRate: Int) {
+        val dataSize = pcm.size * 2
+        val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
+            put("RIFF".toByteArray(Charsets.US_ASCII))
+            putInt(36 + dataSize)
+            put("WAVE".toByteArray(Charsets.US_ASCII))
+            put("fmt ".toByteArray(Charsets.US_ASCII))
+            putInt(16) // PCM chunk size
+            putShort(1) // PCM format
+            putShort(1) // Mono
+            putInt(sampleRate)
+            putInt(sampleRate * 2) // Byte rate
+            putShort(2) // Block align
+            putShort(16) // Bits per sample
+            put("data".toByteArray(Charsets.US_ASCII))
+            putInt(dataSize)
+        }
+        val body = ByteBuffer.allocate(dataSize).order(ByteOrder.LITTLE_ENDIAN)
+        for (sample in pcm) body.putShort(sample)
+        FileOutputStream(file).use { out ->
+            out.write(header.array())
+            out.write(body.array())
         }
     }
 
@@ -81,34 +181,34 @@ object BreezeSoundEffects {
             BreezeSoundEvent.HOME_SWIPE_SEARCH ->
                 // Airy ascending two-note pluck
                 concat(
-                    tone(freqHz = 523.25, durationMs = 70, gain = 0.44, decay = 5.2),
-                    tone(freqHz = 783.99, durationMs = 120, gain = 0.46, decay = 4.6)
+                    tone(freqHz = 523.25, durationMs = 70, gain = 0.55, decay = 5.0),
+                    tone(freqHz = 783.99, durationMs = 120, gain = 0.58, decay = 4.5)
                 )
             BreezeSoundEvent.DOWNLOAD_COMPLETE ->
                 // Bright pleasant triad chime (C5 -> E5 -> G5)
                 concat(
-                    tone(freqHz = 523.25, durationMs = 95, gain = 0.46, decay = 5.0),
-                    tone(freqHz = 659.25, durationMs = 100, gain = 0.48, decay = 4.5),
-                    tone(freqHz = 783.99, durationMs = 190, gain = 0.52, decay = 3.5)
+                    tone(freqHz = 523.25, durationMs = 95, gain = 0.58, decay = 4.8),
+                    tone(freqHz = 659.25, durationMs = 100, gain = 0.60, decay = 4.4),
+                    tone(freqHz = 783.99, durationMs = 190, gain = 0.64, decay = 3.5)
                 )
             BreezeSoundEvent.DOWNLOAD_START ->
                 // Subtle warm downward-then-settled confirmation tone
                 concat(
-                    tone(freqHz = 440.0, durationMs = 65, gain = 0.42, decay = 5.8),
-                    tone(freqHz = 587.33, durationMs = 105, gain = 0.45, decay = 4.8)
+                    tone(freqHz = 440.0, durationMs = 65, gain = 0.54, decay = 5.5),
+                    tone(freqHz = 587.33, durationMs = 105, gain = 0.56, decay = 4.6)
                 )
             BreezeSoundEvent.PAGE_SWIPE_REFRESH ->
                 // Light crisp water-drop sweep
-                sweep(startHz = 420.0, endHz = 780.0, durationMs = 120, gain = 0.40)
+                sweep(startHz = 420.0, endHz = 780.0, durationMs = 120, gain = 0.52)
             BreezeSoundEvent.TAB_CLOSE ->
                 // Soft downward whoosh-pop
-                sweep(startHz = 540.0, endHz = 230.0, durationMs = 105, gain = 0.42)
+                sweep(startHz = 540.0, endHz = 230.0, durationMs = 105, gain = 0.54)
             BreezeSoundEvent.TAB_SWIPE ->
-                // Whisper-short brushed tick
-                sweep(startHz = 360.0, endHz = 520.0, durationMs = 52, gain = 0.38)
+                // Crisp audible brushed swipe tick
+                sweep(startHz = 380.0, endHz = 620.0, durationMs = 64, gain = 0.58)
             BreezeSoundEvent.TAP ->
-                // Clean soft glass click
-                tone(freqHz = 680.0, durationMs = 34, gain = 0.38, decay = 7.5)
+                // Clean, crisp glass tap click
+                tone(freqHz = 760.0, durationMs = 36, gain = 0.56, decay = 6.8)
         }
     }
 
@@ -136,8 +236,8 @@ object BreezeSoundEffects {
             val progress = i.toDouble() / count.coerceAtLeast(1)
             val freq = startHz + (endHz - startHz) * progress
             phase += 2.0 * PI * freq / SAMPLE_RATE
-            val attack = (progress / 0.12).coerceIn(0.0, 1.0)
-            val env = attack * exp(-4.4 * progress)
+            val attack = (progress / 0.10).coerceIn(0.0, 1.0)
+            val env = attack * exp(-4.0 * progress)
             out[i] = (sin(phase) * env * gain * Short.MAX_VALUE).toInt()
                 .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt()).toShort()
         }
@@ -153,98 +253,5 @@ object BreezeSoundEffects {
             offset += p.size
         }
         return result
-    }
-
-    private fun playPcm(samples: ShortArray): Boolean {
-        if (samples.isEmpty()) return false
-        val byteLen = samples.size * 2
-        val minBuf = AudioTrack.getMinBufferSize(
-            SAMPLE_RATE,
-            AudioFormat.CHANNEL_OUT_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        ).takeIf { it > 0 } ?: byteLen
-        val attrs = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_MEDIA)
-            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-            .build()
-        val format = AudioFormat.Builder()
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-            .setSampleRate(SAMPLE_RATE)
-            .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-            .build()
-
-        // Try MODE_STATIC first with exact sample length (avoids trailing silence / OEM truncation).
-        if (playWithMode(attrs, format, samples, byteLen, AudioTrack.MODE_STATIC)) return true
-        // Fall back to MODE_STREAM with >= minBuf if the device rejects small static buffers.
-        return playWithMode(attrs, format, samples, maxOf(byteLen, minBuf), AudioTrack.MODE_STREAM)
-    }
-
-    private fun playWithMode(
-        attrs: AudioAttributes,
-        format: AudioFormat,
-        samples: ShortArray,
-        bufferBytes: Int,
-        mode: Int
-    ): Boolean {
-        val track = runCatching {
-            AudioTrack.Builder()
-                .setAudioAttributes(attrs)
-                .setAudioFormat(format)
-                .setBufferSizeInBytes(bufferBytes)
-                .setTransferMode(mode)
-                .build()
-        }.getOrNull() ?: return false
-
-        if (track.state != AudioTrack.STATE_INITIALIZED) {
-            runCatching { track.release() }
-            return false
-        }
-
-        return try {
-            runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
-            val written = if (mode == AudioTrack.MODE_STATIC) {
-                val n = track.write(samples, 0, samples.size)
-                if (n <= 0) return false
-                track.play()
-                n
-            } else {
-                track.play()
-                track.write(samples, 0, samples.size, AudioTrack.WRITE_BLOCKING)
-            }
-            if (written <= 0) return false
-            val sleepMs = (samples.size * 1000L) / SAMPLE_RATE + 50L
-            Thread.sleep(sleepMs)
-            true
-        } catch (err: Throwable) {
-            CrashDiagnosticsLogger.logError("SoundEffects", "AudioTrack mode=$mode failed", err)
-            false
-        } finally {
-            runCatching { track.stop() }
-            runCatching { track.release() }
-        }
-    }
-
-    private fun playToneFallback(event: BreezeSoundEvent) {
-        val toneType = when (event) {
-            BreezeSoundEvent.DOWNLOAD_COMPLETE -> ToneGenerator.TONE_PROP_ACK
-            BreezeSoundEvent.DOWNLOAD_START -> ToneGenerator.TONE_PROP_BEEP2
-            BreezeSoundEvent.HOME_SWIPE_SEARCH,
-            BreezeSoundEvent.PAGE_SWIPE_REFRESH -> ToneGenerator.TONE_PROP_BEEP
-            BreezeSoundEvent.TAB_CLOSE,
-            BreezeSoundEvent.TAB_SWIPE,
-            BreezeSoundEvent.TAP -> ToneGenerator.TONE_SUP_PIP
-        }
-        val durationMs = when (event) {
-            BreezeSoundEvent.DOWNLOAD_COMPLETE -> 160
-            BreezeSoundEvent.TAP -> 35
-            else -> 75
-        }
-        val gen = runCatching { ToneGenerator(AudioManager.STREAM_MUSIC, 45) }.getOrNull() ?: return
-        try {
-            gen.startTone(toneType, durationMs)
-            Thread.sleep(durationMs + 30L)
-        } finally {
-            runCatching { gen.release() }
-        }
     }
 }

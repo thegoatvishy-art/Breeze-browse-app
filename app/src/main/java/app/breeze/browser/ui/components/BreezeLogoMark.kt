@@ -49,7 +49,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 private val BreezeEmerald = Color(0xFF34D399)
@@ -229,8 +228,9 @@ private fun buildBreezeWavePath(): Path = Path().apply {
 }
 
 /**
- * Brief, polished animated launch intro overlay showing the sweeping Breeze mark on cold start.
- * Auto-dismisses in ~1.2s and can be skipped instantly by tapping anywhere.
+ * Animated launch intro overlay for pre-Android 12 devices that lack system animated splash icons.
+ * Starts every animation track on frame 1 with no dead pre-start delay or post-finish pause while
+ * preserving the original smooth animation durations. Can be skipped immediately by tapping anywhere.
  */
 @Composable
 fun BreezeLaunchSplashOverlay(
@@ -248,20 +248,17 @@ fun BreezeLaunchSplashOverlay(
             logoScale.animateTo(1f, tween(durationMillis = 420, easing = FastOutSlowInEasing))
         }
         val enterWave = launch {
-            delay(80L)
             waveProgress.animateTo(1f, tween(durationMillis = 460, easing = FastOutSlowInEasing))
         }
         val beamSweep = launch {
             ringBeamAngle.animateTo(210f, tween(durationMillis = 1050, easing = BeamEasing))
         }
         val enterText = launch {
-            delay(200L)
             wordmarkAlpha.animateTo(1f, tween(durationMillis = 320, easing = LinearEasing))
         }
         enterScale.join()
         enterWave.join()
         enterText.join()
-        delay(260L)
         launch {
             logoScale.animateTo(1.06f, tween(durationMillis = 260, easing = FastOutSlowInEasing))
         }

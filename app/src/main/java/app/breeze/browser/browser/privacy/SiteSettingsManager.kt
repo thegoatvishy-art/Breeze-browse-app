@@ -137,6 +137,37 @@ object SiteSettingsManager {
         }
     }
 
+    fun loadOriginStorageUsage(
+        host: String,
+        profileId: String,
+        isIncognito: Boolean = false,
+        onReady: (hasOrigin: Boolean, usageBytes: Long) -> Unit
+    ) {
+        val norm = SiteSecurityValidator.normalizeAndValidateHost(host)
+        if (norm.isEmpty()) {
+            mainHandler.post { onReady(false, 0L) }
+            return
+        }
+        try {
+            val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = isIncognito)
+            storage.getOrigins { origins ->
+                var hasOrigin = false
+                var totalBytes = 0L
+                origins?.values?.forEach { raw ->
+                    val origin = raw as? WebStorage.Origin ?: return@forEach
+                    val h = SiteSecurityValidator.normalizeAndValidateHost(origin.origin.orEmpty())
+                    if (h == norm) {
+                        hasOrigin = true
+                        totalBytes += origin.usage.coerceAtLeast(0L)
+                    }
+                }
+                mainHandler.post { onReady(hasOrigin, totalBytes) }
+            }
+        } catch (_: Throwable) {
+            mainHandler.post { onReady(false, 0L) }
+        }
+    }
+
     /**
      * Deletes WebStorage origin data for [host] and expires visible cookies on best-effort basis.
      * Never claims guaranteed deletion of HttpOnly or partitioned third-party cookies.
@@ -144,6 +175,7 @@ object SiteSettingsManager {
     fun clearSiteData(
         host: String,
         profileId: String,
+        isIncognito: Boolean = false,
         onComplete: (message: String) -> Unit
     ) {
         val norm = SiteSecurityValidator.normalizeAndValidateHost(host)
@@ -152,7 +184,7 @@ object SiteSettingsManager {
             return
         }
         try {
-            val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = false)
+            val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = isIncognito)
             storage.deleteOrigin("https://$norm")
             storage.deleteOrigin("http://$norm")
             storage.deleteOrigin("https://www.$norm")
@@ -160,7 +192,7 @@ object SiteSettingsManager {
         } catch (_: Throwable) {
             // Best-effort OEM WebView fallback
         }
-        val expiredCount = expireVisibleCookiesBestEffort(norm, profileId)
+        val expiredCount = expireVisibleCookiesBestEffort(norm, profileId, isIncognito = isIncognito)
         val msg = if (expiredCount > 0) {
             "Cleared storage & expired $expiredCount visible cookie${if (expiredCount == 1) "" else "s"} for $norm"
         } else {
@@ -172,6 +204,7 @@ object SiteSettingsManager {
     fun deleteCookiesBestEffort(
         host: String,
         profileId: String,
+        isIncognito: Boolean = false,
         onComplete: (message: String) -> Unit
     ) {
         val norm = SiteSecurityValidator.normalizeAndValidateHost(host)
@@ -179,7 +212,7 @@ object SiteSettingsManager {
             onComplete("Invalid site domain")
             return
         }
-        val expiredCount = expireVisibleCookiesBestEffort(norm, profileId)
+        val expiredCount = expireVisibleCookiesBestEffort(norm, profileId, isIncognito = isIncognito)
         val msg = if (expiredCount > 0) {
             "Expired $expiredCount visible cookie${if (expiredCount == 1) "" else "s"} for $norm"
         } else {
@@ -188,8 +221,12 @@ object SiteSettingsManager {
         mainHandler.post { onComplete(msg) }
     }
 
-    private fun expireVisibleCookiesBestEffort(normHost: String, profileId: String): Int {
-        val cm = ProfileWebViewManager.cookieManagerFor(profileId, isIncognito = false)
+    private fun expireVisibleCookiesBestEffort(
+        normHost: String,
+        profileId: String,
+        isIncognito: Boolean = false
+    ): Int {
+        val cm = ProfileWebViewManager.cookieManagerFor(profileId, isIncognito = isIncognito)
         val targets = listOf("https://$normHost", "http://$normHost", "https://www.$normHost", "http://www.$normHost")
         var expired = 0
         val seenNames = HashSet<String>()

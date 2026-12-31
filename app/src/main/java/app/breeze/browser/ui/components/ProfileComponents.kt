@@ -32,6 +32,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
@@ -445,7 +446,10 @@ fun ProfileEditorDialog(
 
     Dialog(
         onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         androidx.compose.foundation.layout.BoxWithConstraints(
             modifier = Modifier
@@ -453,117 +457,102 @@ fun ProfileEditorDialog(
                 .windowInsetsPadding(
                     androidx.compose.foundation.layout.WindowInsets.systemBars
                         .union(androidx.compose.foundation.layout.WindowInsets.displayCutout)
-                ),
+                        .union(androidx.compose.foundation.layout.WindowInsets.ime)
+                )
+                .padding(horizontal = 16.dp, vertical = 10.dp),
             contentAlignment = Alignment.Center
         ) {
-            val isLandscape = maxWidth > maxHeight
-            val dialogModifier = if (isLandscape) {
-                Modifier
-                    .widthIn(max = 380.dp)
+            val isDesktop = maxWidth >= 600.dp && maxHeight >= 520.dp
+            val isLandscape = maxWidth > maxHeight && !isDesktop
+            val dialogModifier = when {
+                isDesktop -> Modifier
+                    .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 12.dp)
-                    .heightIn(max = (maxHeight - 24.dp).coerceAtLeast(220.dp))
-            } else {
-                Modifier
+                    .heightIn(max = (maxHeight - 8.dp).coerceIn(260.dp, 620.dp))
+                isLandscape -> Modifier
+                    .widthIn(max = 600.dp)
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 24.dp)
-                    .heightIn(max = 680.dp)
+                    .heightIn(max = (maxHeight - 8.dp).coerceAtLeast(220.dp))
+                else -> Modifier
+                    .widthIn(max = 400.dp)
+                    .fillMaxWidth()
+                    .heightIn(max = (maxHeight - 12.dp).coerceIn(240.dp, 640.dp))
             }
-            Surface(
-                shape = RoundedCornerShape(if (isLandscape) 24.dp else 28.dp),
-                color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                modifier = dialogModifier
-            ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                // Header
-                Row(
+            val activePreset = PROFILE_WALLPAPER_PRESETS.firstOrNull { it.id == wallpaperPreset }
+
+            val previewCard: @Composable () -> Unit = {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(start = 20.dp, end = 8.dp, top = 14.dp, bottom = 6.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .height(if (isLandscape) 66.dp else 88.dp)
+                        .clip(RoundedCornerShape(if (isLandscape) 14.dp else 18.dp))
+                        .background(
+                            when {
+                                activePreset != null && activePreset.colors.size >= 2 ->
+                                    Brush.linearGradient(activePreset.colors.map { Color(it) })
+                                else ->
+                                    Brush.linearGradient(
+                                        listOf(
+                                            MaterialTheme.colorScheme.surfaceContainerHighest,
+                                            MaterialTheme.colorScheme.surfaceContainer
+                                        )
+                                    )
+                            }
+                        ),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = if (isNew) "Create profile" else "Edit profile",
-                        style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.SemiBold)
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Rounded.Close, contentDescription = "Close")
+                    previewBgBitmap?.let { bgBmp ->
+                        Image(
+                            bitmap = bgBmp.asImageBitmap(),
+                            contentDescription = "Wallpaper preview",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .background(Color.Black.copy(alpha = 0.25f))
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(if (isLandscape) 10.dp else 14.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .border(2.dp, Color(accentHex), CircleShape)
+                                .padding(2.dp)
+                        ) {
+                            ProfileAvatarBadge(
+                                profile = previewProfile,
+                                size = if (isLandscape) 40.dp else 50.dp,
+                                showLockBadge = true
+                            )
+                        }
+                        Column {
+                            Text(
+                                text = previewProfile.label,
+                                style = (if (isLandscape) MaterialTheme.typography.titleSmall else MaterialTheme.typography.titleMedium)
+                                    .copy(fontWeight = FontWeight.Bold),
+                                color = if (previewBgBitmap != null || (activePreset != null && activePreset.colors.isNotEmpty()))
+                                    Color.White else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = if (isLocked) "PIN / Fingerprint locked" else "Isolated cookies, tabs & settings",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (previewBgBitmap != null || (activePreset != null && activePreset.colors.isNotEmpty()))
+                                    Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
+            }
 
-                Column(
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 20.dp, vertical = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    // Live DP + Wallpaper preview card
-                    val activePreset = PROFILE_WALLPAPER_PRESETS.firstOrNull { it.id == wallpaperPreset }
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(104.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(
-                                when {
-                                    activePreset != null && activePreset.colors.size >= 2 ->
-                                        Brush.linearGradient(activePreset.colors.map { Color(it) })
-                                    else ->
-                                        Brush.linearGradient(
-                                            listOf(
-                                                MaterialTheme.colorScheme.surfaceContainerHighest,
-                                                MaterialTheme.colorScheme.surfaceContainer
-                                            )
-                                        )
-                                }
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        previewBgBitmap?.let { bgBmp ->
-                            Image(
-                                bitmap = bgBmp.asImageBitmap(),
-                                contentDescription = "Wallpaper preview",
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .background(Color.Black.copy(alpha = 0.25f))
-                            )
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(14.dp),
-                            modifier = Modifier.padding(horizontal = 16.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .border(2.dp, Color(accentHex), CircleShape)
-                                    .padding(2.dp)
-                            ) {
-                                ProfileAvatarBadge(profile = previewProfile, size = 56.dp, showLockBadge = true)
-                            }
-                            Column {
-                                Text(
-                                    text = previewProfile.label,
-                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                    color = if (previewBgBitmap != null || (activePreset != null && activePreset.colors.isNotEmpty()))
-                                        Color.White else MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = if (isLocked) "PIN / Fingerprint locked" else "Isolated cookies, tabs & settings",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (previewBgBitmap != null || (activePreset != null && activePreset.colors.isNotEmpty()))
-                                        Color.White.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        }
-                    }
-
-                    // Name & Description
+            val nameAndDescFields: @Composable () -> Unit = {
+                Column(verticalArrangement = Arrangement.spacedBy(if (isLandscape) 6.dp else 10.dp)) {
                     OutlinedTextField(
                         value = label,
                         onValueChange = { label = it.take(28) },
@@ -579,204 +568,281 @@ fun ProfileEditorDialog(
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
+                }
+            }
 
-                    // DP Picker: Custom Photo + 10 Default Avatars
-                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Profile DP (10 default avatars)",
-                                style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
-                            )
-                            TextButton(
-                                onClick = { launchDpImagePicker() }
-                            ) {
-                                Text("Choose photo")
-                            }
-                        }
-                        mediaError?.let { errText ->
-                            Text(
-                                text = errText,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.error
-                            )
-                        }
-
-                        // 10 Avatars in 2 rows of 5
-                        DEFAULT_PROFILE_AVATARS.chunked(5).forEach { rowAvatars ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                rowAvatars.forEach { option ->
-                                    val selected = customDpPath.isBlank() && avatarId == option.id
-                                    val resId = profileAvatarDrawableRes(option.id)
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .clickable {
-                                                customDpPath = ""
-                                                avatarId = option.id
-                                            }
-                                            .padding(vertical = 4.dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier
-                                                .size(46.dp)
-                                                .clip(CircleShape)
-                                                .then(
-                                                    if (selected) Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
-                                                    else Modifier
-                                                )
-                                                .padding(if (selected) 3.dp else 0.dp)
-                                        ) {
-                                            if (resId != null) {
-                                                Image(
-                                                    painter = painterResource(resId),
-                                                    contentDescription = option.label,
-                                                    contentScale = ContentScale.Crop,
-                                                    modifier = Modifier
-                                                        .fillMaxSize()
-                                                        .clip(CircleShape)
-                                                )
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(2.dp))
-                                        Text(
-                                            text = option.label,
-                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                                            color = if (selected) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            textAlign = TextAlign.Center
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (customDpPath.isNotBlank()) {
-                            TextButton(
-                                onClick = { customDpPath = "" },
-                                modifier = Modifier.align(Alignment.End)
-                            ) {
-                                Text("Remove custom photo")
-                            }
-                        }
-                    }
-
-                    // Accent color
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val avatarPickerSection: @Composable () -> Unit = {
+                Column(verticalArrangement = Arrangement.spacedBy(if (isLandscape) 4.dp else 8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         Text(
-                            text = "Accent color",
+                            text = if (isLandscape) "Avatar" else "Profile DP (10 default avatars)",
                             style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
                         )
+                        TextButton(
+                            onClick = { launchDpImagePicker() }
+                        ) {
+                            Text("Choose photo")
+                        }
+                    }
+                    mediaError?.let { errText ->
+                        Text(
+                            text = errText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    DEFAULT_PROFILE_AVATARS.chunked(5).forEach { rowAvatars ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            PROFILE_ACCENT_COLORS.forEach { hex ->
-                                val selected = accentHex == hex
-                                Box(
+                            rowAvatars.forEach { option ->
+                                val selected = customDpPath.isBlank() && avatarId == option.id
+                                val resId = profileAvatarDrawableRes(option.id)
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
                                     modifier = Modifier
-                                        .size(34.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(hex))
-                                        .clickable { accentHex = hex },
-                                    contentAlignment = Alignment.Center
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .clickable {
+                                            customDpPath = ""
+                                            avatarId = option.id
+                                        }
+                                        .padding(vertical = if (isLandscape) 2.dp else 3.dp)
                                 ) {
-                                    if (selected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Selected",
-                                            tint = Color.White,
-                                            modifier = Modifier.size(18.dp)
-                                        )
+                                    Box(
+                                        modifier = Modifier
+                                            .size(if (isLandscape) 34.dp else 44.dp)
+                                            .clip(CircleShape)
+                                            .then(
+                                                if (selected) Modifier.border(2.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                                                else Modifier
+                                            )
+                                            .padding(if (selected) 2.dp else 0.dp)
+                                    ) {
+                                        if (resId != null) {
+                                            Image(
+                                                painter = painterResource(resId),
+                                                contentDescription = option.label,
+                                                contentScale = ContentScale.Crop,
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .clip(CircleShape)
+                                            )
+                                        }
                                     }
-                                }
-                            }
-                        }
-                    }
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-
-                    // Lock Profile toggle
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                            Text(
-                                text = "Lock profile",
-                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
-                            )
-                            Text(
-                                text = "Require phone PIN or fingerprint when switching to this profile",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = isLocked,
-                            onCheckedChange = { enable ->
-                                if (enable && !ProfileAuthHelper.isDeviceSecure(context)) {
-                                    onNotify("Set a phone PIN, pattern, or fingerprint in system Settings first.")
-                                } else {
-                                    isLocked = enable
-                                }
-                            }
-                        )
-                    }
-                }
-
-                // Bottom actions
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 20.dp, vertical = 14.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (!isNew && canDelete && onDelete != null) {
-                        TextButton(
-                            onClick = { showDeleteConfirm = true },
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                        ) {
-                            Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Delete")
-                        }
-                    } else {
-                        Spacer(modifier = Modifier.width(8.dp))
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        TextButton(onClick = onDismiss) { Text("Cancel") }
-                        Button(
-                            onClick = {
-                                val trimmed = label.trim()
-                                if (trimmed.isEmpty()) {
-                                    onNotify("Please enter a profile name")
-                                } else {
-                                    onSave(
-                                        previewProfile.copy(
-                                            label = trimmed,
-                                            badge = trimmed.take(1).uppercase()
-                                        )
+                                    Spacer(modifier = Modifier.height(1.dp))
+                                    Text(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontSize = if (isLandscape) 9.sp else 10.sp),
+                                        color = if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        textAlign = TextAlign.Center
                                     )
-                                    onDismiss()
                                 }
                             }
+                        }
+                    }
+                    if (customDpPath.isNotBlank()) {
+                        TextButton(
+                            onClick = { customDpPath = "" },
+                            modifier = Modifier.align(Alignment.End)
                         ) {
-                            Text(if (isNew) "Create" else "Save")
+                            Text("Remove custom photo")
                         }
                     }
                 }
             }
+
+            val accentColorSection: @Composable () -> Unit = {
+                Column(verticalArrangement = Arrangement.spacedBy(if (isLandscape) 6.dp else 8.dp)) {
+                    Text(
+                        text = "Accent color",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold)
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        PROFILE_ACCENT_COLORS.forEach { hex ->
+                            val selected = accentHex == hex
+                            Box(
+                                modifier = Modifier
+                                    .size(if (isLandscape) 26.dp else 32.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(hex))
+                                    .clickable { accentHex = hex },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (selected) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Check,
+                                        contentDescription = "Selected",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(if (isLandscape) 14.dp else 18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            val lockProfileRow: @Composable () -> Unit = {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 10.dp)) {
+                        Text(
+                            text = "Lock profile",
+                            style = (if (isLandscape) MaterialTheme.typography.bodyMedium else MaterialTheme.typography.bodyLarge)
+                                .copy(fontWeight = FontWeight.Medium)
+                        )
+                        Text(
+                            text = if (isLandscape) "Require PIN or fingerprint" else "Require phone PIN or fingerprint when switching to this profile",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = if (isLandscape) 1 else 2
+                        )
+                    }
+                    Switch(
+                        checked = isLocked,
+                        onCheckedChange = { enable ->
+                            if (enable && !ProfileAuthHelper.isDeviceSecure(context)) {
+                                onNotify("Set a phone PIN, pattern, or fingerprint in system Settings first.")
+                            } else {
+                                isLocked = enable
+                            }
+                        }
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(if (isLandscape) 22.dp else 26.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                modifier = dialogModifier
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    // Header
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                start = if (isLandscape) 16.dp else 20.dp,
+                                end = 6.dp,
+                                top = if (isLandscape) 8.dp else 12.dp,
+                                bottom = if (isLandscape) 2.dp else 4.dp
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = if (isNew) "Create profile" else "Edit profile",
+                            style = (if (isLandscape) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleLarge)
+                                .copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        IconButton(onClick = onDismiss) {
+                            Icon(Icons.Rounded.Close, contentDescription = "Close")
+                        }
+                    }
+
+                    if (isLandscape) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(16.dp),
+                            verticalAlignment = Alignment.Top
+                        ) {
+                            Column(
+                                modifier = Modifier.weight(0.95f),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                previewCard()
+                                nameAndDescFields()
+                                lockProfileRow()
+                            }
+                            Column(
+                                modifier = Modifier.weight(1.05f),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                avatarPickerSection()
+                                accentColorSection()
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f, fill = false)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 20.dp, vertical = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            previewCard()
+                            nameAndDescFields()
+                            avatarPickerSection()
+                            accentColorSection()
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                            lockProfileRow()
+                        }
+                    }
+
+                    // Bottom actions
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(
+                                horizontal = if (isLandscape) 16.dp else 20.dp,
+                                vertical = if (isLandscape) 6.dp else 12.dp
+                            ),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (!isNew && canDelete && onDelete != null) {
+                            TextButton(
+                                onClick = { showDeleteConfirm = true },
+                                colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Delete")
+                            }
+                        } else {
+                            Spacer(modifier = Modifier.width(8.dp))
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = onDismiss) { Text("Cancel") }
+                            Button(
+                                onClick = {
+                                    val trimmed = label.trim()
+                                    if (trimmed.isEmpty()) {
+                                        onNotify("Please enter a profile name")
+                                    } else {
+                                        onSave(
+                                            previewProfile.copy(
+                                                label = trimmed,
+                                                badge = trimmed.take(1).uppercase()
+                                            )
+                                        )
+                                        onDismiss()
+                                    }
+                                }
+                            ) {
+                                Text(if (isNew) "Create" else "Save")
+                            }
+                        }
+                    }
+                }
         }
         }
     }

@@ -10,12 +10,19 @@ import android.net.Uri
 import android.os.Build
 import android.os.PersistableBundle
 import android.widget.Toast
+import androidx.activity.BackEventCompat
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.PredictiveBackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -25,6 +32,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -45,14 +53,19 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -100,6 +113,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -109,10 +123,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
@@ -127,7 +144,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import app.breeze.browser.ui.theme.ColorPaletteEngine
+import app.breeze.browser.ui.theme.CustomPalettePickerDialog
 import app.breeze.browser.R
 import app.breeze.browser.browser.AdBlocker
 import app.breeze.browser.browser.adblock.AdBlockCustomConfig
@@ -181,21 +201,40 @@ import app.breeze.browser.data.TabSwitcherStyle
 import app.breeze.browser.ui.components.ProfileAuthHelper
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
-import app.breeze.browser.data.TOOLBAR_LONG_PRESS_OPTIONS
+import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.zIndex
 import app.breeze.browser.data.TRANSLATE_LANGUAGES
 import app.breeze.browser.data.ThemeMode
 import app.breeze.browser.data.TileLayoutStyle
 import app.breeze.browser.data.ToolbarCustomizationState
+import app.breeze.browser.data.ToolbarIconId
+import app.breeze.browser.data.ToolbarQuickShortcut
 import app.breeze.browser.data.ToolbarStyle
 import app.breeze.browser.data.UserAgentMode
 import app.breeze.browser.data.UserScriptEntry
+import app.breeze.browser.data.assignToolbarLongPressShortcut
 import app.breeze.browser.data.defaultKeyboardShortcuts
+import app.breeze.browser.data.defaultToolbarLongPressShortcuts
+import app.breeze.browser.data.resolveToolbarLongPressShortcut
 import app.breeze.browser.ui.components.AnalogClockTimeDialog
 import app.breeze.browser.ui.components.BreezeIcons
 import app.breeze.browser.browser.ProfileWebViewManager
 import app.breeze.browser.ui.components.ProfileAvatarBadge
+import app.breeze.browser.ui.components.ReorderableItemContainer
 import app.breeze.browser.ui.components.SearchEngineIcon
+import app.breeze.browser.ui.components.ToolbarIconPreviewGlyph
+import app.breeze.browser.ui.components.ToolbarQuickShortcutIcon
 import app.breeze.browser.ui.components.formatTime12h
+import app.breeze.browser.ui.components.rememberReorderableSectionState
+import app.breeze.browser.ui.components.reorderableListContainer
 
 /**
  * Exact 14-item Settings structure with a bottom floating pill-style search bar
@@ -211,6 +250,8 @@ fun SettingsPanel(
     scrollToGrabber: Boolean = false,
     scrollToVideoPlayer: Boolean = false,
     scrollToTranslate: Boolean = false,
+    scrollToAdBlockAlerts: Boolean = false,
+    scrollToSavedElements: Boolean = false,
     profiles: List<BrowserProfile>,
     activeProfile: BrowserProfile,
     toolbarStyle: ToolbarStyle,
@@ -220,6 +261,7 @@ fun SettingsPanel(
     dynamicBgTintEnabled: Boolean = true,
     dynamicBgTintIntensity: Float = 1.0f,
     colorPalette: MaterialColorPalette,
+    customAccentSeed: Long = ColorPaletteEngine.DEFAULT_CUSTOM_SEED_ARGB,
     forceDarkWeb: Boolean,
     textZoomPercent: Int,
     globalDesktopMode: Boolean,
@@ -268,6 +310,7 @@ fun SettingsPanel(
     onToggleDynamicBgTint: (Boolean) -> Unit = {},
     onDynamicBgTintIntensityChange: (Float) -> Unit = {},
     onSelectColorPalette: (MaterialColorPalette) -> Unit,
+    onUpdateCustomAccentSeed: (Long) -> Unit = {},
     onToggleForceDarkWeb: (Boolean) -> Unit,
     onOpenTextSize: () -> Unit,
     onToggleGlobalDesktopMode: (Boolean) -> Unit,
@@ -331,6 +374,8 @@ fun SettingsPanel(
     onResetSiteSettings: (String) -> Unit = {},
     onOpenSiteUrl: (String) -> Unit = {},
     onEndPrivateSession: () -> Unit = {},
+    installedAppsCount: Int = 0,
+    onOpenInstalledApps: () -> Unit = {},
     onRefreshAllSites: () -> Unit = {},
     onOpenAbout: () -> Unit,
     onOpenDonate: () -> Unit = onOpenAbout,
@@ -341,20 +386,39 @@ fun SettingsPanel(
     modifier: Modifier = Modifier
 ) {
     var activeSection by remember(initialSection) { mutableStateOf(initialSection) }
+    var searchCustomSub by remember(initialCustomizationSub) { mutableStateOf(initialCustomizationSub) }
+    var searchPrivacySub by remember { mutableStateOf<PrivacySubSection?>(null) }
+    var searchSiteSub by remember(initialSiteSub) { mutableStateOf(initialSiteSub) }
     var searchQuery by remember { mutableStateOf("") }
     var donateScrollToken by remember { mutableIntStateOf(0) }
+    val rootListState = rememberLazyListState()
+    val dualPaneListState = rememberLazyListState()
 
-    val listSections = remember(searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        SettingsSection.entries.filter { sec ->
-            q.isEmpty() ||
-                sec.title.lowercase().contains(q) ||
-                sec.subtitle.lowercase().contains(q)
-        }
+    val isSearching = searchQuery.trim().isNotEmpty()
+    val matchedSearchEntries = remember(searchQuery) {
+        if (searchQuery.trim().isEmpty()) emptyList() else SettingsSearchIndex.search(searchQuery)
     }
-    val showDonationTile = remember(searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        q.isEmpty() || q.contains("donat") || q.contains("support") || q.contains("coffee") || q.contains("upi")
+    val listSections = SettingsSection.entries
+    val showDonationTile = !isSearching
+
+    fun openSearchEntry(entry: SettingsSearchEntry, isDualPaneMode: Boolean) {
+        if (entry.opensDonate) {
+            if (isDualPaneMode) {
+                activeSection = SettingsSection.ABOUT
+                donateScrollToken++
+            } else {
+                onOpenDonate()
+            }
+            return
+        }
+        if (entry.section == SettingsSection.ABOUT && !isDualPaneMode) {
+            onOpenAbout()
+            return
+        }
+        searchCustomSub = entry.customizationSub
+        searchPrivacySub = entry.privacySub
+        searchSiteSub = entry.siteSub
+        activeSection = entry.section
     }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
@@ -407,6 +471,7 @@ fun SettingsPanel(
                             .padding(top = leftPadding.calculateTopPadding())
                     ) {
                         LazyColumn(
+                            state = dualPaneListState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 84.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -431,74 +496,123 @@ fun SettingsPanel(
                                         .clip(RoundedCornerShape(20.dp))
                                 ) {
                                     Column(modifier = Modifier.fillMaxWidth()) {
-                                        listSections.forEachIndexed { idx, section ->
-                                            val isSelected = section == selectedSection
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .background(
-                                                        if (isSelected) MaterialTheme.colorScheme.secondaryContainer
-                                                        else Color.Transparent
-                                                    )
-                                                    .clickable {
-                                                        activeSection = section
+                                        if (isSearching) {
+                                            matchedSearchEntries.forEachIndexed { idx, entry ->
+                                                val isSelected = entry.section == selectedSection &&
+                                                    entry.customizationSub == searchCustomSub &&
+                                                    entry.privacySub == searchPrivacySub &&
+                                                    entry.siteSub == searchSiteSub
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            if (isSelected) MaterialTheme.colorScheme.secondaryContainer
+                                                            else Color.Transparent
+                                                        )
+                                                        .clickable { openSearchEntry(entry, isDualPaneMode = true) }
+                                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    SectionIconBadge(entry.section)
+                                                    Spacer(modifier = Modifier.width(12.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = entry.title,
+                                                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                                                            color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = "${entry.categoryLabel} · ${entry.subtitle}",
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
                                                     }
-                                                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                if (section == SettingsSection.PROFILES) {
-                                                    ProfileAvatarBadge(
-                                                        profile = activeProfile,
-                                                        size = 34.dp,
-                                                        showLockBadge = true
-                                                    )
-                                                } else {
-                                                    SectionIconBadge(section)
                                                 }
-                                                Spacer(modifier = Modifier.width(12.dp))
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(
-                                                        text = section.title,
-                                                        style = MaterialTheme.typography.bodyMedium.copy(
-                                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
-                                                        ),
-                                                        color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer
-                                                        else MaterialTheme.colorScheme.onSurface,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                    Text(
-                                                        text = if (section == SettingsSection.PROFILES) {
-                                                            "${activeProfile.label} · ${section.subtitle}"
-                                                        } else {
-                                                            section.subtitle
-                                                        },
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = if (isSelected) {
-                                                            MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
-                                                        } else {
-                                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                                        },
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
+                                                if (idx < matchedSearchEntries.lastIndex) {
+                                                    HorizontalDivider(
+                                                        thickness = 0.5.dp,
+                                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                                        modifier = Modifier.padding(start = 60.dp, end = 14.dp)
                                                     )
                                                 }
                                             }
-                                            if (idx < listSections.lastIndex && !isSelected) {
-                                                HorizontalDivider(
-                                                    thickness = 0.5.dp,
-                                                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                                                    modifier = Modifier.padding(start = 60.dp, end = 14.dp)
+                                            if (matchedSearchEntries.isEmpty()) {
+                                                Text(
+                                                    text = "No matching settings for \"$searchQuery\".",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(16.dp)
                                                 )
                                             }
-                                        }
-                                        if (listSections.isEmpty()) {
-                                            Text(
-                                                text = "No matching settings for \"$searchQuery\".",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(16.dp)
-                                            )
+                                        } else {
+                                            listSections.forEachIndexed { idx, section ->
+                                                val isSelected = section == selectedSection
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .background(
+                                                            if (isSelected) MaterialTheme.colorScheme.secondaryContainer
+                                                            else Color.Transparent
+                                                        )
+                                                        .clickable {
+                                                            searchCustomSub = null
+                                                            searchPrivacySub = null
+                                                            searchSiteSub = null
+                                                            activeSection = section
+                                                        }
+                                                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    if (section == SettingsSection.PROFILES) {
+                                                        ProfileAvatarBadge(
+                                                            profile = activeProfile,
+                                                            size = 34.dp,
+                                                            showLockBadge = true
+                                                        )
+                                                    } else {
+                                                        SectionIconBadge(section)
+                                                    }
+                                                    Spacer(modifier = Modifier.width(12.dp))
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(
+                                                            text = section.title,
+                                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium
+                                                            ),
+                                                            color = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer
+                                                            else MaterialTheme.colorScheme.onSurface,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                        Text(
+                                                            text = if (section == SettingsSection.PROFILES) {
+                                                                "${activeProfile.label} · ${section.subtitle}"
+                                                            } else {
+                                                                section.subtitle
+                                                            },
+                                                            style = MaterialTheme.typography.labelSmall,
+                                                            color = if (isSelected) {
+                                                                MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.78f)
+                                                            } else {
+                                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                                            },
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                                if (idx < listSections.lastIndex && !isSelected) {
+                                                    HorizontalDivider(
+                                                        thickness = 0.5.dp,
+                                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
+                                                        modifier = Modifier.padding(start = 60.dp, end = 14.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -608,13 +722,16 @@ fun SettingsPanel(
                     } else {
                     SettingsSubScreen(
                         section = targetSec,
-                        initialCustomizationSub = if (targetSec == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
-                        initialSiteSub = if (targetSec == SettingsSection.SITE_SETTINGS) initialSiteSub else null,
+                        initialCustomizationSub = if (targetSec == SettingsSection.CUSTOMIZATION) searchCustomSub else null,
+                        initialPrivacySub = if (targetSec == SettingsSection.PRIVACY) searchPrivacySub else null,
+                        initialSiteSub = if (targetSec == SettingsSection.SITE_SETTINGS) searchSiteSub else null,
                         initialSiteHost = if (targetSec == SettingsSection.SITE_SETTINGS) initialSiteHost else null,
                         showBackButton = false,
                         scrollToGrabber = scrollToGrabber && targetSec == SettingsSection.DOWNLOADS,
                         scrollToVideoPlayer = scrollToVideoPlayer && targetSec == SettingsSection.GENERAL,
                         scrollToTranslate = scrollToTranslate && targetSec == SettingsSection.GENERAL,
+                        scrollToAdBlockAlerts = scrollToAdBlockAlerts && targetSec == SettingsSection.AD_BLOCKING,
+                        scrollToSavedElements = scrollToSavedElements && targetSec == SettingsSection.AD_BLOCKING,
                         profiles = profiles,
                         activeProfile = activeProfile,
                         toolbarStyle = toolbarStyle,
@@ -624,6 +741,7 @@ fun SettingsPanel(
                         dynamicBgTintEnabled = dynamicBgTintEnabled,
                         dynamicBgTintIntensity = dynamicBgTintIntensity,
                         colorPalette = colorPalette,
+                        customAccentSeed = customAccentSeed,
                         forceDarkWeb = forceDarkWeb,
                         textZoomPercent = textZoomPercent,
                         globalDesktopMode = globalDesktopMode,
@@ -672,6 +790,7 @@ fun SettingsPanel(
                         onToggleDynamicBgTint = onToggleDynamicBgTint,
                         onDynamicBgTintIntensityChange = onDynamicBgTintIntensityChange,
                         onSelectColorPalette = onSelectColorPalette,
+                        onUpdateCustomAccentSeed = onUpdateCustomAccentSeed,
                         onToggleForceDarkWeb = onToggleForceDarkWeb,
                         onOpenTextSize = onOpenTextSize,
                         onToggleGlobalDesktopMode = onToggleGlobalDesktopMode,
@@ -736,6 +855,8 @@ fun SettingsPanel(
                         onResetSiteSettings = onResetSiteSettings,
                         onOpenSiteUrl = onOpenSiteUrl,
                         onEndPrivateSession = onEndPrivateSession,
+                        installedAppsCount = installedAppsCount,
+                        onOpenInstalledApps = onOpenInstalledApps,
                         onRefreshAllSites = onRefreshAllSites,
                         onBack = onBack
                     )
@@ -746,12 +867,118 @@ fun SettingsPanel(
             return@BoxWithConstraints
         }
 
-        BackHandler(enabled = activeSection != null) {
-            activeSection = null
+        val rootBackProgress = remember { Animatable(0f) }
+        var rootBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+        val backScope = rememberCoroutineScope()
+
+        PredictiveBackHandler(enabled = activeSection != null) { progress ->
+            try {
+                progress.collect { event ->
+                    rootBackEdge = event.swipeEdge
+                    rootBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
+                }
+                rootBackProgress.snapTo(0f)
+                searchCustomSub = null
+                searchPrivacySub = null
+                searchSiteSub = null
+                activeSection = null
+            } catch (_: CancellationException) {
+                backScope.launch {
+                    rootBackProgress.animateTo(
+                        0f,
+                        spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
+                    )
+                }
+            }
+        }
+
+        val currentSection = activeSection
+        Box(modifier = Modifier.fillMaxSize()) {
+        val showUnderlayRoot = currentSection != null && rootBackProgress.value > 0.001f
+        if (showUnderlayRoot) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val p = rootBackProgress.value
+                        alpha = 0.55f + 0.45f * p
+                        val sign = if (rootBackEdge == BackEventCompat.EDGE_RIGHT) 1f else -1f
+                        translationX = sign * (1f - p) * (-size.width * 0.08f)
+                    }
+            ) {
+                Scaffold(
+                    modifier = Modifier.fillMaxSize(),
+                    containerColor = MaterialTheme.colorScheme.background,
+                    contentWindowInsets = WindowInsets(0, 0, 0, 0),
+                    topBar = {
+                        TopAppBar(
+                            title = { Text("Settings", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)) },
+                            navigationIcon = {
+                                IconButton(onClick = onBack) {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back")
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                        )
+                    }
+                ) { underlayPad ->
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().padding(underlayPad),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        item {
+                            Surface(
+                                shape = RoundedCornerShape(22.dp),
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    SettingsSection.entries.forEachIndexed { idx, section ->
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 14.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (section == SettingsSection.PROFILES) {
+                                                ProfileAvatarBadge(profile = activeProfile, size = 36.dp, showLockBadge = true)
+                                            } else {
+                                                SectionIconBadge(section)
+                                            }
+                                            Spacer(modifier = Modifier.width(14.dp))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(section.title, style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium))
+                                                Text(section.subtitle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        if (idx < SettingsSection.entries.lastIndex) {
+                                            HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f), modifier = Modifier.padding(start = 66.dp, end = 16.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         AnimatedContent(
             targetState = activeSection,
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val p = if (activeSection != null) rootBackProgress.value else 0f
+                    if (p > 0.001f) {
+                        val sign = if (rootBackEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
+                        translationX = sign * p * size.width * 0.24f
+                        val s = 1f - 0.06f * p
+                        scaleX = s
+                        scaleY = s
+                        shape = RoundedCornerShape((24f * p).dp)
+                        clip = true
+                        shadowElevation = 18f * p
+                    }
+                },
             transitionSpec = {
                 val enteringSub = initialState == null && targetState != null
                 if (enteringSub) {
@@ -767,13 +994,16 @@ fun SettingsPanel(
         if (currentSection != null) {
             SettingsSubScreen(
                 section = currentSection,
-                initialCustomizationSub = if (currentSection == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null,
-                initialSiteSub = if (currentSection == SettingsSection.SITE_SETTINGS) initialSiteSub else null,
+                initialCustomizationSub = if (currentSection == SettingsSection.CUSTOMIZATION) searchCustomSub else null,
+                initialPrivacySub = if (currentSection == SettingsSection.PRIVACY) searchPrivacySub else null,
+                initialSiteSub = if (currentSection == SettingsSection.SITE_SETTINGS) searchSiteSub else null,
                 initialSiteHost = if (currentSection == SettingsSection.SITE_SETTINGS) initialSiteHost else null,
                 showBackButton = true,
                 scrollToGrabber = scrollToGrabber && currentSection == SettingsSection.DOWNLOADS,
                 scrollToVideoPlayer = scrollToVideoPlayer && currentSection == SettingsSection.GENERAL,
                 scrollToTranslate = scrollToTranslate && currentSection == SettingsSection.GENERAL,
+                scrollToAdBlockAlerts = scrollToAdBlockAlerts && currentSection == SettingsSection.AD_BLOCKING,
+                scrollToSavedElements = scrollToSavedElements && currentSection == SettingsSection.AD_BLOCKING,
                 profiles = profiles,
                 activeProfile = activeProfile,
                 toolbarStyle = toolbarStyle,
@@ -783,6 +1013,7 @@ fun SettingsPanel(
                 dynamicBgTintEnabled = dynamicBgTintEnabled,
                 dynamicBgTintIntensity = dynamicBgTintIntensity,
                 colorPalette = colorPalette,
+                customAccentSeed = customAccentSeed,
                 forceDarkWeb = forceDarkWeb,
                 textZoomPercent = textZoomPercent,
                 globalDesktopMode = globalDesktopMode,
@@ -831,6 +1062,7 @@ fun SettingsPanel(
                 onToggleDynamicBgTint = onToggleDynamicBgTint,
                 onDynamicBgTintIntensityChange = onDynamicBgTintIntensityChange,
                 onSelectColorPalette = onSelectColorPalette,
+                onUpdateCustomAccentSeed = onUpdateCustomAccentSeed,
                 onToggleForceDarkWeb = onToggleForceDarkWeb,
                 onOpenTextSize = onOpenTextSize,
                 onToggleGlobalDesktopMode = onToggleGlobalDesktopMode,
@@ -895,6 +1127,8 @@ fun SettingsPanel(
                 onResetSiteSettings = onResetSiteSettings,
                 onOpenSiteUrl = onOpenSiteUrl,
                 onEndPrivateSession = onEndPrivateSession,
+                installedAppsCount = installedAppsCount,
+                onOpenInstalledApps = onOpenInstalledApps,
                 onRefreshAllSites = onRefreshAllSites,
                 onBack = {
                     if (initialSection != null) onBack() else activeSection = null
@@ -943,6 +1177,7 @@ fun SettingsPanel(
                 .padding(padding)
         ) {
             LazyColumn(
+                state = rootListState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 92.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -965,69 +1200,113 @@ fun SettingsPanel(
                             .clip(RoundedCornerShape(22.dp))
                     ) {
                         Column(modifier = Modifier.fillMaxWidth()) {
-                            listSections.forEachIndexed { idx, section ->
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable {
-                                            if (section == SettingsSection.ABOUT) {
-                                                onOpenAbout()
-                                            } else {
-                                                activeSection = section
-                                            }
+                            if (isSearching) {
+                                matchedSearchEntries.forEachIndexed { idx, entry ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable { openSearchEntry(entry, isDualPaneMode = false) }
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        SectionIconBadge(entry.section)
+                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = entry.title,
+                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+                                            )
+                                            Text(
+                                                text = "${entry.categoryLabel} · ${entry.subtitle}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
                                         }
-                                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (section == SettingsSection.PROFILES) {
-                                        ProfileAvatarBadge(
-                                            profile = activeProfile,
-                                            size = 36.dp,
-                                            showLockBadge = true
-                                        )
-                                    } else {
-                                        SectionIconBadge(section)
-                                    }
-                                    Spacer(modifier = Modifier.width(14.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = section.title,
-                                            style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
-                                        )
-                                        Text(
-                                            text = if (section == SettingsSection.PROFILES) {
-                                                "${activeProfile.label} · ${section.subtitle}"
-                                            } else {
-                                                section.subtitle
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(20.dp)
                                         )
                                     }
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                                        modifier = Modifier.size(20.dp)
+                                    if (idx < matchedSearchEntries.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                            modifier = Modifier.padding(start = 66.dp, end = 16.dp)
+                                        )
+                                    }
+                                }
+                                if (matchedSearchEntries.isEmpty()) {
+                                    Text(
+                                        text = "No matching settings for \"$searchQuery\".",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.padding(20.dp)
                                     )
                                 }
-                                if (idx < listSections.lastIndex) {
-                                    HorizontalDivider(
-                                        thickness = 0.5.dp,
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
-                                        modifier = Modifier.padding(start = 66.dp, end = 16.dp)
-                                    )
+                            } else {
+                                listSections.forEachIndexed { idx, section ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clickable {
+                                                if (section == SettingsSection.ABOUT) {
+                                                    onOpenAbout()
+                                                } else {
+                                                    searchCustomSub = null
+                                                    searchPrivacySub = null
+                                                    searchSiteSub = null
+                                                    activeSection = section
+                                                }
+                                            }
+                                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (section == SettingsSection.PROFILES) {
+                                            ProfileAvatarBadge(
+                                                profile = activeProfile,
+                                                size = 36.dp,
+                                                showLockBadge = true
+                                            )
+                                        } else {
+                                            SectionIconBadge(section)
+                                        }
+                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = section.title,
+                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+                                            )
+                                            Text(
+                                                text = if (section == SettingsSection.PROFILES) {
+                                                    "${activeProfile.label} · ${section.subtitle}"
+                                                } else {
+                                                    section.subtitle
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                    if (idx < listSections.lastIndex) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f),
+                                            modifier = Modifier.padding(start = 66.dp, end = 16.dp)
+                                        )
+                                    }
                                 }
-                            }
-                            if (listSections.isEmpty()) {
-                                Text(
-                                    text = "No matching settings for \"$searchQuery\".",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(20.dp)
-                                )
                             }
                         }
                     }
@@ -1106,6 +1385,7 @@ fun SettingsPanel(
     }
     }
         }
+    }
 }
 
 @Composable
@@ -1155,12 +1435,15 @@ private fun SectionIconBadge(section: SettingsSection) {
 private fun SettingsSubScreen(
     section: SettingsSection,
     initialCustomizationSub: CustomizationSubSection? = null,
+    initialPrivacySub: PrivacySubSection? = null,
     initialSiteSub: SiteSettingsSubSection? = null,
     initialSiteHost: String? = null,
     showBackButton: Boolean = true,
     scrollToGrabber: Boolean,
     scrollToVideoPlayer: Boolean,
     scrollToTranslate: Boolean = false,
+    scrollToAdBlockAlerts: Boolean = false,
+    scrollToSavedElements: Boolean = false,
     profiles: List<BrowserProfile>,
     activeProfile: BrowserProfile,
     toolbarStyle: ToolbarStyle,
@@ -1170,6 +1453,7 @@ private fun SettingsSubScreen(
     dynamicBgTintEnabled: Boolean,
     dynamicBgTintIntensity: Float,
     colorPalette: MaterialColorPalette,
+    customAccentSeed: Long = ColorPaletteEngine.DEFAULT_CUSTOM_SEED_ARGB,
     forceDarkWeb: Boolean,
     textZoomPercent: Int,
     globalDesktopMode: Boolean,
@@ -1218,6 +1502,7 @@ private fun SettingsSubScreen(
     onToggleDynamicBgTint: (Boolean) -> Unit,
     onDynamicBgTintIntensityChange: (Float) -> Unit,
     onSelectColorPalette: (MaterialColorPalette) -> Unit,
+    onUpdateCustomAccentSeed: (Long) -> Unit = {},
     onToggleForceDarkWeb: (Boolean) -> Unit,
     onOpenTextSize: () -> Unit,
     onToggleGlobalDesktopMode: (Boolean) -> Unit,
@@ -1282,6 +1567,8 @@ private fun SettingsSubScreen(
     onResetSiteSettings: (String) -> Unit = {},
     onOpenSiteUrl: (String) -> Unit = {},
     onEndPrivateSession: () -> Unit = {},
+    installedAppsCount: Int = 0,
+    onOpenInstalledApps: () -> Unit = {},
     onRefreshAllSites: () -> Unit = {},
     onBack: () -> Unit
 ) {
@@ -1292,8 +1579,8 @@ private fun SettingsSubScreen(
     var activeCustomSub by remember(initialCustomizationSub, section) {
         mutableStateOf(if (section == SettingsSection.CUSTOMIZATION) initialCustomizationSub else null)
     }
-    var activePrivacySub by remember(section) {
-        mutableStateOf<PrivacySubSection?>(null)
+    var activePrivacySub by remember(initialPrivacySub, section) {
+        mutableStateOf(if (section == SettingsSection.PRIVACY) initialPrivacySub else null)
     }
     var activeSiteSub by remember(initialSiteSub, section) {
         mutableStateOf(if (section == SettingsSection.SITE_SETTINGS) initialSiteSub else null)
@@ -1331,14 +1618,36 @@ private fun SettingsSubScreen(
         }
     }
 
-    BackHandler(enabled = activeCustomSub != null || activePrivacySub != null || selectedSiteHost != null || activeSiteSub != null) {
-        when {
-            selectedSiteHost != null -> selectedSiteHost = null
-            activeSiteSub != null -> activeSiteSub = null
-            activePrivacySub != null -> activePrivacySub = null
-            else -> activeCustomSub = null
+    val subBackProgress = remember { Animatable(0f) }
+    var subBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
+    val subBackScope = rememberCoroutineScope()
+    val hasNestedSub = activeCustomSub != null || activePrivacySub != null || selectedSiteHost != null || activeSiteSub != null
+
+    PredictiveBackHandler(enabled = hasNestedSub) { progress ->
+        try {
+            progress.collect { event ->
+                subBackEdge = event.swipeEdge
+                subBackProgress.snapTo(event.progress.coerceIn(0f, 1f))
+            }
+            subBackProgress.snapTo(0f)
+            when {
+                selectedSiteHost != null -> selectedSiteHost = null
+                activeSiteSub != null -> activeSiteSub = null
+                activePrivacySub != null -> activePrivacySub = null
+                else -> activeCustomSub = null
+            }
+        } catch (_: CancellationException) {
+            subBackScope.launch {
+                subBackProgress.animateTo(
+                    0f,
+                    spring(dampingRatio = 0.85f, stiffness = Spring.StiffnessMedium)
+                )
+            }
         }
     }
+
+    var showCustomPaletteDialog by remember { mutableStateOf(false) }
+    val routeScrollStates = remember(section) { mutableMapOf<String, LazyListState>() }
 
     var showAddFilterDialog by remember { mutableStateOf(false) }
     var showAddAllowRuleDialog by remember { mutableStateOf(false) }
@@ -1372,7 +1681,7 @@ private fun SettingsSubScreen(
     var pendingPasswordExportJson by remember { mutableStateOf("") }
     var showAddScriptDialog by remember { mutableStateOf(false) }
     var showCustomEngineDialog by remember { mutableStateOf(false) }
-    var showToolbarActionDialog by remember { mutableStateOf(false) }
+    var editingToolbarLongPressIcon by remember { mutableStateOf<ToolbarIconId?>(null) }
     var editingShortcut by remember { mutableStateOf<BrowserShortcutAction?>(null) }
     var backupText by remember { mutableStateOf("") }
     var showBackupDialog by remember { mutableStateOf(false) }
@@ -1465,13 +1774,17 @@ private fun SettingsSubScreen(
         }
     }
 
-    LaunchedEffect(scrollToGrabber, scrollToVideoPlayer, scrollToTranslate) {
+    LaunchedEffect(scrollToGrabber, scrollToVideoPlayer, scrollToTranslate, scrollToAdBlockAlerts, scrollToSavedElements, adBlockPreset) {
         if (scrollToGrabber) {
             listState.animateScrollToItem(4)
         } else if (scrollToVideoPlayer) {
             listState.animateScrollToItem(3)
         } else if (scrollToTranslate) {
             listState.animateScrollToItem(0)
+        } else if (scrollToSavedElements) {
+            listState.animateScrollToItem(if (adBlockPreset == AdBlockPreset.CUSTOM) 9 else 5)
+        } else if (scrollToAdBlockAlerts) {
+            listState.animateScrollToItem(3)
         }
     }
 
@@ -1544,18 +1857,74 @@ private fun SettingsSubScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .graphicsLayer {
+                    val p = if (hasNestedSub) subBackProgress.value else 0f
+                    if (p > 0.001f) {
+                        val sign = if (subBackEdge == BackEventCompat.EDGE_RIGHT) -1f else 1f
+                        translationX = sign * p * size.width * 0.22f
+                        val s = 1f - 0.055f * p
+                        scaleX = s
+                        scaleY = s
+                        alpha = 1f - 0.14f * p
+                        shape = RoundedCornerShape((22f * p).dp)
+                        clip = true
+                        shadowElevation = 14f * p
+                    }
+                }
         ) { route ->
             val routeSection = route[0] as SettingsSection
             val routeCustomSub = route[1] as CustomizationSubSection?
             val routePrivacySub = route[2] as PrivacySubSection?
             val routeSiteSub = route[3] as SiteSettingsSubSection?
             val routeSelectedHost = route[4] as String?
-            val routeListState = rememberLazyListState()
+            val routeKey = "${routeSection.name}_${routeCustomSub?.name}_${routePrivacySub?.name}_${routeSiteSub?.name}_${routeSelectedHost}"
+            val routeListState = remember(routeKey) {
+                routeScrollStates.getOrPut(routeKey) { LazyListState() }
+            }
+            val isSideWindowRoute = routeSection == SettingsSection.CUSTOMIZATION &&
+                routeCustomSub == CustomizationSubSection.SIDE_WINDOW
+            val shortcutReorderState = rememberReorderableSectionState(
+                sectionKeyPrefix = "sc_drag_",
+                items = sideWindowCustomization.topShortcuts,
+                listState = routeListState,
+                keyOf = { it.name },
+                onCommit = { reordered ->
+                    onUpdateSideWindowCustomization(
+                        sideWindowCustomization.withTopShortcutsOrder(reordered)
+                    )
+                }
+            )
+            val normalizedWindowOptions = remember(sideWindowCustomization.optionOrder) {
+                SideWindowOption.normalizeOptionOrder(sideWindowCustomization.optionOrder)
+            }
+            val windowOptionReorderState = rememberReorderableSectionState(
+                sectionKeyPrefix = "wo_drag_",
+                items = normalizedWindowOptions,
+                listState = routeListState,
+                keyOf = { it.name },
+                onCommit = { reordered ->
+                    onUpdateSideWindowCustomization(
+                        sideWindowCustomization.withOptionOrder(reordered)
+                    )
+                }
+            )
         LazyColumn(
             state = routeListState,
-            modifier = Modifier.fillMaxSize(),
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (isSideWindowRoute) {
+                        Modifier.reorderableListContainer(shortcutReorderState, windowOptionReorderState)
+                    } else {
+                        Modifier
+                    }
+                ),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(18.dp)
+            verticalArrangement = if (isSideWindowRoute) {
+                Arrangement.spacedBy(0.dp)
+            } else {
+                Arrangement.spacedBy(18.dp)
+            }
         ) {
             when (routeSection) {
                 SettingsSection.PROFILES -> {
@@ -2181,9 +2550,16 @@ private fun SettingsSubScreen(
                             )
                             SettingsSwitchRow(
                                 title = "New tab (+) icon",
-                                subtitle = "Open a fresh tab directly from the search bar",
+                                subtitle = "Show or hide the + New Tab button in the search bar",
                                 checked = toolbarCustomization.showNewTabIcon,
                                 onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showNewTabIcon = it)) },
+                                showDivider = true
+                            )
+                            SettingsSwitchRow(
+                                title = "Media grabber icon",
+                                subtitle = "Show or hide the Media Grabber icon in the search bar",
+                                checked = toolbarCustomization.showMediaGrabberIcon,
+                                onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showMediaGrabberIcon = it)) },
                                 showDivider = true
                             )
                             SettingsSwitchRow(
@@ -2250,7 +2626,12 @@ private fun SettingsSubScreen(
                                             title = "Dynamic Material You",
                                             subtitle = "Adapt accents to your wallpaper",
                                             checked = useDynamicColor,
-                                            onCheckedChange = onToggleDynamicColor,
+                                            onCheckedChange = { enabled ->
+                                                if (enabled && colorPalette == MaterialColorPalette.CUSTOM) {
+                                                    onSelectColorPalette(MaterialColorPalette.LAVENDER)
+                                                }
+                                                onToggleDynamicColor(enabled)
+                                            },
                                             showDivider = true
                                         )
                                         if (useDynamicColor) {
@@ -2279,48 +2660,203 @@ private fun SettingsSubScreen(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .padding(16.dp),
-                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        verticalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Text("Custom color palette (${colorPalette.label})", style = MaterialTheme.typography.bodyLarge)
+                                        val isDarkPalettePreview = themeMode == ThemeMode.DARK ||
+                                            themeMode == ThemeMode.AMOLED ||
+                                            (themeMode == ThemeMode.SYSTEM && isSystemInDarkTheme())
+                                        val isAmoledPreview = themeMode == ThemeMode.AMOLED
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            MaterialColorPalette.entries.forEach { pal ->
-                                                val sel = pal == colorPalette
-                                                Box(
-                                                    modifier = Modifier
-                                                        .size(38.dp)
-                                                        .clip(CircleShape)
-                                                        .background(Color(pal.primaryLight))
-                                                        .border(
-                                                            width = if (sel) 3.dp else 0.dp,
-                                                            color = if (sel) MaterialTheme.colorScheme.onSurface else Color.Transparent,
-                                                            shape = CircleShape
+                                            Text(
+                                                "Colour palettes",
+                                                style = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+                                            )
+                                            Text(
+                                                text = when {
+                                                    useDynamicColor && supportsDynamic -> "Material You"
+                                                    colorPalette == MaterialColorPalette.CUSTOM -> ColorPaletteEngine.argbToHex(customAccentSeed)
+                                                    else -> colorPalette.label
+                                                },
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        // Single horizontally scrollable row of 6 Android 17-inspired 3-colour circular palettes
+                                        LazyRow(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .testTag("palette_selector_row"),
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            contentPadding = PaddingValues(horizontal = 2.dp, vertical = 2.dp)
+                                        ) {
+                                            items(MaterialColorPalette.entries, key = { it.name }) { pal ->
+                                                val sel = !(useDynamicColor && supportsDynamic) && pal == colorPalette
+                                                val isCustom = pal == MaterialColorPalette.CUSTOM
+                                                val customScheme = if (isCustom) {
+                                                    remember(customAccentSeed, isDarkPalettePreview, isAmoledPreview) {
+                                                        ColorPaletteEngine.generateScheme(
+                                                            seedArgb = customAccentSeed,
+                                                            useDark = isDarkPalettePreview,
+                                                            usePureAmoled = isAmoledPreview
                                                         )
+                                                    }
+                                                } else null
+                                                val swatchPrimary = if (isCustom) {
+                                                    Color(customScheme!!.primary)
+                                                } else {
+                                                    Color(if (isDarkPalettePreview) pal.primaryDark else pal.primaryLight)
+                                                }
+                                                val swatchContainer = if (isCustom) {
+                                                    Color(customScheme!!.primaryContainer)
+                                                } else {
+                                                    Color(if (isDarkPalettePreview) pal.containerDark else pal.containerLight)
+                                                }
+                                                val swatchSurface = if (isCustom) {
+                                                    Color(customScheme!!.surfaceContainerHigh)
+                                                } else {
+                                                    Color(if (isDarkPalettePreview) pal.surfaceDark else pal.surfaceLight)
+                                                }
+                                                val ringColor = if (sel) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                                }
+                                                Column(
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                                    modifier = Modifier
+                                                        .width(58.dp)
+                                                        .clip(RoundedCornerShape(14.dp))
                                                         .clickable {
-                                                            if (useDynamicColor && supportsDynamic) onToggleDynamicColor(false)
-                                                            onSelectColorPalette(pal)
-                                                        },
-                                                    contentAlignment = Alignment.Center
+                                                            if (isCustom) {
+                                                                showCustomPaletteDialog = true
+                                                            } else {
+                                                                if (useDynamicColor && supportsDynamic) onToggleDynamicColor(false)
+                                                                onSelectColorPalette(pal)
+                                                            }
+                                                        }
+                                                        .padding(vertical = 4.dp)
+                                                        .testTag("palette_option_${pal.name.lowercase()}")
                                                 ) {
-                                                    if (sel) Icon(Icons.Rounded.Check, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                                    Box(
+                                                        contentAlignment = Alignment.Center,
+                                                        modifier = Modifier
+                                                            .size(50.dp)
+                                                            .clip(CircleShape)
+                                                            .border(
+                                                                width = if (sel) 2.5.dp else 1.dp,
+                                                                color = ringColor,
+                                                                shape = CircleShape
+                                                            )
+                                                            .padding(if (sel) 4.dp else 2.dp)
+                                                    ) {
+                                                        Canvas(
+                                                            modifier = Modifier
+                                                                .fillMaxSize()
+                                                                .clip(CircleShape)
+                                                        ) {
+                                                            val diameter = size.minDimension
+                                                            val arcSize = Size(diameter, diameter)
+                                                            val topLeft = Offset(
+                                                                (size.width - diameter) / 2f,
+                                                                (size.height - diameter) / 2f
+                                                            )
+                                                            // Top half: primary
+                                                            drawArc(
+                                                                color = swatchPrimary,
+                                                                startAngle = 180f,
+                                                                sweepAngle = 180f,
+                                                                useCenter = true,
+                                                                topLeft = topLeft,
+                                                                size = arcSize
+                                                            )
+                                                            // Bottom-left quarter: container
+                                                            drawArc(
+                                                                color = swatchContainer,
+                                                                startAngle = 90f,
+                                                                sweepAngle = 90f,
+                                                                useCenter = true,
+                                                                topLeft = topLeft,
+                                                                size = arcSize
+                                                            )
+                                                            // Bottom-right quarter: surface
+                                                            drawArc(
+                                                                color = swatchSurface,
+                                                                startAngle = 0f,
+                                                                sweepAngle = 90f,
+                                                                useCenter = true,
+                                                                topLeft = topLeft,
+                                                                size = arcSize
+                                                            )
+                                                        }
+                                                        if (sel) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(18.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(MaterialTheme.colorScheme.primary)
+                                                                    .border(1.5.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                                                                contentAlignment = Alignment.Center
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Check,
+                                                                    contentDescription = "Selected",
+                                                                    tint = MaterialTheme.colorScheme.onPrimary,
+                                                                    modifier = Modifier.size(11.dp)
+                                                                )
+                                                            }
+                                                        } else if (isCustom) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .size(18.dp)
+                                                                    .clip(CircleShape)
+                                                                    .background(Color.Black.copy(alpha = 0.45f)),
+                                                                contentAlignment = Alignment.Center
+                                                            ) {
+                                                                Icon(
+                                                                    imageVector = Icons.Rounded.Edit,
+                                                                    contentDescription = "Customize palette",
+                                                                    tint = Color.White,
+                                                                    modifier = Modifier.size(10.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    Text(
+                                                        text = pal.label,
+                                                        style = MaterialTheme.typography.labelSmall.copy(
+                                                            fontSize = 11.sp,
+                                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Medium
+                                                        ),
+                                                        color = if (sel) {
+                                                            MaterialTheme.colorScheme.primary
+                                                        } else {
+                                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                                        },
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        textAlign = TextAlign.Center
+                                                    )
                                                 }
                                             }
                                         }
+                                        if (showCustomPaletteDialog) {
+                                            CustomPalettePickerDialog(
+                                                initialSeedArgb = customAccentSeed,
+                                                isDarkPreview = isDarkPalettePreview,
+                                                usePureAmoledPreview = isAmoledPreview,
+                                                onDismiss = { showCustomPaletteDialog = false },
+                                                onApply = { seed ->
+                                                    showCustomPaletteDialog = false
+                                                    onUpdateCustomAccentSeed(seed)
+                                                }
+                                            )
+                                        }
                                     }
-                                    HorizontalDivider(
-                                        thickness = 0.5.dp,
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                                        modifier = Modifier.padding(horizontal = 16.dp)
-                                    )
-                                    SettingsSwitchRow(
-                                        title = "Night mode for websites",
-                                        subtitle = "Shift unsupported light websites into Night mode (separate from Dark mode)",
-                                        checked = forceDarkWeb,
-                                        onCheckedChange = onToggleForceDarkWeb,
-                                        showDivider = false
-                                    )
                                 }
                             }
                         }
@@ -2471,15 +3007,37 @@ private fun SettingsSubScreen(
                                 }
                             }
                             item {
+                                val favoritesHidden = homeCustomization.favoritesLayout == TileLayoutStyle.HIDDEN
                                 SettingsGroup("Favorites & Recent Activity") {
-                                    SettingsSwitchRow(
-                                        title = "Hide Favorites",
-                                        subtitle = "Hide the Favorites section from the homepage",
-                                        checked = homeCustomization.hideFavorites,
-                                        onCheckedChange = { onUpdateHomeCustomization(homeCustomization.copy(hideFavorites = it)) },
-                                        showDivider = true
-                                    )
-                                    if (!homeCustomization.hideFavorites) {
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 12.dp),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Text(
+                                            text = "Favourite icon shapes",
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            modifier = Modifier.padding(horizontal = 16.dp)
+                                        )
+                                        HorizontalIconShapeSelectorRow(
+                                            selectedStyle = if (homeCustomization.favoritesLayout == TileLayoutStyle.COLORED) {
+                                                TileLayoutStyle.ROUND
+                                            } else {
+                                                homeCustomization.favoritesLayout
+                                            },
+                                            onSelect = { style ->
+                                                onUpdateHomeCustomization(
+                                                    homeCustomization.copy(
+                                                        favoritesLayout = style,
+                                                        hideFavorites = style == TileLayoutStyle.HIDDEN
+                                                    )
+                                                )
+                                            }
+                                        )
+                                    }
+                                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 16.dp))
+                                    if (!favoritesHidden) {
                                         SettingsSwitchRow(
                                             title = "Colored favorites",
                                             subtitle = "Show colorful accents on favorite site icons",
@@ -2491,7 +3049,11 @@ private fun SettingsSubScreen(
                                                     homeCustomization.favoritesLayout
                                                 }
                                                 onUpdateHomeCustomization(
-                                                    homeCustomization.copy(favoritesColored = enabled, favoritesLayout = layout)
+                                                    homeCustomization.copy(
+                                                        favoritesColored = enabled,
+                                                        favoritesLayout = layout,
+                                                        hideFavorites = false
+                                                    )
                                                 )
                                             },
                                             showDivider = true
@@ -2527,29 +3089,6 @@ private fun SettingsSubScreen(
                                             }
                                         }
                                         HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 16.dp))
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(vertical = 12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                                        ) {
-                                            Text(
-                                                text = "Favourite icon shapes",
-                                                style = MaterialTheme.typography.bodyLarge,
-                                                modifier = Modifier.padding(horizontal = 16.dp)
-                                            )
-                                            HorizontalIconShapeSelectorRow(
-                                                selectedStyle = if (homeCustomization.favoritesLayout == TileLayoutStyle.COLORED) {
-                                                    TileLayoutStyle.ROUND
-                                                } else {
-                                                    homeCustomization.favoritesLayout
-                                                },
-                                                onSelect = { style ->
-                                                    onUpdateHomeCustomization(homeCustomization.copy(favoritesLayout = style))
-                                                }
-                                            )
-                                        }
-                                        HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 16.dp))
                                     }
                                     SettingsSwitchRow(
                                         title = "Recent activity section",
@@ -2571,6 +3110,20 @@ private fun SettingsSubScreen(
                                         subtitle = "Open newly created tabs in Incognito mode by default",
                                         checked = extraSettings.defaultIncognito,
                                         onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(defaultIncognito = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Show Clear All Button",
+                                        subtitle = "Show the Clear all button inside the tab switcher pill",
+                                        checked = extraSettings.showClearAllInTabPill,
+                                        onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(showClearAllInTabPill = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Icons Only",
+                                        subtitle = "Show only icons in the left and right pill buttons.",
+                                        checked = extraSettings.tabPillIconsOnly,
+                                        onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(tabPillIconsOnly = it)) },
                                         showDivider = false
                                     )
                                 }
@@ -2620,185 +3173,457 @@ private fun SettingsSubScreen(
                             }
                         }
 
-                        // C) Side Window Setting (8 shortcut slots + 4 layouts + 19 toggleable options)
+                        // C) Three-dot Window Setting (6 shortcut shapes + colored toggle + drag-and-drop shortcuts & window options)
                         CustomizationSubSection.SIDE_WINDOW -> {
-                            item {
-                                SettingsGroup("Top Shortcut Buttons (${sideWindowCustomization.topShortcuts.size}/8)") {
-                                    val activeShortcuts = sideWindowCustomization.topShortcuts
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            val activeShortcuts = shortcutReorderState.workingItems
+                            val visibleShortcutCount = activeShortcuts.count { it !in sideWindowCustomization.hiddenShortcuts }
+                            val orderedAllOptions = windowOptionReorderState.workingItems
+                            val visibleCount = orderedAllOptions.count { it !in sideWindowCustomization.hiddenOptions }
+
+                            // --- Shortcuts group header ---
+                            item(key = "sc_header") {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "Shortcuts ($visibleShortcutCount/${activeShortcuts.size} visible · max 8)",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text("Active shortcuts (reorder or remove)", style = MaterialTheme.typography.bodyLarge)
-                                        Text(
-                                            "All 8 slots — including Forward, Reload, Bookmark & Download — can be removed, added, or reordered.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                        if (activeShortcuts.isEmpty()) {
-                                            Text(
-                                                "No shortcuts selected. Add any below.",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.padding(vertical = 4.dp)
-                                            )
-                                        } else {
-                                            activeShortcuts.forEachIndexed { idx, shortcut ->
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(12.dp))
-                                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
-                                                        .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
-                                                    verticalAlignment = Alignment.CenterVertically
-                                                ) {
-                                                    Text(
-                                                        text = "${idx + 1}. ${shortcut.label}",
-                                                        style = MaterialTheme.typography.bodyMedium,
-                                                        modifier = Modifier.weight(1f)
-                                                    )
-                                                    IconButton(
-                                                        onClick = {
-                                                            val list = activeShortcuts.toMutableList()
-                                                            val prev = list[idx - 1]
-                                                            list[idx - 1] = list[idx]
-                                                            list[idx] = prev
-                                                            onUpdateSideWindowCustomization(sideWindowCustomization.copy(topShortcuts = list))
-                                                        },
-                                                        enabled = idx > 0
-                                                    ) {
-                                                        Icon(Icons.Rounded.KeyboardArrowUp, contentDescription = "Move up", modifier = Modifier.size(20.dp))
-                                                    }
-                                                    IconButton(
-                                                        onClick = {
-                                                            val list = activeShortcuts.toMutableList()
-                                                            val next = list[idx + 1]
-                                                            list[idx + 1] = list[idx]
-                                                            list[idx] = next
-                                                            onUpdateSideWindowCustomization(sideWindowCustomization.copy(topShortcuts = list))
-                                                        },
-                                                        enabled = idx < activeShortcuts.lastIndex
-                                                    ) {
-                                                        Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Move down", modifier = Modifier.size(20.dp))
-                                                    }
-                                                    IconButton(
-                                                        onClick = {
-                                                            val updated = activeShortcuts.toMutableList().apply { removeAt(idx) }
-                                                            onUpdateSideWindowCustomization(sideWindowCustomization.copy(topShortcuts = updated))
-                                                        }
-                                                    ) {
-                                                        Icon(Icons.Rounded.Close, contentDescription = "Remove ${shortcut.label}", modifier = Modifier.size(18.dp))
-                                                    }
-                                                }
-                                            }
-                                        }
-                                        Spacer(modifier = Modifier.height(4.dp))
-                                        Text("Add shortcuts (${8 - activeShortcuts.size} slots left)", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
-                                        val availableToAdd = SideWindowShortcutId.entries.filter { it !in activeShortcuts }
-                                        if (availableToAdd.isEmpty()) {
-                                            Text("All available shortcuts are already added.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        } else {
-                                            FlowRow(
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = 12.dp, bottom = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(10.dp)
                                             ) {
-                                                availableToAdd.forEach { shortcut ->
-                                                    val canAdd = activeShortcuts.size < 8
-                                                    FilterChip(
-                                                        selected = false,
-                                                        enabled = canAdd,
-                                                        onClick = {
-                                                            if (activeShortcuts.size < 8) {
-                                                                onUpdateSideWindowCustomization(
-                                                                    sideWindowCustomization.copy(topShortcuts = activeShortcuts + shortcut)
-                                                                )
-                                                            }
-                                                        },
-                                                        leadingIcon = { Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp)) },
-                                                        label = { Text(shortcut.label) },
-                                                        shape = CircleShape
-                                                    )
-                                                }
+                                                Text(
+                                                    text = "Shortcut shapes",
+                                                    style = MaterialTheme.typography.bodyLarge,
+                                                    modifier = Modifier.padding(horizontal = 16.dp)
+                                                )
+                                                HorizontalSideWindowShapeSelectorRow(
+                                                    selectedShape = sideWindowCustomization.effectiveShortcutShape,
+                                                    onSelect = { shape ->
+                                                        onUpdateSideWindowCustomization(
+                                                            sideWindowCustomization.withShortcutShape(shape)
+                                                        )
+                                                    }
+                                                )
                                             }
-                                        }
-                                    }
-                                    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f), modifier = Modifier.padding(horizontal = 16.dp))
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 16.dp, vertical = 12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Text("Shortcut button layout", style = MaterialTheme.typography.bodyLarge)
-                                        FlowRow(
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            SideWindowShortcutLayout.entries.forEach { layout ->
-                                                FilterChip(
-                                                    selected = sideWindowCustomization.shortcutLayout == layout,
-                                                    onClick = { onUpdateSideWindowCustomization(sideWindowCustomization.copy(shortcutLayout = layout)) },
-                                                    label = { Text(layout.label) },
-                                                    shape = CircleShape
+                                            HorizontalDivider(
+                                                thickness = 0.5.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.padding(horizontal = 16.dp)
+                                            )
+                                            SettingsSwitchRow(
+                                                title = "Colored shortcuts",
+                                                subtitle = "Show colorful accents for shortcut icons",
+                                                checked = sideWindowCustomization.isShortcutsColored,
+                                                onCheckedChange = { enabled ->
+                                                    onUpdateSideWindowCustomization(
+                                                        sideWindowCustomization.withShortcutsColored(enabled)
+                                                    )
+                                                },
+                                                showDivider = true
+                                            )
+                                            Column(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = "Active shortcuts",
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Text(
+                                                    text = "Tap to show/hide · Hold anywhere to drag and reorder",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                            if (activeShortcuts.isEmpty()) {
+                                                Text(
+                                                    text = "No shortcuts selected. Add any below.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                                                 )
                                             }
                                         }
                                     }
                                 }
                             }
-                            item {
-                                val heightPct = (sideWindowCustomization.windowHeightPercent * 100f).toInt().coerceIn(0, 100)
-                                val bottomOffsetPct = (sideWindowCustomization.bottomOffsetPercent * 100f).toInt().coerceIn(0, 100)
-                                SettingsGroup("Size & Position") {
-                                    SettingsSliderRow(
-                                        title = "Window Height",
-                                        subtitle = "0% = half screen height · 100% = full height from bottom to top",
-                                        valueLabel = "$heightPct%",
-                                        value = sideWindowCustomization.windowHeightPercent.coerceIn(0f, 1f),
-                                        range = 0f..1f,
-                                        onValueChange = {
-                                            onUpdateSideWindowCustomization(
-                                                sideWindowCustomization.copy(windowHeightPercent = it.coerceIn(0f, 1f))
-                                            )
-                                        },
-                                        showDivider = true
-                                    )
-                                    SettingsSliderRow(
-                                        title = "Length from Bottom Edge",
-                                        subtitle = "0% = bottom right · 100% = top right",
-                                        valueLabel = "$bottomOffsetPct%",
-                                        value = sideWindowCustomization.bottomOffsetPercent.coerceIn(0f, 1f),
-                                        range = 0f..1f,
-                                        onValueChange = {
-                                            onUpdateSideWindowCustomization(
-                                                sideWindowCustomization.copy(bottomOffsetPercent = it.coerceIn(0f, 1f))
-                                            )
-                                        },
-                                        showDivider = false
+
+                            // --- Reorderable active shortcut rows ---
+                            itemsIndexed(
+                                items = activeShortcuts,
+                                key = { _, shortcut -> shortcutReorderState.fullKey(shortcut) },
+                                contentType = { _, _ -> "side_window_shortcut_row" }
+                            ) { idx, shortcut ->
+                                val isShortcutVisible = shortcut !in sideWindowCustomization.hiddenShortcuts
+                                val isDraggedOrSettling = shortcutReorderState.isItemDragged(shortcut) ||
+                                    shortcutReorderState.isItemSettling(shortcut)
+                                val animModifier = if (isDraggedOrSettling) {
+                                    Modifier
+                                } else {
+                                    Modifier.animateItem(
+                                        fadeInSpec = null,
+                                        placementSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        ),
+                                        fadeOutSpec = null
                                     )
                                 }
-                            }
-                            item {
-                                SettingsGroup("Side Window Options (${SideWindowOption.entries.size})") {
-                                    SideWindowOption.entries.forEachIndexed { idx, opt ->
-                                        val isVisible = opt !in sideWindowCustomization.hiddenOptions
-                                        SettingsSwitchRow(
-                                            title = opt.label,
-                                            subtitle = if (isVisible) "Visible in Side Window" else "Hidden",
-                                            checked = isVisible,
-                                            onCheckedChange = { checked ->
-                                                val updated = if (checked) {
-                                                    sideWindowCustomization.hiddenOptions - opt
-                                                } else {
-                                                    sideWindowCustomization.hiddenOptions + opt
-                                                }
-                                                onUpdateSideWindowCustomization(sideWindowCustomization.copy(hiddenOptions = updated))
+                                Box(
+                                    modifier = animModifier
+                                        .fillMaxWidth()
+                                        .zIndex(if (isDraggedOrSettling) 10f else 0f)
+                                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    ReorderableItemContainer(
+                                        state = shortcutReorderState,
+                                        item = shortcut,
+                                        itemShape = RoundedCornerShape(12.dp),
+                                        enableRowLongPressDrag = true
+                                    ) { isDragged, dragHandle, rowDragModifier ->
+                                        val rowBg by animateColorAsState(
+                                            targetValue = when {
+                                                isDragged -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                                isShortcutVisible -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                                else -> MaterialTheme.colorScheme.surfaceContainerLow
                                             },
-                                            showDivider = idx < SideWindowOption.entries.lastIndex
+                                            animationSpec = tween(durationMillis = 180),
+                                            label = "sc_row_bg"
+                                        )
+                                        val toggleShortcut = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.toggleShortcutVisibility(
+                                                    shortcut,
+                                                    !isShortcutVisible
+                                                )
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(rowBg)
+                                                .clickable(onClick = toggleShortcut)
+                                                .then(rowDragModifier)
+                                                .padding(start = 2.dp, end = 2.dp)
+                                                .testTag("side_window_sc_row_${shortcut.name}"),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            dragHandle(
+                                                "Hold to reorder ${shortcut.label}",
+                                                when {
+                                                    isDragged -> MaterialTheme.colorScheme.primary
+                                                    isShortcutVisible -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
+                                                }
+                                            )
+                                            Text(
+                                                text = "${idx + 1}.",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (isShortcutVisible) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.width(22.dp)
+                                            )
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = shortcut.label,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = if (isShortcutVisible) MaterialTheme.colorScheme.onSurface
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (!isShortcutVisible) {
+                                                    Text(
+                                                        text = "Hidden",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                            MinimalVisibilityToggle(
+                                                checked = isShortcutVisible,
+                                                contentDescription = if (isShortcutVisible) "Hide ${shortcut.label}" else "Show ${shortcut.label}",
+                                                onToggle = toggleShortcut,
+                                                modifier = Modifier.testTag("side_window_sc_vis_${shortcut.name}")
+                                            )
+                                            IconButton(
+                                                onClick = {
+                                                    val updated = sideWindowCustomization.topShortcuts.filterNot { it == shortcut }
+                                                    onUpdateSideWindowCustomization(
+                                                        sideWindowCustomization.withTopShortcutsOrder(updated)
+                                                    )
+                                                },
+                                                modifier = Modifier.testTag("side_window_sc_remove_${shortcut.name}")
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Close,
+                                                    contentDescription = "Remove ${shortcut.label}",
+                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            // --- Shortcuts group footer (Add chips) ---
+                            item(key = "sc_footer") {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Text(
+                                                text = "Add shortcuts (${8 - sideWindowCustomization.topShortcuts.size} slots left)",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                fontWeight = FontWeight.Medium,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            val availableToAdd = SideWindowShortcutId.entries.filter {
+                                                it !in sideWindowCustomization.topShortcuts
+                                            }
+                                            if (availableToAdd.isEmpty()) {
+                                                Text(
+                                                    text = "All available shortcuts are already added.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            } else {
+                                                FlowRow(
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    availableToAdd.forEach { shortcut ->
+                                                        val canAdd = sideWindowCustomization.topShortcuts.size < 8
+                                                        FilterChip(
+                                                            selected = false,
+                                                            enabled = canAdd,
+                                                            onClick = {
+                                                                if (sideWindowCustomization.topShortcuts.size < 8) {
+                                                                    onUpdateSideWindowCustomization(
+                                                                        sideWindowCustomization.withTopShortcutsOrder(
+                                                                            sideWindowCustomization.topShortcuts + shortcut
+                                                                        )
+                                                                    )
+                                                                }
+                                                            },
+                                                            leadingIcon = { Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp)) },
+                                                            label = { Text(shortcut.label) },
+                                                            shape = CircleShape
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.height(18.dp))
+                                }
+                            }
+
+                            // --- Size & Position card ---
+                            item(key = "sw_size_position") {
+                                val heightPct = (sideWindowCustomization.windowHeightPercent * 100f).toInt().coerceIn(0, 100)
+                                val bottomOffsetPct = (sideWindowCustomization.bottomOffsetPercent * 100f).toInt().coerceIn(0, 100)
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    SettingsGroup("Size & Position") {
+                                        SettingsSliderRow(
+                                            title = "Window Height",
+                                            subtitle = "0% = half screen height · 100% = full height from bottom to top",
+                                            valueLabel = "$heightPct%",
+                                            value = sideWindowCustomization.windowHeightPercent.coerceIn(0f, 1f),
+                                            range = 0f..1f,
+                                            onValueChange = {
+                                                onUpdateSideWindowCustomization(
+                                                    sideWindowCustomization.copy(windowHeightPercent = it.coerceIn(0f, 1f))
+                                                )
+                                            },
+                                            showDivider = true
+                                        )
+                                        SettingsSliderRow(
+                                            title = "Length from Bottom Edge",
+                                            subtitle = "0% = bottom right · 100% = top right",
+                                            valueLabel = "$bottomOffsetPct%",
+                                            value = sideWindowCustomization.bottomOffsetPercent.coerceIn(0f, 1f),
+                                            range = 0f..1f,
+                                            onValueChange = {
+                                                onUpdateSideWindowCustomization(
+                                                    sideWindowCustomization.copy(bottomOffsetPercent = it.coerceIn(0f, 1f))
+                                                )
+                                            },
+                                            showDivider = false
                                         )
                                     }
+                                    Spacer(modifier = Modifier.height(18.dp))
+                                }
+                            }
+
+                            // --- Window Options group header ---
+                            item(key = "wo_header") {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "Window Options ($visibleCount/${orderedAllOptions.size} visible)",
+                                        style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                                    )
+                                    Surface(
+                                        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+                                        color = MaterialTheme.colorScheme.surfaceContainer,
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text(
+                                            text = "Tap to show/hide · Hold anywhere to drag and reorder. Hidden items keep their saved rank.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                        )
+                                    }
+                                }
+                            }
+
+                            // --- Reorderable window option rows ---
+                            itemsIndexed(
+                                items = orderedAllOptions,
+                                key = { _, opt -> windowOptionReorderState.fullKey(opt) },
+                                contentType = { _, _ -> "side_window_option_row" }
+                            ) { idx, opt ->
+                                val isVisible = opt !in sideWindowCustomization.hiddenOptions
+                                val isDraggedOrSettling = windowOptionReorderState.isItemDragged(opt) ||
+                                    windowOptionReorderState.isItemSettling(opt)
+                                val animModifier = if (isDraggedOrSettling) {
+                                    Modifier
+                                } else {
+                                    Modifier.animateItem(
+                                        fadeInSpec = null,
+                                        placementSpec = spring(
+                                            dampingRatio = Spring.DampingRatioNoBouncy,
+                                            stiffness = Spring.StiffnessMediumLow
+                                        ),
+                                        fadeOutSpec = null
+                                    )
+                                }
+                                Box(
+                                    modifier = animModifier
+                                        .fillMaxWidth()
+                                        .zIndex(if (isDraggedOrSettling) 10f else 0f)
+                                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    ReorderableItemContainer(
+                                        state = windowOptionReorderState,
+                                        item = opt,
+                                        itemShape = RoundedCornerShape(12.dp),
+                                        enableRowLongPressDrag = true
+                                    ) { isDragged, dragHandle, rowDragModifier ->
+                                        val rowBg by animateColorAsState(
+                                            targetValue = when {
+                                                isDragged -> MaterialTheme.colorScheme.surfaceContainerHighest
+                                                isVisible -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                                else -> MaterialTheme.colorScheme.surfaceContainerLow
+                                            },
+                                            animationSpec = tween(durationMillis = 180),
+                                            label = "wo_row_bg"
+                                        )
+                                        val toggleOption = {
+                                            onUpdateSideWindowCustomization(
+                                                sideWindowCustomization.toggleOptionVisibility(opt, !isVisible)
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(rowBg)
+                                                .clickable(onClick = toggleOption)
+                                                .then(rowDragModifier)
+                                                .padding(start = 2.dp, end = 6.dp)
+                                                .testTag("side_window_opt_row_${opt.name}"),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            dragHandle(
+                                                "Hold to reorder ${opt.label}",
+                                                when {
+                                                    isDragged -> MaterialTheme.colorScheme.primary
+                                                    isVisible -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
+                                                }
+                                            )
+                                            Text(
+                                                text = "${idx + 1}.",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = if (isVisible) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.width(24.dp)
+                                            )
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(vertical = 4.dp)
+                                            ) {
+                                                Text(
+                                                    text = opt.label,
+                                                    style = MaterialTheme.typography.bodyMedium,
+                                                    color = if (isVisible) MaterialTheme.colorScheme.onSurface
+                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (!isVisible) {
+                                                    Text(
+                                                        text = "Hidden",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                            MinimalVisibilityToggle(
+                                                checked = isVisible,
+                                                contentDescription = if (isVisible) "Hide ${opt.label}" else "Show ${opt.label}",
+                                                onToggle = toggleOption,
+                                                modifier = Modifier.testTag("side_window_opt_vis_${opt.name}")
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // --- Window Options group footer ---
+                            item(key = "wo_footer") {
+                                Surface(
+                                    shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Spacer(modifier = Modifier.height(10.dp))
                                 }
                             }
                         }
@@ -2868,9 +3693,16 @@ private fun SettingsSubScreen(
                                     )
                                     SettingsSwitchRow(
                                         title = "New tab (+) icon",
-                                        subtitle = "Open a fresh tab directly from the search bar",
+                                        subtitle = "Show or hide the + New Tab button in the search bar",
                                         checked = toolbarCustomization.showNewTabIcon,
                                         onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showNewTabIcon = it)) },
+                                        showDivider = true
+                                    )
+                                    SettingsSwitchRow(
+                                        title = "Media grabber icon",
+                                        subtitle = "Show or hide the Media Grabber icon in the search bar",
+                                        checked = toolbarCustomization.showMediaGrabberIcon,
+                                        onCheckedChange = { onUpdateToolbarCustomization(toolbarCustomization.copy(showMediaGrabberIcon = it)) },
                                         showDivider = true
                                     )
                                     SettingsSwitchRow(
@@ -3617,7 +4449,7 @@ private fun SettingsSubScreen(
                     }
 
                     item {
-                        SettingsGroup("Blocked Elements (${elementRules.size})") {
+                        SettingsGroup("Saved Elements (${elementRules.size})") {
                             SettingsActionRow(
                                 title = "Add blocked element",
                                 subtitle = "Add a CSS selector rule manually",
@@ -4172,7 +5004,9 @@ private fun SettingsSubScreen(
                         onResetSiteSettings = onResetSiteSettings,
                         onOpenSiteUrl = onOpenSiteUrl,
                         onClearBrowsingData = onClearBrowsingData,
-                        onEndPrivateSession = onEndPrivateSession
+                        onEndPrivateSession = onEndPrivateSession,
+                        installedAppsCount = installedAppsCount,
+                        onOpenInstalledApps = onOpenInstalledApps
                     )
                 }
 
@@ -4330,40 +5164,117 @@ private fun SettingsSubScreen(
                         }
                     }
                     item {
-                        SettingsGroup("Toolbar") {
+                        val assignments = extraSettings.toolbarLongPressShortcuts
+                        val activeCount = ToolbarIconId.entries.count {
+                            resolveToolbarLongPressShortcut(assignments, it) != ToolbarQuickShortcut.NONE
+                        }
+                        SettingsGroup("Long Press on Toolbar") {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .combinedClickable(
-                                        onClick = { showToolbarActionDialog = true },
-                                        onLongClick = {
-                                            Toast.makeText(
-                                                context,
-                                                "Toolbar long-press: ${extraSettings.longPressToolbarAction}",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    )
-                                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                                    .padding(vertical = 12.dp),
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 16.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.SpaceBetween
                                 ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("Toolbar long-press action", style = MaterialTheme.typography.bodyLarge)
-                                        Text(
-                                            text = "Tap to set action, long-press to view",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
                                     Text(
-                                        text = extraSettings.longPressToolbarAction,
-                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-                                        color = MaterialTheme.colorScheme.primary
+                                        text = "Tap an icon to assign a shortcut",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.weight(1f)
                                     )
+                                    if (activeCount > 0) {
+                                        TextButton(
+                                            onClick = {
+                                                onUpdateExtraSettings(
+                                                    extraSettings.copy(
+                                                        toolbarLongPressShortcuts = defaultToolbarLongPressShortcuts()
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.testTag("gesture_toolbar_reset_button")
+                                        ) {
+                                            Text("Reset")
+                                        }
+                                    }
+                                }
+                                LazyRow(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 16.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    items(ToolbarIconId.entries, key = { it.id }) { iconId ->
+                                        val assigned = resolveToolbarLongPressShortcut(assignments, iconId)
+                                        val hasShortcut = assigned != ToolbarQuickShortcut.NONE
+                                        val isPicking = editingToolbarLongPressIcon == iconId
+                                        val containerColor = when {
+                                            isPicking || hasShortcut -> MaterialTheme.colorScheme.primaryContainer
+                                            else -> MaterialTheme.colorScheme.surfaceContainerHigh
+                                        }
+                                        val borderColor = when {
+                                            isPicking -> MaterialTheme.colorScheme.primary
+                                            hasShortcut -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f)
+                                        }
+                                        val iconTint = when {
+                                            isPicking || hasShortcut -> MaterialTheme.colorScheme.primary
+                                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                        val accessibilityLabel = if (hasShortcut) {
+                                            "${iconId.label} long-press: ${assigned.label}"
+                                        } else {
+                                            "${iconId.label} long-press: None"
+                                        }
+                                        Box(
+                                            contentAlignment = Alignment.Center,
+                                            modifier = Modifier
+                                                .minimumInteractiveComponentSize()
+                                                .size(48.dp)
+                                                .clip(CircleShape)
+                                                .clickable { editingToolbarLongPressIcon = iconId }
+                                                .semantics { contentDescription = accessibilityLabel }
+                                                .testTag("gesture_toolbar_icon_${iconId.id}")
+                                        ) {
+                                            Surface(
+                                                shape = CircleShape,
+                                                color = containerColor,
+                                                border = BorderStroke(
+                                                    width = if (isPicking) 2.dp else if (hasShortcut) 1.25.dp else 0.75.dp,
+                                                    color = borderColor
+                                                ),
+                                                modifier = Modifier.size(42.dp)
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    ToolbarIconPreviewGlyph(
+                                                        iconId = iconId,
+                                                        tint = iconTint,
+                                                        size = if (iconId == ToolbarIconId.HOME) 21.dp else 20.dp
+                                                    )
+                                                }
+                                            }
+                                            if (hasShortcut) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.TopEnd)
+                                                        .padding(top = 5.dp, end = 5.dp)
+                                                        .size(8.dp)
+                                                        .clip(CircleShape)
+                                                        .background(MaterialTheme.colorScheme.primary)
+                                                        .border(
+                                                            width = 1.dp,
+                                                            color = MaterialTheme.colorScheme.surface,
+                                                            shape = CircleShape
+                                                        )
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -5238,40 +6149,116 @@ private fun SettingsSubScreen(
         )
     }
 
-    if (showToolbarActionDialog) {
+    editingToolbarLongPressIcon?.let { iconId ->
+        val haptic = LocalHapticFeedback.current
+        val currentAssigned = resolveToolbarLongPressShortcut(extraSettings.toolbarLongPressShortcuts, iconId)
         AlertDialog(
-            onDismissRequest = { showToolbarActionDialog = false },
+            onDismissRequest = { editingToolbarLongPressIcon = null },
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Toolbar long-press action") },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            ToolbarIconPreviewGlyph(
+                                iconId = iconId,
+                                tint = MaterialTheme.colorScheme.primary,
+                                size = if (iconId == ToolbarIconId.HOME) 20.dp else 19.dp
+                            )
+                        }
+                    }
+                    Column {
+                        Text(
+                            text = iconId.label,
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
+                        )
+                        Text(
+                            text = "Long press shortcut",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
             text = {
-                Column {
-                    TOOLBAR_LONG_PRESS_OPTIONS.forEach { option ->
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    ToolbarQuickShortcut.entries.forEach { shortcut ->
+                        val isSelected = shortcut == currentAssigned
+                        val rowTint = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                        } else {
+                            Color.Transparent
+                        }
+                        val contentTint = if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else if (shortcut == ToolbarQuickShortcut.NONE) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(rowTint)
                                 .clickable {
-                                    onUpdateExtraSettings(extraSettings.copy(longPressToolbarAction = option))
-                                    showToolbarActionDialog = false
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    val updated = assignToolbarLongPressShortcut(
+                                        assignments = extraSettings.toolbarLongPressShortcuts,
+                                        icon = iconId,
+                                        shortcut = shortcut
+                                    )
+                                    onUpdateExtraSettings(extraSettings.copy(toolbarLongPressShortcuts = updated))
+                                    editingToolbarLongPressIcon = null
                                 }
-                                .padding(vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                                .testTag("toolbar_shortcut_option_${shortcut.id}"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            RadioButton(
-                                selected = extraSettings.longPressToolbarAction == option,
-                                onClick = {
-                                    onUpdateExtraSettings(extraSettings.copy(longPressToolbarAction = option))
-                                    showToolbarActionDialog = false
-                                }
+                            ToolbarQuickShortcutIcon(
+                                shortcut = shortcut,
+                                tint = contentTint,
+                                size = 20.dp
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(option, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = shortcut.label,
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
+                                ),
+                                color = contentTint,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Assigned",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                     }
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showToolbarActionDialog = false }) { Text("Close") }
+                TextButton(onClick = { editingToolbarLongPressIcon = null }) {
+                    Text("Close")
+                }
             }
         )
     }
@@ -6000,3 +6987,193 @@ private fun HorizontalIconShapeSelectorRow(
     }
 }
 
+@Composable
+private fun HorizontalSideWindowShapeSelectorRow(
+    selectedShape: SideWindowShortcutLayout,
+    onSelect: (SideWindowShortcutLayout) -> Unit
+) {
+    val options = remember { SideWindowShortcutLayout.selectableShapes }
+    val colors = MaterialTheme.colorScheme
+    LazyRow(
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("side_window_shape_selector_row"),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        items(options, key = { it.name }) { style ->
+            val isSelected = selectedShape.effectiveShape == style
+            val fillTint = if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.35f)
+            Surface(
+                modifier = Modifier
+                    .size(width = 86.dp, height = 68.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .clickable { onSelect(style) }
+                    .testTag("side_window_shape_${style.name.lowercase()}"),
+                shape = RoundedCornerShape(16.dp),
+                color = if (isSelected) colors.primaryContainer.copy(alpha = 0.72f) else colors.surfaceContainerHigh,
+                border = BorderStroke(
+                    width = if (isSelected) 2.dp else 1.dp,
+                    color = if (isSelected) colors.primary else colors.outlineVariant.copy(alpha = 0.6f)
+                )
+            ) {
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (isSelected) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(6.dp)
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(colors.primary)
+                        )
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.Center,
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        when (style) {
+                            SideWindowShortcutLayout.PILL,
+                            SideWindowShortcutLayout.COLORED -> Box(
+                                modifier = Modifier
+                                    .size(width = 36.dp, height = 18.dp)
+                                    .clip(CircleShape)
+                                    .background(fillTint)
+                            )
+                            SideWindowShortcutLayout.SQUARE -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(fillTint)
+                            )
+                            SideWindowShortcutLayout.MATERIAL -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(
+                                        RoundedCornerShape(
+                                            topStart = 9.dp,
+                                            topEnd = 3.dp,
+                                            bottomEnd = 9.dp,
+                                            bottomStart = 3.dp
+                                        )
+                                    )
+                                    .background(fillTint)
+                            )
+                            SideWindowShortcutLayout.ROUND -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(CircleShape)
+                                    .background(fillTint)
+                            )
+                            SideWindowShortcutLayout.SQUIRCLE -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(fillTint)
+                            )
+                            SideWindowShortcutLayout.NONE -> Box(
+                                modifier = Modifier
+                                    .size(22.dp)
+                                    .border(
+                                        1.5.dp,
+                                        if (isSelected) colors.primary else colors.onSurfaceVariant.copy(alpha = 0.45f),
+                                        RoundedCornerShape(6.dp)
+                                    )
+                            )
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = style.shortLabel,
+                            style = MaterialTheme.typography.labelSmall.copy(
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            ),
+                            color = if (isSelected) colors.onPrimaryContainer else colors.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinimalVisibilityToggle(
+    checked: Boolean,
+    contentDescription: String,
+    onToggle: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colors = MaterialTheme.colorScheme
+    val trackColor by animateColorAsState(
+        targetValue = if (checked) colors.primary else colors.surfaceContainerHighest,
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "min_toggle_track"
+    )
+    val trackBorder by animateColorAsState(
+        targetValue = if (checked) colors.primary else colors.outline.copy(alpha = 0.72f),
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "min_toggle_border"
+    )
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) colors.onPrimary else colors.onSurfaceVariant.copy(alpha = 0.78f),
+        animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
+        label = "min_toggle_thumb_color"
+    )
+    val thumbSize by animateDpAsState(
+        targetValue = if (checked) 16.dp else 12.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = 480f
+        ),
+        label = "min_toggle_thumb_size"
+    )
+    val thumbOffsetX by animateDpAsState(
+        targetValue = if (checked) 21.dp else 5.dp,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioMediumBouncy,
+            stiffness = 480f
+        ),
+        label = "min_toggle_thumb_offset"
+    )
+
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .clickable(
+                onClickLabel = contentDescription,
+                role = Role.Switch,
+                onClick = onToggle
+            )
+            .semantics {
+                this.contentDescription = contentDescription
+                this.role = Role.Switch
+                this.stateDescription = if (checked) "Visible" else "Hidden"
+            }
+            .padding(horizontal = 4.dp)
+    ) {
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .width(40.dp)
+                .height(22.dp)
+                .clip(CircleShape)
+                .background(trackColor, CircleShape)
+                .border(1.dp, trackBorder, CircleShape)
+        ) {
+            Box(
+                modifier = Modifier
+                    .offset(x = thumbOffsetX)
+                    .size(thumbSize)
+                    .clip(CircleShape)
+                    .background(thumbColor, CircleShape)
+            )
+        }
+    }
+}

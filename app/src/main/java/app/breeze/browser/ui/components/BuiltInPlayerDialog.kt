@@ -90,45 +90,58 @@ fun BuiltInPlayerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        Surface(
-            shape = RoundedCornerShape(24.dp),
-            color = Color.Black,
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
+                .fillMaxSize()
+                .windowInsetsPadding(
+                    WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            contentAlignment = Alignment.Center
         ) {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text(
-                        text = title.ifBlank { "Stream" },
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close player",
-                            tint = Color.White
+            val maxPlayerWidth = if (maxWidth >= 600.dp) 720.dp else 560.dp
+            val maxPlayerHeight = (maxHeight - 16.dp).coerceAtLeast(220.dp)
+            val videoHeight = (maxPlayerHeight - 72.dp).coerceIn(160.dp, 400.dp)
+            Surface(
+                shape = RoundedCornerShape(24.dp),
+                color = Color.Black,
+                modifier = Modifier
+                    .widthIn(max = maxPlayerWidth)
+                    .fillMaxWidth()
+                    .heightIn(max = maxPlayerHeight)
+            ) {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = title.ifBlank { "Stream" },
+                            style = MaterialTheme.typography.titleSmall,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
                         )
+                        IconButton(onClick = onDismiss) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close player",
+                                tint = Color.White
+                            )
+                        }
                     }
-                }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(250.dp)
-                        .background(Color.Black),
-                    contentAlignment = Alignment.Center
-                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(videoHeight)
+                            .background(Color.Black),
+                        contentAlignment = Alignment.Center
+                    ) {
                     AndroidView(
                         factory = { ctx ->
                             VideoView(ctx).apply {
@@ -215,6 +228,7 @@ fun BuiltInPlayerDialog(
                 }
             }
         }
+        }
     }
 }
 
@@ -263,12 +277,13 @@ fun VideoPlayerLauncherDialog(
                 ),
             contentAlignment = Alignment.Center
         ) {
+            val maxLauncherWidth = if (maxWidth >= 600.dp && maxHeight >= 500.dp) 400.dp else 380.dp
             Surface(
                 shape = RoundedCornerShape(24.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 tonalElevation = 6.dp,
                 modifier = Modifier
-                    .widthIn(max = 380.dp)
+                    .widthIn(max = maxLauncherWidth)
                     .fillMaxWidth()
                     .padding(horizontal = 24.dp, vertical = 12.dp)
                     .heightIn(max = (maxHeight - 24.dp).coerceAtLeast(220.dp))

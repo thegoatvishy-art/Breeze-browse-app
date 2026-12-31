@@ -79,6 +79,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,12 +135,25 @@ fun DownloadsPanel(
     onChangeDownloadParts: (Long, Int) -> Unit = { _, _ -> },
     onPauseAll: () -> Unit = {},
     onResumeAll: () -> Unit = {},
+    initialTabIndex: Int = 0,
+    initialTabToken: Int = 0,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
+    val safeInitialTab = initialTabIndex.coerceIn(0, 2)
+    val pagerState = rememberPagerState(initialPage = safeInitialTab, pageCount = { 3 })
+    var selectedTabIndex by rememberSaveable { mutableIntStateOf(safeInitialTab) }
     val scope = rememberCoroutineScope()
+
+    LaunchedEffect(initialTabToken) {
+        if (initialTabToken > 0) {
+            val target = initialTabIndex.coerceIn(0, 2)
+            selectedTabIndex = target
+            if (pagerState.currentPage != target) {
+                pagerState.scrollToPage(target)
+            }
+        }
+    }
 
     var selectedCategory by remember { mutableStateOf(DownloadCategory.ALL) }
     var selectMode by remember { mutableStateOf(false) }
@@ -646,24 +660,29 @@ fun DownloadsPanel(
                     actions = {
                         IconButton(
                             onClick = onOpenNewDownloadDialog,
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            modifier = Modifier.testTag("downloads_add_button")
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "New download"
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(34.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "New download",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
                         }
-                        Spacer(modifier = Modifier.width(2.dp))
                         IconButton(
                             onClick = {
                                 onToggleViewMode(
                                     if (viewMode == DownloadsViewMode.LIST) DownloadsViewMode.GRID else DownloadsViewMode.LIST
                                 )
-                            },
-                            modifier = Modifier.size(36.dp)
+                            }
                         ) {
                             Icon(
                                 imageVector = if (viewMode == DownloadsViewMode.LIST) BreezeIcons.GridView else BreezeIcons.ListView,
@@ -672,8 +691,7 @@ fun DownloadsPanel(
                             )
                         }
                         IconButton(
-                            onClick = onOpenDownloadSettings,
-                            modifier = Modifier.size(36.dp)
+                            onClick = onOpenDownloadSettings
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Settings,
@@ -903,7 +921,7 @@ fun DownloadsPanel(
     schedulingItem?.let { item ->
         AnalogClockTimeDialog(
             initialHHMM = item.scheduleTime.ifBlank { downloadSettings.defaultScheduleHHMM },
-            title = "Schedule \"${item.fileName}\"",
+            title = "Schedule \"${item.displayName}\"",
             onDismiss = { schedulingItem = null },
             onConfirm = { hhmm ->
                 onUpdateSchedule(item.id, hhmm)
@@ -926,7 +944,7 @@ fun DownloadsPanel(
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PropertyRow("Name", item.fileName)
+                    PropertyRow("Name", item.displayName)
                     PropertyRow("Status", item.status)
                     PropertyRow(
                         "Size",
@@ -979,7 +997,7 @@ fun DownloadsPanel(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Replace an expired or broken URL for \"${item.fileName}\". Downloaded progress (${fmtBytes(item.downloadedBytes)}) will be preserved and resumed when supported.",
+                        text = "Replace an expired or broken URL for \"${item.displayName}\". The new link will be checked for compatibility first — downloaded progress (${fmtBytes(item.downloadedBytes)}) stays protected.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1010,7 +1028,7 @@ fun DownloadsPanel(
     }
 
     changePartsItem?.let { item ->
-        var targetParts by remember(item.id) { mutableIntStateOf(item.customParts.coerceIn(1, 16)) }
+        var targetParts by remember(item.id) { mutableIntStateOf(item.customParts.coerceIn(1, 32)) }
         AlertDialog(
             onDismissRequest = { changePartsItem = null },
             modifier = Modifier.widthIn(max = 380.dp),
@@ -1045,8 +1063,8 @@ fun DownloadsPanel(
                             style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold)
                         )
                         androidx.compose.material3.FilledTonalIconButton(
-                            onClick = { if (targetParts < 16) targetParts++ },
-                            enabled = targetParts < 16 && canSplit
+                            onClick = { if (targetParts < 32) targetParts++ },
+                            enabled = targetParts < 32 && canSplit
                         ) {
                             Text("+", style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold))
                         }
@@ -1060,6 +1078,12 @@ fun DownloadsPanel(
                     } else if (item.effectiveResumeState == ResumeSupportState.UNKNOWN) {
                         Text(
                             text = "Server resume support has not been verified yet. Parts will apply if Range requests are accepted.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "All downloaded bytes stay intact when increasing or decreasing parts.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1329,7 +1353,7 @@ private fun ActiveDownloadCard(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = item.fileName,
+                        text = item.displayName,
                         style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -1529,7 +1553,7 @@ private fun ScheduledDownloadsTab(
                         }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = item.fileName,
+                                text = item.displayName,
                                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
@@ -1733,7 +1757,7 @@ private fun LibraryDownloadsTab(
                                             }
                                         }
                                         Text(
-                                            text = item.fileName,
+                                            text = item.displayName,
                                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                             maxLines = 2,
                                             overflow = TextOverflow.Ellipsis
@@ -1785,7 +1809,7 @@ private fun LibraryDownloadsTab(
                                     }
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = item.fileName,
+                                            text = item.displayName,
                                             style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -2145,17 +2169,13 @@ private fun EmptyDownloadsState(title: String, subtitle: String) {
 
 private fun buildPartsProgress(item: DownloadItem, ratio: Float): List<Float> {
     if (item.effectiveResumeState == ResumeSupportState.UNSUPPORTED) return listOf(ratio)
-    val count = (if (item.activeParts > 0) item.activeParts else item.customParts).coerceIn(1, 16)
+    val count = (if (item.activeParts > 0) item.activeParts else item.customParts).coerceIn(1, 32)
     if (item.partsProgress.isNotEmpty()) {
-        return item.partsProgress.take(16)
+        return item.partsProgress.take(32)
     }
     if (ratio <= 0f) return List(count) { 0f }
     if (ratio >= 1f) return List(count) { 1f }
-    val seed = (item.id % 13).toDouble()
-    return List(count) { i ->
-        val wobble = (sin(i * 1.7 + seed) * 0.1).toFloat()
-        (ratio + wobble).coerceIn(0f, 1f)
-    }
+    return List(count) { ratio.coerceIn(0f, 1f) }
 }
 
 private fun fmtBytes(bytes: Long): String = DownloadNotificationManager.fmtBytes(bytes)

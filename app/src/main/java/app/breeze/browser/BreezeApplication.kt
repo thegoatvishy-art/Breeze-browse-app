@@ -17,8 +17,8 @@ import app.breeze.browser.data.MediaPreviewLoader
 class BreezeApplication : Application() {
     override fun onCreate() {
         super.onCreate()
-        CrashDiagnosticsLogger.install(this)
-        GuestSessionManager.cleanupAbandonedSessions(this)
+        CrashDiagnosticsLogger.install(this, deferDiskWork = true)
+        GuestSessionManager.cleanupAbandonedSessionsAsync(this)
         val isLowRam = runCatching {
             (getSystemService(ACTIVITY_SERVICE) as? ActivityManager)?.isLowRamDevice == true
         }.getOrDefault(false)

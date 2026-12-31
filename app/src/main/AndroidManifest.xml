@@ -36,7 +36,8 @@
         android:supportsRtl="true"
         android:theme="@style/Theme.BreezeBrowser"
         android:usesCleartextTraffic="true"
-        android:hardwareAccelerated="true">
+        android:hardwareAccelerated="true"
+        android:enableOnBackInvokedCallback="true">
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -73,5 +74,17 @@
                 <data android:scheme="https" />
             </intent-filter>
         </activity>
+
+        <activity
+            android:name=".webapp.WebAppActivity"
+            android:exported="true"
+            android:launchMode="standard"
+            android:documentLaunchMode="intoExisting"
+            android:taskAffinity=""
+            android:excludeFromRecents="false"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|uiMode|density"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.BreezeBrowser" />
     </application>
 </manifest>

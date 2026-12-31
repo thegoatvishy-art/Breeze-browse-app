@@ -27,7 +27,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_easylist",
             name = "EasyList",
-            enabled = false,
+            enabled = true,
             url = "https://easylist.to/easylist/easylist.txt",
             isBuiltIn = true,
             regionLabel = "Global · English Ads"
@@ -35,7 +35,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_adguard_base",
             name = "AdGuard Base Filter",
-            enabled = false,
+            enabled = true,
             url = "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
             isBuiltIn = true,
             regionLabel = "Global · Strong Base"
@@ -43,7 +43,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_easyprivacy",
             name = "EasyPrivacy",
-            enabled = false,
+            enabled = true,
             url = "https://easylist.to/easylist/easyprivacy.txt",
             isBuiltIn = true,
             regionLabel = "Global · Trackers"
@@ -51,7 +51,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_ublock_filters",
             name = "uBlock Filters",
-            enabled = false,
+            enabled = true,
             url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
             isBuiltIn = true,
             regionLabel = "Global · Core Rules"
@@ -59,7 +59,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_fanboy_annoyance",
             name = "Fanboy's Annoyance List",
-            enabled = false,
+            enabled = true,
             url = "https://easylist.to/easylist/fanboy-annoyance.txt",
             isBuiltIn = true,
             regionLabel = "Global · Popups & Nags"
@@ -67,7 +67,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_fanboy_social",
             name = "Fanboy's Social Blocking",
-            enabled = false,
+            enabled = true,
             url = "https://easylist.to/easylist/fanboy-social.txt",
             isBuiltIn = true,
             regionLabel = "Global · Social Widgets"
@@ -75,7 +75,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_adguard_mobile",
             name = "AdGuard Mobile Ads",
-            enabled = false,
+            enabled = true,
             url = "https://raw.githubusercontent.com/AdguardTeam/FiltersRegistry/master/filters/filter_11_Mobile/filter.txt",
             isBuiltIn = true,
             regionLabel = "Global · Mobile Ads"
@@ -83,7 +83,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_ublock_badware",
             name = "uBlock Badware Risks",
-            enabled = false,
+            enabled = true,
             url = "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
             isBuiltIn = true,
             regionLabel = "Global · Malware & Scams"
@@ -91,7 +91,7 @@ object FilterSubscriptionManager {
         AdBlockSubscriptionSource(
             id = "builtin_indianlist",
             name = "IndianList (Regional)",
-            enabled = false,
+            enabled = true,
             url = "https://easylist-downloads.adblockplus.org/indianlist.txt",
             isBuiltIn = true,
             regionLabel = "India · Regional Ads"

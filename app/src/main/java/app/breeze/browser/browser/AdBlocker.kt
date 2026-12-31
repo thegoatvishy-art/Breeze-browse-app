@@ -14,6 +14,7 @@ import app.breeze.browser.browser.adblock.KotlinAdBlockEngine
 import app.breeze.browser.browser.adblock.WebViewAdBlockAdapter
 
 import app.breeze.browser.browser.adblock.LinkShortenerHandler
+import app.breeze.browser.browser.adblock.SiteBlockCounts
 import app.breeze.browser.browser.adblock.UrlTrackingCleaner
 
 /**
@@ -72,6 +73,8 @@ object AdBlocker {
     fun blockedCount(): Long = engine.blockedCount()
 
     fun stats(): FilterListStats = engine.stats()
+
+    fun siteBlockCountsForHost(host: String): SiteBlockCounts = engine.siteBlockCountsForHost(host)
 
     fun normalizeFilterDomain(line: String): String? = engine.normalizeFilterDomain(line)
 

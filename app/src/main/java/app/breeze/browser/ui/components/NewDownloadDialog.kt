@@ -1,18 +1,24 @@
 package app.breeze.browser.ui.components
 
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -43,6 +49,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,6 +78,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -82,6 +90,7 @@ import app.breeze.browser.R
 import app.breeze.browser.browser.MultiPartDownloader
 import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.NewDownloadDraft
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -168,7 +177,17 @@ fun NewDownloadDialog(
         val rawExt = draft?.fileExt?.removePrefix(".")?.trim()?.lowercase(Locale.ROOT)
             ?.ifBlank { initialNameSplit.second }
             ?: initialNameSplit.second
-        val cleaned = if (rawExt == "bin" && initialExplicitUrlExt != "bin") "" else rawExt
+        val cleaned = if (
+            MultiPartDownloader.isAmbiguousExtension(rawExt) &&
+            initialExplicitUrlExt.isNotBlank() &&
+            !MultiPartDownloader.isAmbiguousExtension(initialExplicitUrlExt)
+        ) {
+            initialExplicitUrlExt
+        } else if (rawExt == "bin" && initialExplicitUrlExt != "bin") {
+            ""
+        } else {
+            rawExt
+        }
         mutableStateOf(cleaned)
     }
     var mimeType by remember(draft) { mutableStateOf(draft?.mimeType.orEmpty()) }
@@ -210,27 +229,6 @@ fun NewDownloadDialog(
         }
     }
 
-    fun pasteFromClipboard() {
-        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
-        if (text.isNotEmpty()) {
-            url = text
-            isFetched = false
-            userEditedName = false
-            userEditedExt = false
-            statusBadge = "Link ready"
-            val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
-                rawName = "",
-                url = text,
-                mimeType = mimeType
-            )
-            if (splitExt.isNotBlank()) fileExt = splitExt
-            if (fileName.isBlank() && splitBase.isNotBlank() && splitBase != "download") {
-                fileName = splitBase
-            }
-        }
-    }
-
     suspend fun runProbeAndApply(targetUrl: String, overwriteUserEdits: Boolean) {
         isFetching = true
         statusBadge = "Fetching..."
@@ -261,7 +259,9 @@ fun NewDownloadDialog(
         val resolvedExt = res.extension.removePrefix(".").trim().lowercase(Locale.ROOT)
             .ifBlank { splitExt }
         if ((overwriteUserEdits || !userEditedExt) && resolvedExt.isNotBlank()) {
-            if (resolvedExt != "bin" || fileExt.isBlank()) {
+            val currentAmbiguous = fileExt.isBlank() || MultiPartDownloader.isAmbiguousExtension(fileExt)
+            val resolvedAmbiguous = MultiPartDownloader.isAmbiguousExtension(resolvedExt)
+            if (!resolvedAmbiguous || currentAmbiguous) {
                 fileExt = resolvedExt
             }
         }
@@ -272,6 +272,56 @@ fun NewDownloadDialog(
             res.supportsRange -> "Range OK"
             else -> "Ready"
         }
+    }
+
+    fun pasteFromClipboard() {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString()?.trim().orEmpty()
+        if (text.isNotEmpty()) {
+            url = text
+            isFetched = false
+            userEditedName = false
+            userEditedExt = false
+            fileName = ""
+            fileExt = ""
+            mimeType = ""
+            estBytes = 0L
+            statusBadge = "Link ready"
+            val (splitBase, splitExt) = MultiPartDownloader.splitFileNameAndExt(
+                rawName = "",
+                url = text,
+                mimeType = ""
+            )
+            if (splitExt.isNotBlank()) fileExt = splitExt
+            if (splitBase.isNotBlank() && splitBase != "download") {
+                fileName = splitBase
+            }
+            if (text.startsWith("http://", true) || text.startsWith("https://", true)) {
+                scope.launch {
+                    runProbeAndApply(text, overwriteUserEdits = false)
+                }
+            }
+        }
+    }
+
+    val openedFromWebsite = remember(draft) { !draft?.url.isNullOrBlank() }
+    val isCopyLinkMode = openedFromWebsite && url.isNotBlank()
+    var linkCopiedFeedback by remember(draft) { mutableStateOf(false) }
+
+    LaunchedEffect(linkCopiedFeedback) {
+        if (linkCopiedFeedback) {
+            delay(1_500L)
+            linkCopiedFeedback = false
+        }
+    }
+
+    fun copyLinkToClipboard() {
+        val activeUrl = url.trim()
+        if (activeUrl.isEmpty()) return
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+        cm.setPrimaryClip(ClipData.newPlainText("Download link", activeUrl))
+        linkCopiedFeedback = true
+        Toast.makeText(context, "Link copied", Toast.LENGTH_SHORT).show()
     }
 
     fun performFetch() {
@@ -294,7 +344,7 @@ fun NewDownloadDialog(
                 fileName.equals("downloadfile", true) ||
                 fileName.equals("media", true) ||
                 fileExt.isBlank() ||
-                (fileExt == "bin" && MultiPartDownloader.extractExt(target) != "bin")
+                MultiPartDownloader.isAmbiguousExtension(fileExt)
             if (needsMetadataProbe) {
                 runProbeAndApply(target, overwriteUserEdits = false)
             }
@@ -312,8 +362,18 @@ fun NewDownloadDialog(
 
     fun cleanExtForSubmit(nameValue: String, urlValue: String): String {
         val manual = fileExt.trim().removePrefix(".").lowercase(Locale.ROOT)
-        if (manual.isNotBlank()) return manual
-        return MultiPartDownloader.splitFileNameAndExt(nameValue, urlValue, mimeType).second
+        val detected = MultiPartDownloader.splitFileNameAndExt(nameValue, urlValue, mimeType).second
+        if (manual.isNotBlank()) {
+            if (!userEditedExt &&
+                MultiPartDownloader.isAmbiguousExtension(manual) &&
+                detected.isNotBlank() &&
+                !MultiPartDownloader.isAmbiguousExtension(detected)
+            ) {
+                return detected
+            }
+            return manual
+        }
+        return detected
     }
 
     fun cleanBaseNameForSubmit(nameValue: String, urlValue: String): String {
@@ -549,24 +609,57 @@ fun NewDownloadDialog(
                                                 .size(26.dp)
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
-                                                .clickable { pasteFromClipboard() },
+                                                .testTag("download_link_action_button")
+                                                .clickable {
+                                                    if (isCopyLinkMode) copyLinkToClipboard() else pasteFromClipboard()
+                                                },
                                             contentAlignment = Alignment.Center
                                         ) {
-                                            Icon(
-                                                painter = painterResource(R.drawable.ic_copy),
-                                                contentDescription = "Paste from clipboard",
-                                                tint = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.size(13.dp)
-                                            )
+                                            AnimatedContent(
+                                                targetState = when {
+                                                    isCopyLinkMode && linkCopiedFeedback -> "copied"
+                                                    isCopyLinkMode -> "copy"
+                                                    else -> "paste"
+                                                },
+                                                transitionSpec = {
+                                                    fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                                },
+                                                label = "link_action_icon_landscape"
+                                            ) { mode ->
+                                                when (mode) {
+                                                    "copied" -> Icon(
+                                                        imageVector = Icons.Rounded.Check,
+                                                        contentDescription = "Link copied",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    "copy" -> Icon(
+                                                        painter = painterResource(R.drawable.ic_copy),
+                                                        contentDescription = "Copy download link",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    else -> Icon(
+                                                        painter = painterResource(R.drawable.ic_paste),
+                                                        contentDescription = "Paste link from clipboard",
+                                                        tint = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
+                                            }
                                         }
                                         Spacer(modifier = Modifier.width(7.dp))
                                         BasicTextField(
                                             value = url,
                                             onValueChange = { next ->
+                                                val changed = next.trim() != url.trim()
                                                 url = next
-                                                val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
-                                                if (se.isNotBlank() && !userEditedExt && fileExt.isBlank()) fileExt = se
-                                                if (sb.isNotBlank() && sb != "download" && !userEditedName && fileName.isBlank()) {
+                                                if (changed) isFetched = false
+                                                val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, if (changed) "" else mimeType)
+                                                if (!userEditedExt && se.isNotBlank() && (!MultiPartDownloader.isAmbiguousExtension(se) || fileExt.isBlank())) {
+                                                    fileExt = se
+                                                }
+                                                if (sb.isNotBlank() && sb != "download" && !userEditedName && (fileName.isBlank() || changed)) {
                                                     fileName = sb
                                                 }
                                             },
@@ -991,8 +1084,8 @@ fun NewDownloadDialog(
                     color = MaterialTheme.colorScheme.surfaceContainerLow,
                     border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
                     modifier = Modifier
-                        .fillMaxWidth()
                         .widthIn(max = 420.dp)
+                        .fillMaxWidth()
                         .heightIn(max = maxDialogHeight)
                         .graphicsLayer {
                             val p = animProgress.value.coerceIn(0f, 1f)
@@ -1083,32 +1176,66 @@ fun NewDownloadDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(start = 6.dp, end = 14.dp),
+                                .padding(start = 0.dp, end = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .size(36.dp)
                                     .clip(CircleShape)
                                     .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
-                                    .clickable { pasteFromClipboard() },
+                                    .testTag("download_link_action_button")
+                                    .clickable {
+                                        if (isCopyLinkMode) copyLinkToClipboard() else pasteFromClipboard()
+                                    },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    painter = painterResource(R.drawable.ic_copy),
-                                    contentDescription = "Paste from clipboard",
-                                    tint = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                AnimatedContent(
+                                    targetState = when {
+                                        isCopyLinkMode && linkCopiedFeedback -> "copied"
+                                        isCopyLinkMode -> "copy"
+                                        else -> "paste"
+                                    },
+                                    transitionSpec = {
+                                        fadeIn(tween(150)) togetherWith fadeOut(tween(120))
+                                    },
+                                    label = "link_action_icon_portrait"
+                                ) { mode ->
+                                    when (mode) {
+                                        "copied" -> Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = "Link copied",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        "copy" -> Icon(
+                                            painter = painterResource(R.drawable.ic_copy),
+                                            contentDescription = "Copy download link",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        else -> Icon(
+                                            painter = painterResource(R.drawable.ic_paste),
+                                            contentDescription = "Paste link from clipboard",
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
                             }
-                            Spacer(modifier = Modifier.width(10.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
                             BasicTextField(
                                 value = url,
                                 onValueChange = { next ->
+                                    val changed = next.trim() != url.trim()
                                     url = next
-                                    val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, mimeType)
-                                    if (se.isNotBlank() && !userEditedExt && fileExt.isBlank()) fileExt = se
-                                    if (sb.isNotBlank() && sb != "download" && !userEditedName && fileName.isBlank()) {
+                                    if (changed) isFetched = false
+                                    val (sb, se) = MultiPartDownloader.splitFileNameAndExt("", next, if (changed) "" else mimeType)
+                                    if (!userEditedExt && se.isNotBlank() && (!MultiPartDownloader.isAmbiguousExtension(se) || fileExt.isBlank())) {
+                                        fileExt = se
+                                    }
+                                    if (sb.isNotBlank() && sb != "download" && !userEditedName && (fileName.isBlank() || changed)) {
                                         fileName = sb
                                     }
                                 },

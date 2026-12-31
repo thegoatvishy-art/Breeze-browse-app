@@ -209,4 +209,166 @@ object PerSiteDashboardBuilder {
             }
         )
     }
+
+    fun summarizePermissionsCompact(
+        isHome: Boolean,
+        sitePermissions: List<SitePermissionRecord>
+    ): String {
+        if (isHome) return "Manage default site rules in Site Settings"
+        if (sitePermissions.isEmpty()) return "Default rules · Tap to manage in Site Settings"
+        val allowed = sitePermissions.count { it.decision == PermissionDecision.ALLOW }
+        val blocked = sitePermissions.count { it.decision == PermissionDecision.BLOCK }
+        val customDetails = sitePermissions.take(2).joinToString(" · ") { "${it.permission.title}: ${it.decision.label}" }
+        return if (sitePermissions.size <= 2) {
+            customDetails
+        } else {
+            val parts = buildList {
+                if (allowed > 0) add("$allowed allowed")
+                if (blocked > 0) add("$blocked blocked")
+                val ask = sitePermissions.size - allowed - blocked
+                if (ask > 0) add("$ask ask")
+            }
+            parts.joinToString(" · ")
+        }
+    }
+
+    fun evaluateCertificateOverview(
+        isHome: Boolean,
+        isHttps: Boolean,
+        hasCertificate: Boolean,
+        issuedTo: String?,
+        issuedBy: String?,
+        validNotBeforeMs: Long?,
+        validNotAfterMs: Long?,
+        nowMs: Long = System.currentTimeMillis()
+    ): CertificateOverviewInfo {
+        if (isHome) {
+            return CertificateOverviewInfo(
+                available = false,
+                validity = CertificateValidityStatus.NOT_APPLICABLE,
+                validityLabel = "Built-in page · No TLS certificate",
+                domain = null,
+                issuer = null,
+                validNotAfterMs = null
+            )
+        }
+        if (!isHttps) {
+            return CertificateOverviewInfo(
+                available = false,
+                validity = CertificateValidityStatus.NOT_APPLICABLE,
+                validityLabel = "Not encrypted (HTTP)",
+                domain = null,
+                issuer = null,
+                validNotAfterMs = null
+            )
+        }
+        if (!hasCertificate) {
+            return CertificateOverviewInfo(
+                available = false,
+                validity = CertificateValidityStatus.UNAVAILABLE,
+                validityLabel = "Unavailable from WebView",
+                domain = null,
+                issuer = null,
+                validNotAfterMs = null
+            )
+        }
+        val validity = when {
+            validNotAfterMs != null && nowMs > validNotAfterMs -> CertificateValidityStatus.EXPIRED
+            validNotBeforeMs != null && nowMs < validNotBeforeMs -> CertificateValidityStatus.NOT_YET_VALID
+            else -> CertificateValidityStatus.VALID
+        }
+        val validityLabel = when (validity) {
+            CertificateValidityStatus.VALID -> "Valid"
+            CertificateValidityStatus.EXPIRED -> "Expired"
+            CertificateValidityStatus.NOT_YET_VALID -> "Not yet valid"
+            else -> "Unavailable"
+        }
+        return CertificateOverviewInfo(
+            available = true,
+            validity = validity,
+            validityLabel = validityLabel,
+            domain = issuedTo?.trim()?.takeIf { it.isNotEmpty() },
+            issuer = issuedBy?.trim()?.takeIf { it.isNotEmpty() },
+            validNotAfterMs = validNotAfterMs
+        )
+    }
+}
+
+data class TabSecurityTelemetry(
+    val mixedContentCount: Int = 0,
+    val mixedContentBlockedCount: Int = 0,
+    val sslWarningCount: Int = 0,
+    val lastSslWarningReason: String = ""
+)
+
+enum class CertificateValidityStatus {
+    VALID,
+    EXPIRED,
+    NOT_YET_VALID,
+    UNAVAILABLE,
+    NOT_APPLICABLE
+}
+
+data class CertificateOverviewInfo(
+    val available: Boolean,
+    val validity: CertificateValidityStatus,
+    val validityLabel: String,
+    val domain: String?,
+    val issuer: String?,
+    val validNotAfterMs: Long?
+)
+
+enum class AdaptiveWindowMode {
+    PORTRAIT_COMPACT,
+    LANDSCAPE_COMPACT,
+    DESKTOP_EXPANDED
+}
+
+data class SecurityWindowLayoutSpec(
+    val mode: AdaptiveWindowMode,
+    val useTwoColumns: Boolean,
+    val pinFooterActions: Boolean,
+    val cardMaxWidthDp: Int,
+    val cardMaxHeightDp: Int,
+    val cardCornerRadiusDp: Int
+)
+
+fun resolveSecurityWindowLayout(
+    availableWidthDp: Float,
+    availableHeightDp: Float
+): SecurityWindowLayoutSpec {
+    val safeW = availableWidthDp.coerceAtLeast(280f)
+    val safeH = availableHeightDp.coerceAtLeast(220f)
+    val mode = when {
+        safeW >= 600f && safeH >= 500f -> AdaptiveWindowMode.DESKTOP_EXPANDED
+        safeW > safeH && safeW >= 480f -> AdaptiveWindowMode.LANDSCAPE_COMPACT
+        safeH < 500f && safeW >= 480f -> AdaptiveWindowMode.LANDSCAPE_COMPACT
+        else -> AdaptiveWindowMode.PORTRAIT_COMPACT
+    }
+    return when (mode) {
+        AdaptiveWindowMode.DESKTOP_EXPANDED -> SecurityWindowLayoutSpec(
+            mode = mode,
+            useTwoColumns = false,
+            pinFooterActions = false,
+            cardMaxWidthDp = 420,
+            cardMaxHeightDp = (safeH - 32f).toInt().coerceIn(280, 640),
+            cardCornerRadiusDp = 24
+        )
+        AdaptiveWindowMode.LANDSCAPE_COMPACT -> SecurityWindowLayoutSpec(
+            mode = mode,
+            useTwoColumns = false,
+            pinFooterActions = false,
+            cardMaxWidthDp = (safeW - 24f).toInt().coerceIn(280, 368),
+            cardMaxHeightDp = (safeH - 16f).toInt().coerceIn(210, 440),
+            cardCornerRadiusDp = 22
+        )
+        AdaptiveWindowMode.PORTRAIT_COMPACT -> SecurityWindowLayoutSpec(
+            mode = mode,
+            useTwoColumns = false,
+            pinFooterActions = false,
+            cardMaxWidthDp = (safeW - 24f).toInt().coerceIn(280, 420),
+            cardMaxHeightDp = (safeH - 24f).toInt().coerceIn(220, 640),
+            cardCornerRadiusDp = 24
+        )
+    }
 }

@@ -1,0 +1,6 @@
+Dark Reader JavaScript runtime (darkreader.js)
+Version: 4.9.135
+Source: https://github.com/darkreader/darkreader
+npm package: darkreader@4.9.135
+License: MIT (see LICENSE in this directory)
+Copyright (c) 2026 Dark Reader Ltd.

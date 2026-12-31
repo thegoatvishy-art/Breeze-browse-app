@@ -75,6 +75,8 @@ class KotlinAdBlockEngine(
     private val mainFrameEvaluatedCount = AtomicLong(0L)
     private val serviceWorkerInspectedCount = AtomicLong(0L)
     private val serviceWorkerBlockedCount = AtomicLong(0L)
+    private val perHostAdsCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private val perHostTrackerCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
 
     init {
         if (includeBuiltinDefaults) {
@@ -227,7 +229,7 @@ class KotlinAdBlockEngine(
             val cached = synchronized(snap.decisionCache) { snap.decisionCache[cacheKey] }
             if (cached != null) {
                 cacheHits.incrementAndGet()
-                if (cached.blocked) recordVerifiedBlock(cached.trafficClass)
+                if (cached.blocked) recordVerifiedBlock(cached.trafficClass, docHost)
                 return if (cached.fromCache) cached else cached.copy(fromCache = true)
             }
             cacheMisses.incrementAndGet()
@@ -323,7 +325,7 @@ class KotlinAdBlockEngine(
             }
         }
         if (result.blocked) {
-            recordVerifiedBlock(result.trafficClass)
+            recordVerifiedBlock(result.trafficClass, docHost)
         }
         return result
     }
@@ -386,7 +388,7 @@ class KotlinAdBlockEngine(
 
         val impHit = findMatchingRule(snap.importantBlocks, evalReq, lowerUrl, targetHost, docHost, isThirdParty, urlTokens)
         if (impHit != null && shouldTriggerMainFrameBlock(impHit, evalReq, targetHost, isThirdParty)) {
-            recordVerifiedBlock(impHit.trafficClass)
+            recordVerifiedBlock(impHit.trafficClass, docHost.ifEmpty { targetHost })
             return FilterMatchResult(
                 blocked = true,
                 action = FilterAction.BLOCK,
@@ -398,7 +400,7 @@ class KotlinAdBlockEngine(
 
         val normHit = findMatchingRule(snap.normalBlocks, evalReq, lowerUrl, targetHost, docHost, isThirdParty, urlTokens)
         if (normHit != null && shouldTriggerMainFrameBlock(normHit, evalReq, targetHost, isThirdParty)) {
-            recordVerifiedBlock(normHit.trafficClass)
+            recordVerifiedBlock(normHit.trafficClass, docHost.ifEmpty { targetHost })
             return FilterMatchResult(
                 blocked = true,
                 action = FilterAction.BLOCK,
@@ -488,12 +490,20 @@ class KotlinAdBlockEngine(
         return false
     }
 
-    private fun recordVerifiedBlock(trafficClass: RuleTrafficClass) {
+    private fun recordVerifiedBlock(trafficClass: RuleTrafficClass, docHost: String = "") {
         blockedCounter.incrementAndGet()
-        if (trafficClass == RuleTrafficClass.TRACKER) {
+        val isTracker = trafficClass == RuleTrafficClass.TRACKER
+        if (isTracker) {
             trackersBlockedCounter.incrementAndGet()
         } else {
             adsBlockedCounter.incrementAndGet()
+        }
+        val cleanHost = DomainMatcher.canonicalHost(docHost)
+        if (cleanHost.isNotEmpty()) {
+            val map = if (isTracker) perHostTrackerCounters else perHostAdsCounters
+            if (map.size < 512 || map.containsKey(cleanHost)) {
+                map.computeIfAbsent(cleanHost) { AtomicLong(0L) }.incrementAndGet()
+            }
         }
     }
 
@@ -521,6 +531,17 @@ class KotlinAdBlockEngine(
         mainFrameEvaluatedCount.set(0L)
         serviceWorkerInspectedCount.set(0L)
         serviceWorkerBlockedCount.set(0L)
+        perHostAdsCounters.clear()
+        perHostTrackerCounters.clear()
+    }
+
+    override fun siteBlockCountsForHost(host: String): SiteBlockCounts {
+        val cleanHost = DomainMatcher.canonicalHost(host)
+        if (cleanHost.isEmpty()) return SiteBlockCounts()
+        return SiteBlockCounts(
+            adsBlocked = perHostAdsCounters[cleanHost]?.get() ?: 0L,
+            trackersBlocked = perHostTrackerCounters[cleanHost]?.get() ?: 0L
+        )
     }
 
     override fun blockedCount(): Long = blockedCounter.get()

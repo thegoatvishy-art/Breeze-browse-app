@@ -24,7 +24,7 @@ class BreezeUpgradesTest {
     @Test
     fun soundSettingsDefaultsAndEventMapping() {
         val defaults = SoundSettingsState()
-        assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.HOME_SWIPE_SEARCH, defaults))
+        assertFalse(BreezeSoundEffects.isEnabled(BreezeSoundEvent.HOME_SWIPE_SEARCH, defaults))
         assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.DOWNLOAD_COMPLETE, defaults))
         assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.DOWNLOAD_START, defaults))
         assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.PAGE_SWIPE_REFRESH, defaults))
@@ -32,18 +32,38 @@ class BreezeUpgradesTest {
         assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.TAB_SWIPE, defaults))
         assertFalse(BreezeSoundEffects.isEnabled(BreezeSoundEvent.TAP, defaults))
 
-        val tapEnabled = defaults.copy(tapSound = true, tabCloseSound = false)
+        val tapEnabled = defaults.copy(tapSound = true, tabCloseSound = false, homeSwipeSearchSound = true)
         assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.TAP, tapEnabled))
+        assertTrue(BreezeSoundEffects.isEnabled(BreezeSoundEvent.HOME_SWIPE_SEARCH, tapEnabled))
         assertFalse(BreezeSoundEffects.isEnabled(BreezeSoundEvent.TAB_CLOSE, tapEnabled))
         assertTrue(CustomizationSubSection.entries.contains(CustomizationSubSection.SOUND))
     }
 
     @Test
-    fun filterCatalogIsEnglishAndIndiaOrderedStrongestFirstAndDisabledByDefault() {
+    fun sideWindowDefaultShortcutsIncludeBackBeforeForward() {
+        val defaults = app.breeze.browser.data.SideWindowCustomizationState()
+        val backIdx = defaults.topShortcuts.indexOf(app.breeze.browser.data.SideWindowShortcutId.BACK)
+        val forwardIdx = defaults.topShortcuts.indexOf(app.breeze.browser.data.SideWindowShortcutId.FORWARD)
+        assertTrue("Expected BACK shortcut in default topShortcuts", backIdx >= 0)
+        assertTrue("Expected BACK before FORWARD", backIdx < forwardIdx)
+        assertEquals(8, defaults.topShortcuts.size)
+    }
+
+    @Test
+    fun kotlinAdBlockEngineTracksPerHostBlockCounts() {
+        val engine = app.breeze.browser.browser.adblock.KotlinAdBlockEngine()
+        val initial = engine.siteBlockCountsForHost("example.com")
+        assertEquals(0L, initial.adsBlocked)
+        assertEquals(0L, initial.trackersBlocked)
+        assertEquals(0L, initial.totalBlocked)
+    }
+
+    @Test
+    fun filterCatalogIsEnglishAndIndiaOrderedStrongestFirstAndEnabledByDefault() {
         val subs = FilterSubscriptionManager.defaultBuiltInSubscriptions()
         assertEquals(9, subs.size)
         assertEquals("builtin_easylist", subs.first().id)
-        assertTrue(subs.all { !it.enabled })
+        assertTrue(subs.all { it.enabled })
         val ids = subs.map { it.id }
         assertTrue(ids.any { it.contains("indian", ignoreCase = true) || it.contains("india", ignoreCase = true) })
         assertFalse(ids.any { it.contains("german", ignoreCase = true) || it.contains("french", ignoreCase = true) || it.contains("china", ignoreCase = true) })
@@ -96,6 +116,7 @@ class BreezeUpgradesTest {
         assertFalse(tc.showNewTabIcon)
         assertFalse(tc.showReloadIcon)
         assertFalse(tc.showFavoriteIcon)
+        assertTrue(tc.showMediaGrabberIcon)
 
         val tab = BrowserTab(id = 1L)
         assertNull(tab.parentTabId)
