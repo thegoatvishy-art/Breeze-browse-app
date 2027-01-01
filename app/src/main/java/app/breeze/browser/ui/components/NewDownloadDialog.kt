@@ -88,6 +88,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import app.breeze.browser.R
 import app.breeze.browser.browser.MultiPartDownloader
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.NewDownloadDraft
 import kotlinx.coroutines.delay
@@ -217,15 +218,48 @@ fun NewDownloadDialog(
     var showRetryMenu by remember { mutableStateOf(false) }
     var showSpeedMenu by remember { mutableStateOf(false) }
 
+    var isLaunchingFolderPicker by remember { mutableStateOf(false) }
+
     val folderPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { treeUri: Uri? ->
+        isLaunchingFolderPicker = false
         if (treeUri != null) {
             runCatching {
                 val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 context.contentResolver.takePersistableUriPermission(treeUri, flags)
+            }.onFailure { err ->
+                CrashDiagnosticsLogger.logError("DownloadStorage", "takePersistableUriPermission failed for $treeUri", err)
             }
-            storagePath = resolveTreeUriToPath(treeUri)
+            val resolved = runCatching { resolveTreeUriToPath(treeUri) }
+                .onFailure { err ->
+                    CrashDiagnosticsLogger.logError("DownloadStorage", "resolveTreeUriToPath failed for $treeUri", err)
+                }
+                .getOrNull()
+            if (!resolved.isNullOrBlank()) {
+                storagePath = resolved
+            } else {
+                showPathMenu = true
+            }
+        }
+    }
+
+    fun launchFolderPicker() {
+        if (isLaunchingFolderPicker) return
+        val hostActivity = ProfileAuthHelper.findActivity(context)
+        if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
+            CrashDiagnosticsLogger.logError("DownloadStorage", "Folder picker skipped: host Activity unavailable")
+            showPathMenu = true
+            return
+        }
+        isLaunchingFolderPicker = true
+        runCatching {
+            folderPickerLauncher.launch(null)
+        }.onFailure { err ->
+            isLaunchingFolderPicker = false
+            CrashDiagnosticsLogger.logError("DownloadStorage", "OpenDocumentTree launch failed in NewDownloadDialog", err)
+            Toast.makeText(context, "System folder picker unavailable — choose a quick folder", Toast.LENGTH_SHORT).show()
+            showPathMenu = true
         }
     }
 
@@ -840,8 +874,7 @@ fun NewDownloadDialog(
                                                 .clip(CircleShape)
                                                 .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
                                                 .clickable {
-                                                    runCatching { folderPickerLauncher.launch(null) }
-                                                        .onFailure { showPathMenu = true }
+                                                    launchFolderPicker()
                                                 },
                                             contentAlignment = Alignment.Center
                                         ) {
@@ -1414,12 +1447,12 @@ fun NewDownloadDialog(
                         Box {
                             Box(
                                 modifier = Modifier
+                                    .minimumInteractiveComponentSize()
                                     .size(46.dp)
                                     .clip(CircleShape)
                                     .background(MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f))
                                     .clickable {
-                                        runCatching { folderPickerLauncher.launch(null) }
-                                            .onFailure { showPathMenu = true }
+                                        launchFolderPicker()
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1774,9 +1807,22 @@ private fun formatEstSize(bytes: Long): String {
     }
 }
 
-private fun resolveTreeUriToPath(treeUri: Uri): String {
+internal fun resolveTreeUriToPath(treeUri: Uri): String {
+    val authority = treeUri.authority.orEmpty()
     val docId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    if (authority.equals("com.android.providers.downloads.documents", ignoreCase = true)) {
+        if (docId.isNullOrBlank() || docId.equals("downloads", ignoreCase = true) || docId.startsWith("msd:", ignoreCase = true)) {
+            return "/storage/emulated/0/Download"
+        }
+        if (docId.startsWith("raw:", ignoreCase = true)) {
+            return docId.substring(4).ifBlank { "/storage/emulated/0/Download" }
+        }
+        return "/storage/emulated/0/Download"
+    }
     if (!docId.isNullOrBlank()) {
+        if (docId.startsWith("raw:", ignoreCase = true)) {
+            return docId.substring(4).ifBlank { "/storage/emulated/0/Download" }
+        }
         val parts = docId.split(":", limit = 2)
         val volume = parts.firstOrNull().orEmpty()
         val rel = parts.getOrNull(1).orEmpty().trimStart('/')

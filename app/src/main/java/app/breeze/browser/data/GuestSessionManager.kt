@@ -1,6 +1,8 @@
 package app.breeze.browser.data
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import app.breeze.browser.browser.ProfileWebViewManager
 import java.io.File
 import java.util.UUID
@@ -98,6 +100,7 @@ object GuestSessionManager {
         val app = context.applicationContext ?: context
         Thread({
             val skipId = activeSessionId
+            var foundAbandoned = false
             val filesDir = app.filesDir
             if (filesDir.isDirectory) {
                 filesDir.listFiles()?.forEach { child ->
@@ -105,13 +108,34 @@ object GuestSessionManager {
                         child.name.startsWith(GUEST_DIR_PREFIX) &&
                         (skipId == null || child.name != "$GUEST_DIR_PREFIX$skipId")
                     ) {
-                        deleteGuestDirectory(filesDir, child)
+                        if (deleteGuestDirectory(filesDir, child)) {
+                            foundAbandoned = true
+                        }
                     }
                 }
             }
-            cleanupAbandonedPrefs(app, skipSessionId = skipId)
-            if (activeSessionId == null) {
-                runCatching { ProfileWebViewManager.deleteGuestSessionData() }
+            if (cleanupAbandonedPrefs(app, skipSessionId = skipId) > 0) {
+                foundAbandoned = true
+            }
+            // Chromium ProfileStore is UI-thread-only; defer deletion to an idle main-thread turn
+            // and skip WebView initialization completely when no abandoned Guest data existed.
+            if (foundAbandoned && activeSessionId == null) {
+                runCatching {
+                    Handler(Looper.getMainLooper()).post {
+                        runCatching {
+                            Looper.myQueue().addIdleHandler {
+                                if (activeSessionId == null) {
+                                    runCatching { ProfileWebViewManager.deleteGuestSessionData() }
+                                }
+                                false
+                            }
+                        }.onFailure {
+                            if (activeSessionId == null) {
+                                runCatching { ProfileWebViewManager.deleteGuestSessionData() }
+                            }
+                        }
+                    }
+                }
             }
         }, "breeze-guest-cleanup").apply {
             isDaemon = true

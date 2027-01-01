@@ -1046,7 +1046,7 @@ enum class ContextMenuOption(val label: String) {
 enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
     // Ring-toggle options (grouped together directly under shortcuts)
     AD_BLOCKER("Ad blocker", isToggleOption = true),
-    DESKTOP_MODE("Desktop / Mobile mode", isToggleOption = true),
+    DESKTOP_MODE("Desktop Mode", isToggleOption = true),
     DARK_LIGHT_MODE("Dark / Light mode", isToggleOption = true),
     NIGHT_MODE("Night mode", isToggleOption = true),
     FULL_SCREEN("Full screen", isToggleOption = true),

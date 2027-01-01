@@ -25,10 +25,15 @@ import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.webkit.ScriptHandler
 import androidx.webkit.ServiceWorkerClientCompat
 import androidx.webkit.ServiceWorkerControllerCompat
+import androidx.webkit.UserAgentMetadata
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import java.util.Collections
+import java.util.WeakHashMap
 import app.breeze.browser.browser.adblock.AntiAdblockDetector
 import app.breeze.browser.browser.adblock.DomainMatcher
 import app.breeze.browser.browser.privacy.ExternalIntentAction
@@ -331,8 +336,206 @@ object BreezeWebViewFactory {
         }
     }
 
-    private const val DESKTOP_USER_AGENT =
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    private const val DESKTOP_USER_AGENT_FALLBACK_MAJOR = "131"
+    private const val DESKTOP_VIEWPORT_CONTENT = "width=1280, user-scalable=yes"
+    private val CHROME_MAJOR_REGEX = Regex("""Chrome/(\d+)""")
+
+    private val desktopModeByWebView = Collections.synchronizedMap(WeakHashMap<WebView, Boolean>())
+    private val mobileUserAgentByWebView = Collections.synchronizedMap(WeakHashMap<WebView, String>())
+    private val mobileMetadataByWebView = Collections.synchronizedMap(WeakHashMap<WebView, UserAgentMetadata?>())
+    private val desktopViewportScriptHandlers = Collections.synchronizedMap(WeakHashMap<WebView, ScriptHandler>())
+
+    internal fun buildDesktopUserAgent(mobileUserAgent: String): String {
+        val major = CHROME_MAJOR_REGEX.find(mobileUserAgent)?.groupValues?.getOrNull(1)
+            ?.takeIf { it.isNotBlank() }
+            ?: DESKTOP_USER_AGENT_FALLBACK_MAJOR
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+    }
+
+    internal val DESKTOP_VIEWPORT_JS: String = """
+        (function() {
+          try {
+            window.__breezeDesktopModeActive = true;
+            var DESKTOP_CONTENT = '$DESKTOP_VIEWPORT_CONTENT';
+            function applyViewport() {
+              if (!window.__breezeDesktopModeActive) return;
+              var head = document.head || document.getElementsByTagName('head')[0];
+              if (!head) return;
+              var metas = head.querySelectorAll('meta[name="viewport" i]');
+              if (metas.length === 0) {
+                var m = document.createElement('meta');
+                m.setAttribute('name', 'viewport');
+                m.setAttribute('content', DESKTOP_CONTENT);
+                m.setAttribute('data-breeze-injected', '1');
+                head.appendChild(m);
+                return;
+              }
+              for (var i = 0; i < metas.length; i++) {
+                var el = metas[i];
+                var cur = el.getAttribute('content') || '';
+                if (!el.hasAttribute('data-breeze-orig-viewport') && cur !== DESKTOP_CONTENT) {
+                  el.setAttribute('data-breeze-orig-viewport', cur);
+                }
+                if (cur !== DESKTOP_CONTENT) {
+                  el.setAttribute('content', DESKTOP_CONTENT);
+                }
+              }
+            }
+            applyViewport();
+            if (!window.__breezeDesktopObserver && typeof MutationObserver !== 'undefined') {
+              var root = document.documentElement || document;
+              var obs = new MutationObserver(function() {
+                if (window.__breezeDesktopModeActive) applyViewport();
+              });
+              obs.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['content'] });
+              window.__breezeDesktopObserver = obs;
+            }
+            if (!window.__breezeDesktopDomListener) {
+              window.__breezeDesktopDomListener = true;
+              document.addEventListener('DOMContentLoaded', applyViewport, { passive: true });
+            }
+          } catch (e) {}
+        })();
+    """.trimIndent()
+
+    private const val MOBILE_VIEWPORT_RESTORE_JS = """
+        (function() {
+          try {
+            window.__breezeDesktopModeActive = false;
+            if (window.__breezeDesktopObserver) {
+              try { window.__breezeDesktopObserver.disconnect(); } catch (e) {}
+              window.__breezeDesktopObserver = null;
+            }
+            var metas = document.querySelectorAll('meta[name="viewport" i]');
+            for (var i = 0; i < metas.length; i++) {
+              var el = metas[i];
+              if (el.getAttribute('data-breeze-injected') === '1') {
+                el.remove();
+              } else if (el.hasAttribute('data-breeze-orig-viewport')) {
+                el.setAttribute('content', el.getAttribute('data-breeze-orig-viewport') || 'width=device-width, initial-scale=1');
+                el.removeAttribute('data-breeze-orig-viewport');
+              }
+            }
+          } catch (e) {}
+        })();
+    """
+
+    private fun buildDesktopMetadata(base: UserAgentMetadata?): UserAgentMetadata {
+        val builder = UserAgentMetadata.Builder()
+            .setMobile(false)
+            .setPlatform("Linux")
+            .setPlatformVersion("6.6.0")
+            .setArchitecture("x86")
+            .setBitness(64)
+            .setModel("")
+            .setWow64(false)
+        if (base != null) {
+            if (base.brandVersionList.isNotEmpty()) {
+                builder.setBrandVersionList(base.brandVersionList)
+            }
+            if (!base.fullVersion.isNullOrBlank()) {
+                builder.setFullVersion(base.fullVersion)
+            }
+        }
+        return builder.build()
+    }
+
+    private fun detachDesktopViewportScript(webView: WebView) {
+        val handler = desktopViewportScriptHandlers.remove(webView) ?: return
+        runCatching { handler.remove() }
+    }
+
+    private fun syncDesktopViewportScript(webView: WebView, enabled: Boolean) {
+        detachDesktopViewportScript(webView)
+        if (!enabled) return
+        val supportsDocStart = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        }.getOrDefault(false)
+        if (!supportsDocStart) return
+        runCatching {
+            val handler = WebViewCompat.addDocumentStartJavaScript(
+                webView,
+                DESKTOP_VIEWPORT_JS,
+                setOf("https://*", "http://*")
+            )
+            desktopViewportScriptHandlers[webView] = handler
+        }
+    }
+
+    private fun applyUserAgentMetadataForDesktop(
+        webView: WebView,
+        desktopMode: Boolean,
+        wasDesktop: Boolean = false
+    ) {
+        val supported = runCatching {
+            WebViewFeature.isFeatureSupported(WebViewFeature.USER_AGENT_METADATA)
+        }.getOrDefault(false)
+        if (!supported) return
+        runCatching {
+            if (!mobileMetadataByWebView.containsKey(webView)) {
+                mobileMetadataByWebView[webView] = runCatching {
+                    WebSettingsCompat.getUserAgentMetadata(webView.settings)
+                }.getOrNull()
+            }
+            val original = mobileMetadataByWebView[webView]
+            when {
+                desktopMode -> {
+                    WebSettingsCompat.setUserAgentMetadata(webView.settings, buildDesktopMetadata(original))
+                }
+                original != null -> {
+                    WebSettingsCompat.setUserAgentMetadata(webView.settings, original)
+                }
+                wasDesktop -> {
+                    WebSettingsCompat.setUserAgentMetadata(
+                        webView.settings,
+                        UserAgentMetadata.Builder()
+                            .setMobile(true)
+                            .setPlatform("Android")
+                            .build()
+                    )
+                }
+            }
+        }
+    }
+
+    private fun syncDesktopModeInternal(
+        webView: WebView,
+        desktopMode: Boolean,
+        targetUa: String,
+        reload: Boolean
+    ) {
+        val prevDesktop = desktopModeByWebView[webView]
+        val prevUa = runCatching { webView.settings.userAgentString }.getOrNull()
+        val stateChanged = (prevDesktop != null && prevDesktop != desktopMode) || prevUa != targetUa
+
+        desktopModeByWebView[webView] = desktopMode
+        if (prevUa != targetUa) {
+            webView.settings.userAgentString = targetUa
+        }
+        webView.settings.useWideViewPort = true
+        webView.settings.loadWithOverviewMode = true
+        applyUserAgentMetadataForDesktop(webView, desktopMode, wasDesktop = prevDesktop == true)
+        syncDesktopViewportScript(webView, desktopMode)
+
+        if (stateChanged) {
+            if (webView.settings.javaScriptEnabled) {
+                runCatching {
+                    webView.evaluateJavascript(
+                        if (desktopMode) DESKTOP_VIEWPORT_JS else MOBILE_VIEWPORT_RESTORE_JS,
+                        null
+                    )
+                }
+            }
+            if (reload) {
+                val curUrl = webView.url.orEmpty()
+                if (curUrl.startsWith("http://", ignoreCase = true) || curUrl.startsWith("https://", ignoreCase = true)) {
+                    webView.loadUrl(curUrl, mapOf("Cache-Control" to "no-cache"))
+                } else {
+                    webView.reload()
+                }
+            }
+        }
+    }
 
     @Volatile
     private var appIsDarkTheme: Boolean = false
@@ -865,10 +1068,12 @@ object BreezeWebViewFactory {
             onBlockedTick = { callbacksProvider().onBlockedCountTick() }
         )
         webView.tag = mobileUserAgent
-
+        mobileUserAgentByWebView[webView] = mobileUserAgent
+        val isCustomUa = userAgentMode == UserAgentMode.CUSTOM && customUserAgent.isNotBlank()
+        val initialDesktop = !isCustomUa && (desktopMode || userAgentMode == UserAgentMode.DESKTOP)
         val resolvedUa = when {
-            userAgentMode == UserAgentMode.CUSTOM && customUserAgent.isNotBlank() -> customUserAgent.trim()
-            desktopMode || userAgentMode == UserAgentMode.DESKTOP -> DESKTOP_USER_AGENT
+            isCustomUa -> customUserAgent.trim()
+            initialDesktop -> buildDesktopUserAgent(mobileUserAgent)
             else -> mobileUserAgent
         }
 
@@ -899,6 +1104,9 @@ object BreezeWebViewFactory {
                 isAlgorithmicDarkeningAllowed = false
             }
         }
+        desktopModeByWebView[webView] = initialDesktop
+        applyUserAgentMetadataForDesktop(webView, initialDesktop)
+        syncDesktopViewportScript(webView, initialDesktop)
         DarkReaderManager.syncScriptHandler(webView, globalPrivacySnapshot)
         WebViewPrivacyManager.syncReferrerPolicyScript(webView, "", isIncognito)
 
@@ -1383,6 +1591,9 @@ object BreezeWebViewFactory {
                 if (safeUrl.isNotBlank()) {
                     DarkReaderManager.syncPage(view, safeUrl, globalPrivacySnapshot)
                 }
+                if (desktopModeByWebView[view] == true && view.settings.javaScriptEnabled) {
+                    runCatching { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                }
                 if (safeUrl.isNotBlank() && !isReload) {
                     val cb = callbacksProvider()
                     cb.onMainFrameCommitted(safeUrl, true)
@@ -1392,6 +1603,9 @@ object BreezeWebViewFactory {
 
             override fun onPageCommitVisible(view: WebView, url: String?) {
                 super.onPageCommitVisible(view, url)
+                if (desktopModeByWebView[view] == true && view.settings.javaScriptEnabled) {
+                    runCatching { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                }
                 DarkReaderManager.syncPage(view, url ?: view.url, globalPrivacySnapshot)
             }
 
@@ -1415,6 +1629,9 @@ object BreezeWebViewFactory {
                 applyCosmeticFilteringCss(view, host)
                 applyBlockedElementsCss(view, host, globalPrivacySnapshot.elementRules)
                 if (view.settings.javaScriptEnabled && host.isNotEmpty()) {
+                    if (desktopModeByWebView[view] == true) {
+                        runCatching { view.evaluateJavascript(DESKTOP_VIEWPORT_JS, null) }
+                    }
                     WebViewPrivacyManager.applyReferrerPolicyJs(view, host, isIncognito)
                     view.evaluateJavascript(
                         SiteSettingsManager.buildMediaSoundGuardJs(globalPrivacySnapshot.isSoundAllowedForHost(host)),
@@ -2072,12 +2289,9 @@ object BreezeWebViewFactory {
     }
 
     fun applyDesktopMode(webView: WebView, desktopMode: Boolean, reload: Boolean = true) {
-        val defaultUa = webView.tag as? String ?: return
-        val targetUa = if (desktopMode) DESKTOP_USER_AGENT else defaultUa
-        if (webView.settings.userAgentString != targetUa) {
-            webView.settings.userAgentString = targetUa
-            if (reload) webView.reload()
-        }
+        val defaultUa = mobileUserAgentByWebView[webView] ?: (webView.tag as? String) ?: return
+        val targetUa = if (desktopMode) buildDesktopUserAgent(defaultUa) else defaultUa
+        syncDesktopModeInternal(webView, desktopMode, targetUa, reload)
     }
 
     fun applyUserAgent(
@@ -2086,16 +2300,14 @@ object BreezeWebViewFactory {
         customUserAgent: String,
         reload: Boolean = true
     ) {
-        val defaultUa = webView.tag as? String ?: return
+        val defaultUa = mobileUserAgentByWebView[webView] ?: (webView.tag as? String) ?: return
+        val isDesktop = mode == UserAgentMode.DESKTOP
         val targetUa = when (mode) {
             UserAgentMode.MOBILE -> defaultUa
-            UserAgentMode.DESKTOP -> DESKTOP_USER_AGENT
+            UserAgentMode.DESKTOP -> buildDesktopUserAgent(defaultUa)
             UserAgentMode.CUSTOM -> customUserAgent.trim().ifBlank { defaultUa }
         }
-        if (webView.settings.userAgentString != targetUa) {
-            webView.settings.userAgentString = targetUa
-            if (reload) webView.reload()
-        }
+        syncDesktopModeInternal(webView, isDesktop, targetUa, reload)
     }
 
     fun applyTextZoom(webView: WebView, percent: Int) {
@@ -2241,6 +2453,10 @@ object BreezeWebViewFactory {
             webView.loadUrl("about:blank")
             webView.clearHistory()
             webView.removeAllViews()
+            detachDesktopViewportScript(webView)
+            desktopModeByWebView.remove(webView)
+            mobileUserAgentByWebView.remove(webView)
+            mobileMetadataByWebView.remove(webView)
             DarkReaderManager.detach(webView)
             WebViewPrivacyManager.detachReferrerPolicyScript(webView)
             ServiceWorkerRequestRegistry.unregister(webView)

@@ -1,6 +1,8 @@
 package app.breeze.browser.browser
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebStorage
@@ -13,6 +15,7 @@ import app.breeze.browser.data.CrashDiagnosticsLogger
 import org.json.JSONObject
 import java.util.Collections
 import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Manages genuine per-profile WebView isolation using AndroidX WebKit's ProfileStore
@@ -40,6 +43,20 @@ object ProfileWebViewManager {
 
     private val webViewIsolation: MutableMap<WebView, ProfileAttachmentResult> =
         Collections.synchronizedMap(WeakHashMap())
+    private val cachedCookieManagers: ConcurrentHashMap<String, CookieManager> = ConcurrentHashMap()
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+
+    internal fun isUiThread(): Boolean = runCatching {
+        Looper.myLooper() == Looper.getMainLooper()
+    }.getOrDefault(false)
+
+    private fun postToUiThread(action: () -> Unit) {
+        try {
+            mainHandler.post(action)
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError(TAG, "Failed posting ProfileStore operation to UI thread", err)
+        }
+    }
 
     fun isMultiProfileSupported(): Boolean {
         return try {
@@ -67,6 +84,10 @@ object ProfileWebViewManager {
 
     fun getOrCreateProfile(profileId: String, isIncognito: Boolean = false): Profile? {
         if (!isMultiProfileSupported()) return null
+        if (!isUiThread()) {
+            // Chromium ProfileStore is strictly UI-thread-only; never trigger ThreadUtils.assertOnUiThread().
+            return null
+        }
         return try {
             ProfileStore.getInstance().getOrCreateProfile(webkitProfileName(profileId, isIncognito))
         } catch (err: Throwable) {
@@ -92,10 +113,16 @@ object ProfileWebViewManager {
         }
         return try {
             WebViewCompat.setProfile(webView, targetName)
+            runCatching {
+                ProfileStore.getInstance().getOrCreateProfile(targetName).cookieManager
+            }.getOrNull()?.let { cm ->
+                cachedCookieManagers[targetName] = cm
+            }
             val result = ProfileAttachmentResult(isolated = true, profileName = targetName, reason = null)
             webViewIsolation[webView] = result
             result
         } catch (err: Throwable) {
+            cachedCookieManagers.remove(targetName)
             val msg = err.message ?: "WebView rejected profile assignment"
             CrashDiagnosticsLogger.logError(TAG, "setProfile failed for $targetName", err)
             Log.w(TAG, "setProfile failed for $targetName: $msg")
@@ -123,10 +150,19 @@ object ProfileWebViewManager {
         }
     ): CookieManager? {
         if (multiProfileSupported) {
+            val targetName = webkitProfileName(profileId, isIncognito)
+            // Background callers (downloads, media previews) may reuse an already-resolved isolated
+            // CookieManager safely without invoking UI-thread-only ProfileStore APIs.
+            if (!isUiThread()) {
+                cachedCookieManagers[targetName]?.let { return it }
+                return if (isDefaultProfile(profileId, isIncognito)) defaultCookieManagerProvider() else null
+            }
             val profile = profileProvider(profileId, isIncognito)
             if (profile != null) {
                 return try {
-                    profile.cookieManager
+                    profile.cookieManager.also { cm ->
+                        cachedCookieManagers[targetName] = cm
+                    }
                 } catch (err: Throwable) {
                     CrashDiagnosticsLogger.logError(TAG, "profile.cookieManager failed for $profileId", err)
                     if (isDefaultProfile(profileId, isIncognito)) defaultCookieManagerProvider() else null
@@ -183,7 +219,12 @@ object ProfileWebViewManager {
      * default storage jar (caller should report this limitation honestly without wiping normal data).
      */
     fun deletePrivateSessionData(): Boolean {
+        cachedCookieManagers.remove(PRIVATE_WEBKIT_NAME)
         if (!isMultiProfileSupported()) return false
+        if (!isUiThread()) {
+            postToUiThread { deletePrivateSessionData() }
+            return true
+        }
         return try {
             val store = ProfileStore.getInstance()
             if (store.allProfileNames.contains(PRIVATE_WEBKIT_NAME)) {
@@ -210,7 +251,12 @@ object ProfileWebViewManager {
      * regular profiles). Returns true if isolated Guest profile data was removed.
      */
     fun deleteGuestSessionData(): Boolean {
+        cachedCookieManagers.remove(GUEST_WEBKIT_NAME)
         if (!isMultiProfileSupported()) return false
+        if (!isUiThread()) {
+            postToUiThread { deleteGuestSessionData() }
+            return true
+        }
         return try {
             val store = ProfileStore.getInstance()
             if (store.allProfileNames.contains(GUEST_WEBKIT_NAME)) {
@@ -240,19 +286,23 @@ object ProfileWebViewManager {
             deletePrivateSessionData()
             return
         }
+        val name = webkitProfileName(profileId, isIncognito = false)
+        cachedCookieManagers.remove(name)
         if (isMultiProfileSupported()) {
-            try {
-                val name = webkitProfileName(profileId, isIncognito = false)
-                if (name != Profile.DEFAULT_PROFILE_NAME) {
-                    ProfileStore.getInstance().deleteProfile(name)
-                } else {
-                    cookieManagerFor(profileId).removeAllCookies(null)
-                    cookieManagerFor(profileId).flush()
-                    webStorageFor(profileId).deleteAllData()
+            val cleanupAction: () -> Unit = {
+                try {
+                    if (name != Profile.DEFAULT_PROFILE_NAME) {
+                        ProfileStore.getInstance().deleteProfile(name)
+                    } else {
+                        cookieManagerFor(profileId).removeAllCookies(null)
+                        cookieManagerFor(profileId).flush()
+                        webStorageFor(profileId).deleteAllData()
+                    }
+                } catch (_: Exception) {
+                    // Best-effort cleanup.
                 }
-            } catch (_: Exception) {
-                // Best-effort cleanup.
             }
+            if (isUiThread()) cleanupAction() else postToUiThread(cleanupAction)
         }
         try {
             val prefs = context.getSharedPreferences(FALLBACK_COOKIE_PREFS, Context.MODE_PRIVATE)

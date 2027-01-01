@@ -5539,6 +5539,7 @@ fun BreezeBrowserApp(
                             onToggleGlobalDesktopMode = { e ->
                                 globalDesktopMode = e; store.saveGlobalDesktopMode(e)
                                 for (i in tabs.indices) tabs[i] = tabs[i].copy(desktopMode = e)
+                                store.saveOpenTabs(tabs.toList(), activeTabId)
                                 webViews.values.forEach { BreezeWebViewFactory.applyDesktopMode(it, e, reload = true) }
                             },
                             onOpenSavedPages = { activePanel = ActivePanel.SAVED_PAGES },
@@ -7707,11 +7708,13 @@ fun BreezeBrowserApp(
                 onDismiss = { showUserAgentDialog = false },
                 onSetTabDesktop = { enabled ->
                     updateTab(activeTab.id) { it.copy(desktopMode = enabled) }
-                    webViews[activeTab.id]?.let { BreezeWebViewFactory.applyDesktopMode(it, enabled) }
+                    store.saveOpenTabs(tabs.toList(), activeTabId)
+                    webViews[activeTab.id]?.let { BreezeWebViewFactory.applyDesktopMode(it, enabled, reload = !activeTab.isHome) }
                 },
                 onSetGlobalDesktop = { enabled ->
                     globalDesktopMode = enabled; store.saveGlobalDesktopMode(enabled)
                     for (i in tabs.indices) tabs[i] = tabs[i].copy(desktopMode = enabled)
+                    store.saveOpenTabs(tabs.toList(), activeTabId)
                     webViews.values.forEach { BreezeWebViewFactory.applyDesktopMode(it, enabled, reload = true) }
                 }
             )

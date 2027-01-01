@@ -176,6 +176,7 @@ import app.breeze.browser.data.BlockedElementRule
 import app.breeze.browser.data.BrowserProfile
 import app.breeze.browser.data.BrowserShortcutAction
 import app.breeze.browser.data.ContextMenuOption
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.CustomizationSubSection
 import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.DuplicatePolicy
@@ -1663,7 +1664,13 @@ private fun SettingsSubScreen(
             } catch (_: Exception) {
                 // Persist permission best-effort across providers.
             }
-            val display = formatTreeUriDisplay(uri)
+            val display = runCatching { formatTreeUriDisplay(uri) }
+                .onFailure { err ->
+                    CrashDiagnosticsLogger.logError("DownloadStorage", "formatTreeUriDisplay failed for $uri", err)
+                }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: return@rememberLauncherForActivityResult
             onUpdateDownloadSettings(
                 downloadSettings.copy(
                     downloadPath = display,
@@ -5292,7 +5299,19 @@ private fun SettingsSubScreen(
                                 title = "Download Path",
                                 subtitle = downloadSettings.downloadPath,
                                 showDivider = false,
-                                onClick = { folderPickerLauncher.launch(null) }
+                                onClick = {
+                                    val hostActivity = ProfileAuthHelper.findActivity(context)
+                                    if (hostActivity == null || hostActivity.isFinishing || hostActivity.isDestroyed) {
+                                        Toast.makeText(context, "Folder picker unavailable right now", Toast.LENGTH_SHORT).show()
+                                        return@SettingsActionRow
+                                    }
+                                    runCatching {
+                                        folderPickerLauncher.launch(null)
+                                    }.onFailure { err ->
+                                        CrashDiagnosticsLogger.logError("DownloadStorage", "OpenDocumentTree launch failed in Settings", err)
+                                        Toast.makeText(context, "System folder picker unavailable on this device", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             )
                         }
                     }
