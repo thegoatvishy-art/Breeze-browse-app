@@ -3,6 +3,9 @@
     <cache-path
         name="updates"
         path="updates/" />
+    <cache-path
+        name="screenshots"
+        path="screenshots/" />
     <files-path
         name="diagnostics"
         path="diagnostics/" />

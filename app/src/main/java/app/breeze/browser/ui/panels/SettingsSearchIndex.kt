@@ -202,9 +202,15 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             id = "sec_passwords",
             title = "Password Manager",
-            subtitle = "Saved logins, encrypted vault, autofill & credentials",
+            subtitle = "All passwords, custom PIN or phone lock, autofill, Android service & CSV",
             section = SettingsSection.PASSWORDS,
-            keywords = listOf("password", "passwords", "login", "logins", "autofill", "vault", "credential", "username", "security", "key", "save password")
+            keywords = listOf(
+                "password", "passwords", "login", "logins", "autofill", "vault",
+                "credential", "username", "security", "key", "save password",
+                "biometric", "fingerprint", "pin", "browser pin", "custom pin",
+                "unlock method", "suggestions", "android autofill",
+                "import", "export", "csv", "delete all"
+            )
         ),
 
         // --- Downloads ---
@@ -220,17 +226,25 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             id = "sec_privacy",
             title = "Privacy & Security",
-            subtitle = "HTTPS-Only, DNS, tracker blocking, cookies, app lock & clearing data",
+            subtitle = "Dashboard, presets, cookies, safe browsing, app lock & exit cleanup",
             section = SettingsSection.PRIVACY,
-            keywords = listOf("privacy", "security", "safe", "protection", "lock", "app lock", "clear data", "browsing data", "cookies", "dns", "doh", "https", "ssl")
+            keywords = listOf("privacy", "security", "safe", "protection", "lock", "app lock", "clear data", "browsing data", "cookies", "dns", "doh", "https", "ssl", "incognito keyboard", "search suggestions", "history suggestions", "external app", "clear on exit")
+        ),
+        SettingsSearchEntry(
+            id = "priv_dashboard",
+            title = "Privacy Dashboard",
+            subtitle = "Popups, trackers, threats, ads blocked & top domains",
+            section = SettingsSection.PRIVACY,
+            privacySub = PrivacySubSection.PRIVACY_DASHBOARD,
+            keywords = listOf("dashboard", "stats", "popups", "redirects", "trackers", "threats", "ads", "top domains", "recent blocked")
         ),
         SettingsSearchEntry(
             id = "priv_protection",
-            title = "Protection Level Presets",
-            subtitle = "Balanced, Strict & Maximum protection presets with site overrides",
+            title = "Privacy Level Presets",
+            subtitle = "Balanced, Strict & Maximum presets",
             section = SettingsSection.PRIVACY,
             privacySub = PrivacySubSection.PRIVACY_LEVEL,
-            keywords = listOf("protection", "balanced", "strict", "maximum", "preset", "shield", "security")
+            keywords = listOf("protection", "balanced", "strict", "maximum", "preset", "shield", "security", "privacy level")
         ),
         SettingsSearchEntry(
             id = "priv_tracking",
@@ -243,15 +257,23 @@ object SettingsSearchIndex {
         SettingsSearchEntry(
             id = "priv_fingerprint",
             title = "Fingerprinting & Network",
-            subtitle = "HTTPS-Only mode, mixed content, referrer policy & SSL checks",
+            subtitle = "Cookies, JS, HTTPS-Only, Safe Browsing, keyboard & referrer",
             section = SettingsSection.PRIVACY,
             privacySub = PrivacySubSection.FINGERPRINTING_NETWORK,
-            keywords = listOf("fingerprint", "fingerprinting", "network", "https", "http", "mixed content", "referrer", "ssl", "tls", "certificate", "dns", "webrtc")
+            keywords = listOf("fingerprint", "fingerprinting", "network", "https", "http", "mixed content", "referrer", "ssl", "tls", "incognito keyboard", "external app", "clear on exit", "suggestions")
+        ),
+        SettingsSearchEntry(
+            id = "priv_compat",
+            title = "WebView Compatibility",
+            subtitle = "Supported controls, Private DNS & engine limits",
+            section = SettingsSection.PRIVACY,
+            privacySub = PrivacySubSection.WEBVIEW_COMPATIBILITY,
+            keywords = listOf("compatibility", "webview", "doh", "private dns", "webrtc", "canvas", "mixed content", "limits")
         ),
         SettingsSearchEntry(
             id = "priv_connections",
             title = "Connections, Cookies & App Lock",
-            subtitle = "Third-party cookies, biometric app lock, clear browsing data & vault",
+            subtitle = "Third-party cookies, app lock, clear data on exit & vault",
             section = SettingsSection.PRIVACY,
             privacySub = PrivacySubSection.CONNECTIONS_DATA,
             keywords = listOf("cookie", "cookies", "third party", "app lock", "pin", "biometric", "fingerprint lock", "clear history", "cache", "delete data", "wipe")

@@ -203,7 +203,13 @@ object AppUpdater {
                 if (loc.isNullOrBlank()) {
                     throw IllegalStateException("Redirect $code missing Location header")
                 }
-                currentUrl = URI(currentUrl).resolve(loc).toString()
+                val nextUrl = URI(currentUrl).resolve(loc).toString()
+                val fromScheme = runCatching { URI(currentUrl).scheme?.lowercase(Locale.ROOT) }.getOrNull()
+                val toScheme = runCatching { URI(nextUrl).scheme?.lowercase(Locale.ROOT) }.getOrNull()
+                if (fromScheme == "https" && toScheme != "https") {
+                    throw SecurityException("Rejected HTTPS-to-$toScheme update redirect downgrade")
+                }
+                currentUrl = nextUrl
                 continue
             }
             return conn to currentUrl

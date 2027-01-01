@@ -109,9 +109,10 @@ data class ClearDataSelection(
     val cache: Boolean = false,
     val cookies: Boolean = false,
     val storage: Boolean = false,
-    val permissions: Boolean = false
+    val permissions: Boolean = false,
+    val openTabs: Boolean = false
 ) {
-    val anySelected: Boolean get() = history || cache || cookies || storage || permissions
+    val anySelected: Boolean get() = history || cache || cookies || storage || permissions || openTabs
 }
 
 data class ClearDataResult(
@@ -120,6 +121,7 @@ data class ClearDataResult(
     val cookiesCleared: Boolean = false,
     val storageCleared: Boolean = false,
     val permissionsCleared: Boolean = false,
+    val openTabsCleared: Boolean = false,
     val message: String = ""
 )
 
@@ -130,6 +132,7 @@ data class SiteSettingsPolicyConfig(
         SitePermissionType.entries.associateWith { it.defaultDecision },
     val autoRemoveUnusedPermissions: Boolean = true,
     val unusedPermissionDays: Int = 60,
+    val clearOnExitEnabled: Boolean = false,
     val clearOnExit: ClearDataSelection = ClearDataSelection(),
     val warnSuspiciousDownloads: Boolean = true
 ) {

@@ -13,8 +13,8 @@ import androidx.core.content.ContextCompat
 
 /**
  * Dependency-free native device credential / biometric unlock helper.
- * Uses Android's built-in BiometricPrompt (API 28+) with PIN/pattern/password/fingerprint
- * and falls back to KeyguardManager.createConfirmDeviceCredentialIntent on API 26-27.
+ * Uses Android's built-in BiometricPrompt (API 29+) with PIN/pattern/password/fingerprint
+ * and falls back to KeyguardManager.createConfirmDeviceCredentialIntent on API 26-28.
  */
 object ProfileAuthHelper {
 
@@ -108,7 +108,7 @@ object ProfileAuthHelper {
             return
         }
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val activity = findActivity(context)
             if (activity == null) {
                 launchKeyguardConfirm(context, title, subtitle, onLaunchLegacyIntent, onError)

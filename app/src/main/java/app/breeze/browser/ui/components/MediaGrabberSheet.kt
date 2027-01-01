@@ -111,6 +111,8 @@ fun MediaGrabberSheet(
     settings: DownloadSettingsState,
     initialUrl: String,
     requestHeaders: Map<String, String> = emptyMap(),
+    profileId: String = "personal",
+    isIncognito: Boolean = false,
     onDismiss: () -> Unit,
     onOpenGrabberSettings: () -> Unit,
     onScanUrl: (String) -> Unit,
@@ -478,7 +480,9 @@ fun MediaGrabberSheet(
                                 requestHeaders = requestHeaders,
                                 onStream = { onStreamItem(media) },
                                 onDownload = { onDownloadItem(media) },
-                                onPlayExternal = { onPlayExternalItem(media) }
+                                onPlayExternal = { onPlayExternalItem(media) },
+                                profileId = profileId,
+                                isIncognito = isIncognito
                             )
                         }
                     }
@@ -495,7 +499,9 @@ private fun GrabberItemRow(
     requestHeaders: Map<String, String>,
     onStream: () -> Unit,
     onDownload: () -> Unit,
-    onPlayExternal: () -> Unit
+    onPlayExternal: () -> Unit,
+    profileId: String = "personal",
+    isIncognito: Boolean = false
 ) {
     var menuExpanded by remember { mutableStateOf(false) }
     val catColor = when (item.category) {
@@ -532,21 +538,23 @@ private fun GrabberItemRow(
         ) {
             val isImagePreview = MediaPreviewLoader.isRasterImageMedia(item)
             val previewBitmap by produceState<Bitmap?>(
-                initialValue = if (isImagePreview) MediaPreviewLoader.getCached(item.url) else null,
+                initialValue = if (isImagePreview) MediaPreviewLoader.getCached(item.url, profileId, isIncognito) else null,
                 item.url,
                 isImagePreview,
-                requestHeaders
+                requestHeaders,
+                profileId,
+                isIncognito
             ) {
                 if (!isImagePreview) {
                     value = null
                     return@produceState
                 }
-                val cached = MediaPreviewLoader.getCached(item.url)
+                val cached = MediaPreviewLoader.getCached(item.url, profileId, isIncognito)
                 if (cached != null) {
                     value = cached
                     return@produceState
                 }
-                value = MediaPreviewLoader.loadPreview(item.url, requestHeaders)
+                value = MediaPreviewLoader.loadPreview(item.url, requestHeaders, profileId, isIncognito)
             }
 
             Box(

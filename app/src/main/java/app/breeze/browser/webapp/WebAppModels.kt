@@ -50,19 +50,25 @@ data class InstalledWebApp(
     val effectiveProfileId: String
         get() = if (isolatedData) isolatedProfileIdFor(id) else "personal"
 
-    /** True when [targetUrl] belongs inside this installed app's origin and manifest scope. */
+    /** True when [targetUrl] belongs inside this installed app's exact origin (scheme, host, port) and normalized manifest scope. */
     fun isSameAppNavigation(targetUrl: String): Boolean {
         val target = parseHttpUri(targetUrl) ?: return false
         val appOrigin = parseHttpUri(startUrl) ?: parseHttpUri(url) ?: return false
+        val targetScheme = target.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val appScheme = appOrigin.scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (targetScheme.isEmpty() || targetScheme != appScheme) return false
         val targetHost = normalizeHost(target.host.orEmpty())
         val appHost = normalizeHost(appOrigin.host.orEmpty())
-        if (targetHost.isEmpty() || appHost.isEmpty()) return false
-        if (targetHost != appHost) return false
+        if (targetHost.isEmpty() || appHost.isEmpty() || targetHost != appHost) return false
+        val targetPort = effectivePort(target)
+        val appPort = effectivePort(appOrigin)
+        if (targetPort != appPort) return false
 
         val normalizedScope = WebAppRules.resolveScopePrefix(scope, startUrl.ifBlank { url })
         if (normalizedScope.isEmpty() || normalizedScope == "/") return true
-        val targetPath = target.rawPath.orEmpty().ifBlank { "/" }
-        val scopeBase = normalizedScope.trimEnd('/')
+        val targetPath = WebAppRules.normalizePath(target.rawPath.orEmpty().ifBlank { "/" })
+        val scopeBase = WebAppRules.normalizePath(normalizedScope).trimEnd('/')
+        if (scopeBase.isEmpty() || scopeBase == "/") return true
         return targetPath == scopeBase || targetPath.startsWith("$scopeBase/")
     }
 
@@ -90,12 +96,21 @@ data class InstalledWebApp(
         fun normalizeHost(raw: String): String =
             raw.trim().lowercase(Locale.ROOT).removePrefix("www.").trimEnd('.')
 
+        fun effectivePort(uri: URI): Int {
+            if (uri.port > 0) return uri.port
+            return when (uri.scheme?.lowercase(Locale.ROOT)) {
+                "https" -> 443
+                "http" -> 80
+                else -> -1
+            }
+        }
+
         fun parseHttpUri(rawUrl: String): URI? {
             if (rawUrl.isBlank()) return null
             return try {
                 val uri = URI(rawUrl.trim())
                 val scheme = uri.scheme?.lowercase(Locale.ROOT)
-                if (scheme == "http" || scheme == "https") uri else null
+                if ((scheme == "http" || scheme == "https") && !uri.host.isNullOrBlank()) uri else null
             } catch (_: Exception) {
                 null
             }
@@ -188,17 +203,47 @@ object WebAppRules {
         }
     }
 
+    fun normalizePath(rawPath: String): String {
+        val base = rawPath.ifBlank { "/" }
+        return try {
+            val normalized = URI("https", "example.invalid", base, null).normalize().rawPath.orEmpty()
+            normalized.ifBlank { "/" }
+        } catch (_: Exception) {
+            "/"
+        }
+    }
+
+    fun isValidAppId(rawId: String?): Boolean {
+        val trimmed = rawId?.trim().orEmpty()
+        return trimmed.isNotEmpty() && Regex("^[a-zA-Z0-9_-]{1,64}$").matches(trimmed)
+    }
+
+    /**
+     * Ensures an externally provided launch URL override stays inside the installed app's
+     * exact origin (scheme, host, port) and manifest scope; otherwise falls back to startUrl/url.
+     */
+    fun resolveSafeLaunchUrl(app: InstalledWebApp, candidateUrl: String?): String {
+        val fallback = app.startUrl.ifBlank { app.url }
+        val candidate = candidateUrl?.trim().orEmpty()
+        if (candidate.isEmpty()) return fallback
+        val parsed = InstalledWebApp.parseHttpUri(candidate) ?: return fallback
+        if (parsed.userInfo != null) return fallback
+        return if (app.isSameAppNavigation(candidate)) candidate else fallback
+    }
+
     fun resolveScopePrefix(rawScope: String, startUrl: String): String {
         if (rawScope.isBlank()) return ""
         val resolved = resolveHttpUrl(startUrl, rawScope) ?: return ""
         val uri = InstalledWebApp.parseHttpUri(resolved) ?: return ""
         val startUri = InstalledWebApp.parseHttpUri(startUrl) ?: return ""
+        if (uri.scheme?.lowercase(Locale.ROOT) != startUri.scheme?.lowercase(Locale.ROOT)) return ""
         if (InstalledWebApp.normalizeHost(uri.host.orEmpty()) !=
             InstalledWebApp.normalizeHost(startUri.host.orEmpty())
         ) {
             return ""
         }
-        return uri.rawPath.orEmpty().ifBlank { "/" }
+        if (InstalledWebApp.effectivePort(uri) != InstalledWebApp.effectivePort(startUri)) return ""
+        return normalizePath(uri.rawPath.orEmpty().ifBlank { "/" })
     }
 
     fun normalizeColorHex(raw: String?): String? {
@@ -272,12 +317,20 @@ object WebAppRules {
             val shortName = obj.optString("short_name").trim()
             val rawStartUrl = obj.optString("start_url").trim()
             val startUrl = resolveHttpUrl(manifestUrl, rawStartUrl) ?: pageUrl
-            val startOriginHost = InstalledWebApp.parseHttpUri(startUrl)?.host
+            val pageUri = InstalledWebApp.parseHttpUri(pageUrl)
+            val startUri = InstalledWebApp.parseHttpUri(startUrl)
+            val startOriginHost = startUri?.host
                 ?.let(InstalledWebApp::normalizeHost)
                 ?.takeIf { it.isNotEmpty() }
                 ?: fallbackHost
-            // Security: ensure manifest start_url stays on the same origin as the current page.
-            val safeStartUrl = if (fallbackHost.isNotEmpty() && startOriginHost != fallbackHost) {
+            // Security: ensure manifest start_url keeps the exact same scheme, host, and port as the page.
+            val sameScheme = pageUri == null || startUri == null ||
+                pageUri.scheme.equals(startUri.scheme, ignoreCase = true)
+            val samePort = pageUri == null || startUri == null ||
+                InstalledWebApp.effectivePort(pageUri) == InstalledWebApp.effectivePort(startUri)
+            val safeStartUrl = if (!sameScheme || !samePort ||
+                (fallbackHost.isNotEmpty() && startOriginHost != fallbackHost)
+            ) {
                 pageUrl
             } else {
                 startUrl

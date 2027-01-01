@@ -123,6 +123,17 @@ object FaviconLoader {
         }
     }
 
+    internal fun isSafeRedirect(fromUrl: String, toUrl: String): Boolean {
+        if (!isAllowedFaviconUrl(toUrl)) return false
+        return try {
+            val fromScheme = URI(fromUrl.trim()).scheme?.lowercase(Locale.ROOT).orEmpty()
+            val toScheme = URI(toUrl.trim()).scheme?.lowercase(Locale.ROOT).orEmpty()
+            !(fromScheme == "https" && toScheme != "https")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun downloadBytes(urlString: String, redirectsLeft: Int = MAX_REDIRECTS): ByteArray? {
         if (!isAllowedFaviconUrl(urlString)) return null
         var conn: HttpURLConnection? = null
@@ -141,7 +152,7 @@ object FaviconLoader {
                     val resolved = URI(urlString).resolve(loc).toString()
                     conn.disconnect()
                     conn = null
-                    return if (isAllowedFaviconUrl(resolved)) {
+                    return if (isSafeRedirect(urlString, resolved)) {
                         downloadBytes(resolved, redirectsLeft - 1)
                     } else {
                         null

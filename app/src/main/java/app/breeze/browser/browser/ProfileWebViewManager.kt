@@ -1,6 +1,7 @@
 package app.breeze.browser.browser
 
 import android.content.Context
+import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -8,23 +9,37 @@ import androidx.webkit.Profile
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import org.json.JSONObject
+import java.util.Collections
+import java.util.WeakHashMap
 
 /**
  * Manages genuine per-profile WebView isolation using AndroidX WebKit's ProfileStore
  * (cookies, localStorage, IndexedDB, cache, HTTP auth, and site permissions are completely
  * separated between profiles so different Google/web accounts stay signed in simultaneously).
  *
- * Gracefully falls back to per-profile cookie jar snapshotting on older WebView versions
- * that do not advertise MULTI_PROFILE support.
+ * Never silently falls back to shared normal-profile CookieManager or WebStorage for
+ * Incognito, Guest, or failed non-default profile lookups.
  */
 object ProfileWebViewManager {
 
+    private const val TAG = "ProfileIsolation"
     private const val FALLBACK_COOKIE_PREFS = "breeze_profile_cookies_fallback"
     const val PRIVATE_PROFILE_ID = "breeze_private_session"
     private const val PRIVATE_WEBKIT_NAME = "breeze_profile_private_session"
     const val GUEST_PROFILE_ID = "breeze_guest_session"
     private const val GUEST_WEBKIT_NAME = "breeze_profile_guest_session"
+    private const val PERSONAL_PROFILE_ID = "personal"
+
+    data class ProfileAttachmentResult(
+        val isolated: Boolean,
+        val profileName: String?,
+        val reason: String? = null
+    )
+
+    private val webViewIsolation: MutableMap<WebView, ProfileAttachmentResult> =
+        Collections.synchronizedMap(WeakHashMap())
 
     fun isMultiProfileSupported(): Boolean {
         return try {
@@ -34,50 +49,132 @@ object ProfileWebViewManager {
         }
     }
 
+    internal fun isEphemeralProfile(profileId: String, isIncognito: Boolean): Boolean =
+        isIncognito || profileId == PRIVATE_PROFILE_ID || profileId == GUEST_PROFILE_ID
+
+    internal fun isDefaultProfile(profileId: String, isIncognito: Boolean): Boolean {
+        if (isEphemeralProfile(profileId, isIncognito)) return false
+        val sanitized = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { PERSONAL_PROFILE_ID }
+        return sanitized == PERSONAL_PROFILE_ID
+    }
+
     private fun webkitProfileName(profileId: String, isIncognito: Boolean = false): String {
         if (profileId == GUEST_PROFILE_ID) return GUEST_WEBKIT_NAME
         if (isIncognito || profileId == PRIVATE_PROFILE_ID) return PRIVATE_WEBKIT_NAME
-        val sanitized = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "default" }
-        return if (sanitized == "personal") Profile.DEFAULT_PROFILE_NAME else "breeze_profile_$sanitized"
+        val sanitized = profileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { PERSONAL_PROFILE_ID }
+        return if (sanitized == PERSONAL_PROFILE_ID) Profile.DEFAULT_PROFILE_NAME else "breeze_profile_$sanitized"
     }
 
     fun getOrCreateProfile(profileId: String, isIncognito: Boolean = false): Profile? {
         if (!isMultiProfileSupported()) return null
         return try {
             ProfileStore.getInstance().getOrCreateProfile(webkitProfileName(profileId, isIncognito))
-        } catch (_: Throwable) {
+        } catch (err: Throwable) {
+            CrashDiagnosticsLogger.logError(TAG, "getOrCreateProfile failed for $profileId (incognito=$isIncognito)", err)
             null
         }
     }
 
-    fun attachProfile(webView: WebView, profileId: String, isIncognito: Boolean = false) {
-        if (!isMultiProfileSupported()) return
-        try {
-            val targetName = webkitProfileName(profileId, isIncognito)
+    fun attachProfile(
+        webView: WebView,
+        profileId: String,
+        isIncognito: Boolean = false
+    ): ProfileAttachmentResult {
+        val targetName = webkitProfileName(profileId, isIncognito)
+        if (!isMultiProfileSupported()) {
+            val result = ProfileAttachmentResult(
+                isolated = false,
+                profileName = null,
+                reason = "This device's WebView does not support separate browser profiles."
+            )
+            webViewIsolation[webView] = result
+            return result
+        }
+        return try {
             WebViewCompat.setProfile(webView, targetName)
-        } catch (_: Throwable) {
-            // Fall back silently if system WebView rejected profile assignment.
+            val result = ProfileAttachmentResult(isolated = true, profileName = targetName, reason = null)
+            webViewIsolation[webView] = result
+            result
+        } catch (err: Throwable) {
+            val msg = err.message ?: "WebView rejected profile assignment"
+            CrashDiagnosticsLogger.logError(TAG, "setProfile failed for $targetName", err)
+            Log.w(TAG, "setProfile failed for $targetName: $msg")
+            val result = ProfileAttachmentResult(isolated = false, profileName = null, reason = msg)
+            webViewIsolation[webView] = result
+            result
         }
     }
 
-    fun cookieManagerFor(profileId: String, isIncognito: Boolean = false): CookieManager {
-        return getOrCreateProfile(profileId, isIncognito)?.let {
-            try {
-                it.cookieManager
-            } catch (_: Throwable) {
-                CookieManager.getInstance()
+    fun isolationStatusFor(webView: WebView): ProfileAttachmentResult? = webViewIsolation[webView]
+
+    /**
+     * Returns the CookieManager strictly scoped to [profileId]/[isIncognito].
+     * Returns null when genuine isolation is unavailable (e.g., Incognito, Guest, or non-default
+     * profile on a WebView without MULTI_PROFILE or when ProfileStore throws).
+     * Never silently falls back to the shared normal-profile CookieManager for isolated contexts.
+     */
+    fun isolatedCookieManagerOrNull(
+        profileId: String,
+        isIncognito: Boolean = false,
+        multiProfileSupported: Boolean = isMultiProfileSupported(),
+        profileProvider: (String, Boolean) -> Profile? = ::getOrCreateProfile,
+        defaultCookieManagerProvider: () -> CookieManager? = {
+            try { CookieManager.getInstance() } catch (_: Throwable) { null }
+        }
+    ): CookieManager? {
+        if (multiProfileSupported) {
+            val profile = profileProvider(profileId, isIncognito)
+            if (profile != null) {
+                return try {
+                    profile.cookieManager
+                } catch (err: Throwable) {
+                    CrashDiagnosticsLogger.logError(TAG, "profile.cookieManager failed for $profileId", err)
+                    if (isDefaultProfile(profileId, isIncognito)) defaultCookieManagerProvider() else null
+                }
             }
-        } ?: CookieManager.getInstance()
+            // Profile creation failed even though MULTI_PROFILE is advertised:
+            // never fall back to shared cookies for Incognito, Guest, or non-default profiles.
+            return if (isDefaultProfile(profileId, isIncognito)) defaultCookieManagerProvider() else null
+        }
+        return if (isDefaultProfile(profileId, isIncognito)) defaultCookieManagerProvider() else null
+    }
+
+    /**
+     * Returns the WebStorage strictly scoped to [profileId]/[isIncognito].
+     * Returns null when genuine isolation is unavailable for Incognito, Guest, or non-default profiles.
+     */
+    fun isolatedWebStorageOrNull(
+        profileId: String,
+        isIncognito: Boolean = false,
+        multiProfileSupported: Boolean = isMultiProfileSupported(),
+        profileProvider: (String, Boolean) -> Profile? = ::getOrCreateProfile,
+        defaultWebStorageProvider: () -> WebStorage? = {
+            try { WebStorage.getInstance() } catch (_: Throwable) { null }
+        }
+    ): WebStorage? {
+        if (multiProfileSupported) {
+            val profile = profileProvider(profileId, isIncognito)
+            if (profile != null) {
+                return try {
+                    profile.webStorage
+                } catch (err: Throwable) {
+                    CrashDiagnosticsLogger.logError(TAG, "profile.webStorage failed for $profileId", err)
+                    if (isDefaultProfile(profileId, isIncognito)) defaultWebStorageProvider() else null
+                }
+            }
+            return if (isDefaultProfile(profileId, isIncognito)) defaultWebStorageProvider() else null
+        }
+        return if (isDefaultProfile(profileId, isIncognito)) defaultWebStorageProvider() else null
+    }
+
+    fun cookieManagerFor(profileId: String, isIncognito: Boolean = false): CookieManager {
+        return isolatedCookieManagerOrNull(profileId, isIncognito)
+            ?: throw IllegalStateException("Isolated cookie storage unavailable for profile=$profileId incognito=$isIncognito")
     }
 
     fun webStorageFor(profileId: String, isIncognito: Boolean = false): WebStorage {
-        return getOrCreateProfile(profileId, isIncognito)?.let {
-            try {
-                it.webStorage
-            } catch (_: Throwable) {
-                WebStorage.getInstance()
-            }
-        } ?: WebStorage.getInstance()
+        return isolatedWebStorageOrNull(profileId, isIncognito)
+            ?: throw IllegalStateException("Isolated web storage unavailable for profile=$profileId incognito=$isIncognito")
     }
 
     /**
@@ -135,6 +232,14 @@ object ProfileWebViewManager {
     }
 
     fun deleteProfileData(context: Context, profileId: String) {
+        if (profileId == GUEST_PROFILE_ID) {
+            deleteGuestSessionData()
+            return
+        }
+        if (profileId == PRIVATE_PROFILE_ID) {
+            deletePrivateSessionData()
+            return
+        }
         if (isMultiProfileSupported()) {
             try {
                 val name = webkitProfileName(profileId, isIncognito = false)
@@ -158,6 +263,7 @@ object ProfileWebViewManager {
     /**
      * Used only when WebViewFeature.MULTI_PROFILE is unavailable on legacy devices.
      * Snapshots the departing profile's cookies for known hosts and swaps in the target's.
+     * Never persists or swaps cookies for ephemeral (Incognito / Guest) sessions.
      */
     fun swapFallbackCookiesIfNeeded(
         context: Context,
@@ -166,6 +272,7 @@ object ProfileWebViewManager {
         knownHosts: Set<String>
     ) {
         if (isMultiProfileSupported() || fromProfileId == toProfileId) return
+        if (isEphemeralProfile(fromProfileId, false) || isEphemeralProfile(toProfileId, false)) return
         val prefs = context.getSharedPreferences(FALLBACK_COOKIE_PREFS, Context.MODE_PRIVATE)
         val cm = try { CookieManager.getInstance() } catch (_: Exception) { return }
         try {

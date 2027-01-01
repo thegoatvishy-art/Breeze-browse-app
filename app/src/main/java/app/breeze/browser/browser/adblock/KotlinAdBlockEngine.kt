@@ -77,6 +77,10 @@ class KotlinAdBlockEngine(
     private val serviceWorkerBlockedCount = AtomicLong(0L)
     private val perHostAdsCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
     private val perHostTrackerCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private val blockedDomainAdsCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private val blockedDomainTrackerCounters = java.util.concurrent.ConcurrentHashMap<String, AtomicLong>()
+    private val recentEventsLock = Any()
+    private val recentEventsDeque = ArrayDeque<AdBlockBlockedEvent>()
 
     init {
         if (includeBuiltinDefaults) {
@@ -229,7 +233,10 @@ class KotlinAdBlockEngine(
             val cached = synchronized(snap.decisionCache) { snap.decisionCache[cacheKey] }
             if (cached != null) {
                 cacheHits.incrementAndGet()
-                if (cached.blocked) recordVerifiedBlock(cached.trafficClass, docHost)
+                if (cached.blocked) {
+                    val reqHostCached = DomainMatcher.canonicalHost(request.host)
+                    recordVerifiedBlock(cached.trafficClass, docHost, reqHostCached)
+                }
                 return if (cached.fromCache) cached else cached.copy(fromCache = true)
             }
             cacheMisses.incrementAndGet()
@@ -325,7 +332,7 @@ class KotlinAdBlockEngine(
             }
         }
         if (result.blocked) {
-            recordVerifiedBlock(result.trafficClass, docHost)
+            recordVerifiedBlock(result.trafficClass, docHost, reqHost)
         }
         return result
     }
@@ -490,7 +497,11 @@ class KotlinAdBlockEngine(
         return false
     }
 
-    private fun recordVerifiedBlock(trafficClass: RuleTrafficClass, docHost: String = "") {
+    private fun recordVerifiedBlock(
+        trafficClass: RuleTrafficClass,
+        docHost: String = "",
+        blockedHost: String = ""
+    ) {
         blockedCounter.incrementAndGet()
         val isTracker = trafficClass == RuleTrafficClass.TRACKER
         if (isTracker) {
@@ -498,11 +509,29 @@ class KotlinAdBlockEngine(
         } else {
             adsBlockedCounter.incrementAndGet()
         }
-        val cleanHost = DomainMatcher.canonicalHost(docHost)
-        if (cleanHost.isNotEmpty()) {
+        val cleanDocHost = DomainMatcher.canonicalHost(docHost)
+        if (cleanDocHost.isNotEmpty()) {
             val map = if (isTracker) perHostTrackerCounters else perHostAdsCounters
-            if (map.size < 512 || map.containsKey(cleanHost)) {
-                map.computeIfAbsent(cleanHost) { AtomicLong(0L) }.incrementAndGet()
+            if (map.size < 512 || map.containsKey(cleanDocHost)) {
+                map.computeIfAbsent(cleanDocHost) { AtomicLong(0L) }.incrementAndGet()
+            }
+        }
+        val cleanBlockedHost = DomainMatcher.canonicalHost(blockedHost).ifEmpty { cleanDocHost }
+        if (cleanBlockedHost.isNotEmpty()) {
+            val dMap = if (isTracker) blockedDomainTrackerCounters else blockedDomainAdsCounters
+            if (dMap.size < 256 || dMap.containsKey(cleanBlockedHost)) {
+                dMap.computeIfAbsent(cleanBlockedHost) { AtomicLong(0L) }.incrementAndGet()
+            }
+            val event = AdBlockBlockedEvent(
+                domain = cleanBlockedHost,
+                trafficClass = if (isTracker) RuleTrafficClass.TRACKER else RuleTrafficClass.AD,
+                timestampMs = System.currentTimeMillis()
+            )
+            synchronized(recentEventsLock) {
+                recentEventsDeque.addFirst(event)
+                while (recentEventsDeque.size > 40) {
+                    recentEventsDeque.removeLast()
+                }
             }
         }
     }
@@ -533,6 +562,11 @@ class KotlinAdBlockEngine(
         serviceWorkerBlockedCount.set(0L)
         perHostAdsCounters.clear()
         perHostTrackerCounters.clear()
+        blockedDomainAdsCounters.clear()
+        blockedDomainTrackerCounters.clear()
+        synchronized(recentEventsLock) {
+            recentEventsDeque.clear()
+        }
     }
 
     override fun siteBlockCountsForHost(host: String): SiteBlockCounts {
@@ -542,6 +576,37 @@ class KotlinAdBlockEngine(
             adsBlocked = perHostAdsCounters[cleanHost]?.get() ?: 0L,
             trackersBlocked = perHostTrackerCounters[cleanHost]?.get() ?: 0L
         )
+    }
+
+    override fun recentBlockedEvents(limit: Int): List<AdBlockBlockedEvent> {
+        val capped = limit.coerceIn(1, 40)
+        return synchronized(recentEventsLock) {
+            recentEventsDeque.take(capped)
+        }
+    }
+
+    override fun topBlockedDomains(limit: Int): List<AdBlockDomainStat> {
+        val capped = limit.coerceIn(1, 50)
+        val merged = HashMap<String, Pair<Long, Long>>() // domain -> (ads, trackers)
+        blockedDomainAdsCounters.forEach { (domain, cnt) ->
+            val v = cnt.get()
+            if (v > 0L) {
+                val prev = merged[domain] ?: (0L to 0L)
+                merged[domain] = (prev.first + v) to prev.second
+            }
+        }
+        blockedDomainTrackerCounters.forEach { (domain, cnt) ->
+            val v = cnt.get()
+            if (v > 0L) {
+                val prev = merged[domain] ?: (0L to 0L)
+                merged[domain] = prev.first to (prev.second + v)
+            }
+        }
+        return merged.entries.map { (domain, counts) ->
+            val total = counts.first + counts.second
+            val primary = if (counts.second >= counts.first) RuleTrafficClass.TRACKER else RuleTrafficClass.AD
+            AdBlockDomainStat(domain = domain, count = total, trafficClass = primary)
+        }.sortedByDescending { it.count }.take(capped)
     }
 
     override fun blockedCount(): Long = blockedCounter.get()

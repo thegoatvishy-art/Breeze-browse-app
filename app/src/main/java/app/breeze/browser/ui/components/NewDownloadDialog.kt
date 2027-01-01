@@ -95,10 +95,10 @@ import kotlinx.coroutines.launch
 import java.util.Locale
 
 private val QUICK_PATHS = listOf(
+    "/storage/emulated/0/Download",
     "/storage/emulated/0/Download/Breeze",
     "/storage/emulated/0/Download/Videos",
-    "/storage/emulated/0/Movies/Breeze",
-    "/storage/emulated/0/Download"
+    "/storage/emulated/0/Movies/Breeze"
 )
 
 private val PARTS_OPTIONS = listOf(1, 2, 4, 8, 16, 32)
@@ -236,7 +236,9 @@ fun NewDownloadDialog(
             rawUrl = targetUrl,
             userAgent = draft?.userAgent,
             referer = draft?.referer,
-            cookies = draft?.cookies
+            cookies = draft?.cookies,
+            profileId = draft?.profileId ?: "personal",
+            isIncognito = draft?.isIncognito ?: false
         )
         isFetching = false
         isFetched = true

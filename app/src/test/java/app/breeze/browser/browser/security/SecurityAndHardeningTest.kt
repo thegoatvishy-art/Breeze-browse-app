@@ -238,7 +238,7 @@ class SecurityAndHardeningTest {
         val method = MultiPartDownloader::class.java.declaredMethods.first { it.name == "openWithRedirects" }.apply {
             isAccessible = true
         }
-        val profileClass = method.parameterTypes.last()
+        val profileClass = method.parameterTypes[9]
         val profileEnum = profileClass.enumConstants?.firstOrNull { it.toString() == "BROWSER_NO_REFERER" }
         val opened = method.invoke(
             MultiPartDownloader,
@@ -251,7 +251,9 @@ class SecurityAndHardeningTest {
             null,
             null,
             5_000,
-            profileEnum
+            profileEnum,
+            "personal",
+            false
         )
         assertNotNull(opened)
         targetThread.join(3000)

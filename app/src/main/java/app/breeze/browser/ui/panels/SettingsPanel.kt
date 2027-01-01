@@ -185,7 +185,12 @@ import app.breeze.browser.data.GrabberSortOrder
 import app.breeze.browser.data.HomeCustomizationState
 import app.breeze.browser.data.HomeShortcutId
 import app.breeze.browser.data.MaterialColorPalette
+import app.breeze.browser.browser.security.BreezeAutofillService
+import app.breeze.browser.browser.security.PasswordPinManager
+import app.breeze.browser.browser.security.PasswordUnlockMethod
+import app.breeze.browser.browser.security.PinVerificationResult
 import app.breeze.browser.data.PROFILE_WALLPAPER_PRESETS
+import app.breeze.browser.data.PasswordSubSection
 import app.breeze.browser.data.ProfileMediaHelper
 import app.breeze.browser.data.SavedCredential
 import app.breeze.browser.data.SearchBarDisplayMode
@@ -198,7 +203,10 @@ import app.breeze.browser.data.SideWindowShortcutId
 import app.breeze.browser.data.SideWindowShortcutLayout
 import app.breeze.browser.data.SiteConfig
 import app.breeze.browser.data.TabSwitcherStyle
+import app.breeze.browser.ui.components.PasswordPinSetupDialog
+import app.breeze.browser.ui.components.PasswordPinUnlockDialog
 import app.breeze.browser.ui.components.ProfileAuthHelper
+import app.breeze.browser.ui.components.openSystemScreenLockSettings
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -352,9 +360,18 @@ fun SettingsPanel(
     onUpdateCredential: (id: String, host: String, username: String, password: String) -> Unit = { _, _, _, _ -> },
     onDeleteCredential: (String) -> Unit,
     onDeleteAllCredentials: () -> Unit = {},
+    onImportCredentials: (List<SavedCredential>) -> Int = { 0 },
     vaultStatus: VaultStatus = VaultStatus.EMPTY,
     vaultErrorMessage: String? = null,
     onResetInvalidatedVault: () -> Unit = {},
+    passwordUnlockMethod: PasswordUnlockMethod = PasswordUnlockMethod.NONE,
+    customPasswordPinLength: Int = PasswordPinManager.MIN_PIN_LENGTH,
+    onSetCustomPasswordPin: (String) -> Boolean = { false },
+    onSelectDeviceAuthMethod: () -> Unit = {},
+    onVerifyCustomPasswordPin: (String) -> PinVerificationResult = {
+        PinVerificationResult(success = false, errorMessage = "PIN verification unavailable")
+    },
+    onGetPasswordPinLockoutMs: () -> Long = { 0L },
     lastCleanupAtMs: Long = 0L,
     onAddUserScript: (name: String, pattern: String, code: String) -> Unit,
     onToggleUserScript: (String) -> Unit,
@@ -833,9 +850,16 @@ fun SettingsPanel(
                         onUpdateCredential = onUpdateCredential,
                         onDeleteCredential = onDeleteCredential,
                         onDeleteAllCredentials = onDeleteAllCredentials,
+                        onImportCredentials = onImportCredentials,
                         vaultStatus = vaultStatus,
                         vaultErrorMessage = vaultErrorMessage,
                         onResetInvalidatedVault = onResetInvalidatedVault,
+                        passwordUnlockMethod = passwordUnlockMethod,
+                        customPasswordPinLength = customPasswordPinLength,
+                        onSetCustomPasswordPin = onSetCustomPasswordPin,
+                        onSelectDeviceAuthMethod = onSelectDeviceAuthMethod,
+                        onVerifyCustomPasswordPin = onVerifyCustomPasswordPin,
+                        onGetPasswordPinLockoutMs = onGetPasswordPinLockoutMs,
                         lastCleanupAtMs = lastCleanupAtMs,
                         onAddUserScript = onAddUserScript,
                         onToggleUserScript = onToggleUserScript,
@@ -1105,9 +1129,16 @@ fun SettingsPanel(
                 onUpdateCredential = onUpdateCredential,
                 onDeleteCredential = onDeleteCredential,
                 onDeleteAllCredentials = onDeleteAllCredentials,
+                onImportCredentials = onImportCredentials,
                 vaultStatus = vaultStatus,
                 vaultErrorMessage = vaultErrorMessage,
                 onResetInvalidatedVault = onResetInvalidatedVault,
+                passwordUnlockMethod = passwordUnlockMethod,
+                customPasswordPinLength = customPasswordPinLength,
+                onSetCustomPasswordPin = onSetCustomPasswordPin,
+                onSelectDeviceAuthMethod = onSelectDeviceAuthMethod,
+                onVerifyCustomPasswordPin = onVerifyCustomPasswordPin,
+                onGetPasswordPinLockoutMs = onGetPasswordPinLockoutMs,
                 lastCleanupAtMs = lastCleanupAtMs,
                 onAddUserScript = onAddUserScript,
                 onToggleUserScript = onToggleUserScript,
@@ -1545,9 +1576,18 @@ private fun SettingsSubScreen(
     onUpdateCredential: (String, String, String, String) -> Unit,
     onDeleteCredential: (String) -> Unit,
     onDeleteAllCredentials: () -> Unit,
+    onImportCredentials: (List<SavedCredential>) -> Int = { 0 },
     vaultStatus: VaultStatus,
     vaultErrorMessage: String?,
     onResetInvalidatedVault: () -> Unit,
+    passwordUnlockMethod: PasswordUnlockMethod = PasswordUnlockMethod.NONE,
+    customPasswordPinLength: Int = PasswordPinManager.MIN_PIN_LENGTH,
+    onSetCustomPasswordPin: (String) -> Boolean = { false },
+    onSelectDeviceAuthMethod: () -> Unit = {},
+    onVerifyCustomPasswordPin: (String) -> PinVerificationResult = {
+        PinVerificationResult(success = false, errorMessage = "PIN verification unavailable")
+    },
+    onGetPasswordPinLockoutMs: () -> Long = { 0L },
     lastCleanupAtMs: Long,
     onAddUserScript: (String, String, String) -> Unit,
     onToggleUserScript: (String) -> Unit,
@@ -1591,6 +1631,21 @@ private fun SettingsSubScreen(
     var siteSearchQuery by remember(section) {
         mutableStateOf("")
     }
+    var activePasswordSub by remember(section, activeProfile.id) {
+        mutableStateOf<PasswordSubSection?>(null)
+    }
+    var passwordSearchQuery by remember(section, activeProfile.id) {
+        mutableStateOf("")
+    }
+    var passwordFilterMode by remember(section, activeProfile.id) {
+        mutableStateOf(PasswordFilterMode.ALL)
+    }
+    var isAutofillServiceActive by remember(section) {
+        mutableStateOf(BreezeAutofillService.isDefaultAutofillService(context))
+    }
+    var isDeviceSecure by remember(section, activeProfile.id) {
+        mutableStateOf(ProfileAuthHelper.isDeviceSecure(context))
+    }
     LaunchedEffect(section, activeSiteSub, selectedSiteHost) {
         if (section == SettingsSection.SITE_SETTINGS) {
             onRefreshAllSites()
@@ -1621,7 +1676,11 @@ private fun SettingsSubScreen(
     val subBackProgress = remember { Animatable(0f) }
     var subBackEdge by remember { mutableIntStateOf(BackEventCompat.EDGE_LEFT) }
     val subBackScope = rememberCoroutineScope()
-    val hasNestedSub = activeCustomSub != null || activePrivacySub != null || selectedSiteHost != null || activeSiteSub != null
+    val hasNestedSub = activeCustomSub != null ||
+        activePrivacySub != null ||
+        selectedSiteHost != null ||
+        activeSiteSub != null ||
+        activePasswordSub != null
 
     PredictiveBackHandler(enabled = hasNestedSub) { progress ->
         try {
@@ -1634,6 +1693,7 @@ private fun SettingsSubScreen(
                 selectedSiteHost != null -> selectedSiteHost = null
                 activeSiteSub != null -> activeSiteSub = null
                 activePrivacySub != null -> activePrivacySub = null
+                activePasswordSub != null -> activePasswordSub = null
                 else -> activeCustomSub = null
             }
         } catch (_: CancellationException) {
@@ -1662,23 +1722,66 @@ private fun SettingsSubScreen(
     var passwordsUnlocked by remember(section, activeProfile.id) { mutableStateOf(false) }
     var passwordUnlockError by remember(section, activeProfile.id) { mutableStateOf<String?>(null) }
     var revealedCredIds by remember(section, activeProfile.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var showExportPasswordsConfirm by remember { mutableStateOf(false) }
+    var showWipePasswordsConfirm by remember { mutableStateOf(false) }
+    var showResetVaultKeyConfirm by remember { mutableStateOf(false) }
+    var pendingPasswordExportJson by remember { mutableStateOf("") }
+    var isAwaitingPasswordExportPicker by remember { mutableStateOf(false) }
+    var showPinUnlockDialog by remember { mutableStateOf(false) }
+    var pinUnlockTitle by remember { mutableStateOf("Enter Browser PIN") }
+    var pinUnlockSubtitle by remember { mutableStateOf("Enter your custom Breeze Browser PIN to continue") }
+    var pendingAfterPinVerify by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var showPinSetupDialog by remember { mutableStateOf(false) }
+    var pinSetupIsChange by remember { mutableStateOf(false) }
+    var pinSetupUnlockAfterSave by remember { mutableStateOf(false) }
     val settingsLifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(settingsLifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+            if (event == Lifecycle.Event.ON_RESUME) {
+                isAutofillServiceActive = BreezeAutofillService.isDefaultAutofillService(context)
+                isDeviceSecure = ProfileAuthHelper.isDeviceSecure(context)
+            } else if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                passwordsUnlocked = false
+                passwordUnlockError = null
                 revealedCredIds = emptySet()
+                activePasswordSub = null
+                passwordSearchQuery = ""
+                passwordFilterMode = PasswordFilterMode.ALL
+                showAddCredDialog = false
+                editingCred = null
+                showExportPasswordsConfirm = false
+                showWipePasswordsConfirm = false
+                showResetVaultKeyConfirm = false
+                showPinUnlockDialog = false
+                pendingAfterPinVerify = null
+                showPinSetupDialog = false
+                if (!isAwaitingPasswordExportPicker) {
+                    pendingPasswordExportJson = ""
+                }
             }
         }
         settingsLifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             settingsLifecycleOwner.lifecycle.removeObserver(observer)
+            passwordsUnlocked = false
+            passwordUnlockError = null
             revealedCredIds = emptySet()
+            activePasswordSub = null
+            passwordSearchQuery = ""
+            passwordFilterMode = PasswordFilterMode.ALL
+            showAddCredDialog = false
+            editingCred = null
+            showExportPasswordsConfirm = false
+            showWipePasswordsConfirm = false
+            showResetVaultKeyConfirm = false
+            showPinUnlockDialog = false
+            pendingAfterPinVerify = null
+            showPinSetupDialog = false
+            if (!isAwaitingPasswordExportPicker) {
+                pendingPasswordExportJson = ""
+            }
         }
     }
-    var showExportPasswordsConfirm by remember { mutableStateOf(false) }
-    var showWipePasswordsConfirm by remember { mutableStateOf(false) }
-    var showResetVaultKeyConfirm by remember { mutableStateOf(false) }
-    var pendingPasswordExportJson by remember { mutableStateOf("") }
     var showAddScriptDialog by remember { mutableStateOf(false) }
     var showCustomEngineDialog by remember { mutableStateOf(false) }
     var editingToolbarLongPressIcon by remember { mutableStateOf<ToolbarIconId?>(null) }
@@ -1709,19 +1812,63 @@ private fun SettingsSubScreen(
     }
 
     val exportPasswordsLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/json")
+        contract = ActivityResultContracts.CreateDocument("text/csv")
     ) { uri: Uri? ->
+        isAwaitingPasswordExportPicker = false
         if (uri != null && pendingPasswordExportJson.isNotBlank()) {
             try {
                 context.contentResolver.openOutputStream(uri)?.use { out ->
                     out.write(pendingPasswordExportJson.toByteArray(Charsets.UTF_8))
                 }
-                Toast.makeText(context, "Passwords exported", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Passwords exported to CSV", Toast.LENGTH_SHORT).show()
             } catch (_: Exception) {
-                Toast.makeText(context, "Could not export passwords", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, "Could not export passwords CSV", Toast.LENGTH_SHORT).show()
             }
         }
         pendingPasswordExportJson = ""
+    }
+
+    val importPasswordsCsvLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri != null) {
+            try {
+                val raw = context.contentResolver.openInputStream(uri)?.bufferedReader()?.use {
+                    app.breeze.browser.data.BoundedStreamReader.readText(
+                        it,
+                        maxChars = 5 * 1024 * 1024,
+                        truncateIfExceeded = false
+                    )
+                }
+                if (raw == null) {
+                    Toast.makeText(context, "CSV file is too large (max 5 MB)", Toast.LENGTH_SHORT).show()
+                    return@rememberLauncherForActivityResult
+                }
+                var seq = 0
+                val parsed = PasswordSecurityHelper.parseCredentialImportCsv(
+                    rawCsv = raw,
+                    idGenerator = { "csv_${System.currentTimeMillis()}_${seq++}" },
+                    nowMs = System.currentTimeMillis()
+                )
+                if (parsed.credentials.isEmpty()) {
+                    Toast.makeText(
+                        context,
+                        parsed.errorMessage ?: "No valid logins found in CSV",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    return@rememberLauncherForActivityResult
+                }
+                val importedCount = onImportCredentials(parsed.credentials)
+                val suffix = if (parsed.skippedRows > 0) " (${parsed.skippedRows} skipped)" else ""
+                Toast.makeText(
+                    context,
+                    "Imported $importedCount ${if (importedCount == 1) "password" else "passwords"}$suffix",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } catch (_: Exception) {
+                Toast.makeText(context, "Could not read CSV file", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     val importBackupLauncher = rememberLauncherForActivityResult(
@@ -1757,8 +1904,21 @@ private fun SettingsSubScreen(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == android.app.Activity.RESULT_OK) {
+            if (passwordUnlockMethod == PasswordUnlockMethod.NONE) {
+                onSelectDeviceAuthMethod()
+            }
             passwordsUnlocked = true
             passwordUnlockError = null
+        }
+    }
+
+    val legacySwitchPinAuth = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { res ->
+        if (res.resultCode == android.app.Activity.RESULT_OK) {
+            pinSetupIsChange = false
+            pinSetupUnlockAfterSave = true
+            showPinSetupDialog = true
         }
     }
 
@@ -1766,11 +1926,50 @@ private fun SettingsSubScreen(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
         if (res.resultCode == android.app.Activity.RESULT_OK) {
-            pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportJson(
-                credentials = credentials,
-                exportedAtMs = System.currentTimeMillis()
+            pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportCsv(credentials)
+            isAwaitingPasswordExportPicker = true
+            exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.csv")
+        }
+    }
+
+    fun requestPinVerification(title: String, subtitle: String, onVerified: () -> Unit) {
+        pinUnlockTitle = title
+        pinUnlockSubtitle = subtitle
+        pendingAfterPinVerify = onVerified
+        showPinUnlockDialog = true
+    }
+
+    fun verifyActivePasswordAuth(
+        title: String,
+        subtitle: String,
+        onLaunchLegacyIntent: (Intent) -> Unit,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit
+    ) {
+        when (passwordUnlockMethod) {
+            PasswordUnlockMethod.CUSTOM_PIN -> requestPinVerification(title, subtitle, onSuccess)
+            PasswordUnlockMethod.DEVICE_AUTH -> ProfileAuthHelper.authenticate(
+                context = context,
+                title = title,
+                subtitle = subtitle,
+                onLaunchLegacyIntent = onLaunchLegacyIntent,
+                onSuccess = onSuccess,
+                onError = onError
             )
-            exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.json")
+            PasswordUnlockMethod.NONE -> {
+                if (ProfileAuthHelper.isDeviceSecure(context)) {
+                    ProfileAuthHelper.authenticate(
+                        context = context,
+                        title = title,
+                        subtitle = subtitle,
+                        onLaunchLegacyIntent = onLaunchLegacyIntent,
+                        onSuccess = onSuccess,
+                        onError = onError
+                    )
+                } else {
+                    onError("Create a custom browser PIN or set up phone lock first.")
+                }
+            }
         }
     }
 
@@ -1792,11 +1991,13 @@ private fun SettingsSubScreen(
     val currentPrivacySub = activePrivacySub
     val currentSiteSub = activeSiteSub
     val currentSelectedSite = selectedSiteHost
+    val currentPasswordSub = activePasswordSub
     val topTitle = when {
         section == SettingsSection.CUSTOMIZATION && currentCustomSub != null -> currentCustomSub.title
         section == SettingsSection.PRIVACY && currentPrivacySub != null -> currentPrivacySub.title
         section == SettingsSection.SITE_SETTINGS && currentSelectedSite != null -> currentSelectedSite
         section == SettingsSection.SITE_SETTINGS && currentSiteSub != null -> currentSiteSub.title
+        section == SettingsSection.PASSWORDS && currentPasswordSub != null -> currentPasswordSub.title
         else -> section.title
     }
 
@@ -1810,7 +2011,8 @@ private fun SettingsSubScreen(
                     val shouldShowBack = showBackButton ||
                         (section == SettingsSection.CUSTOMIZATION && activeCustomSub != null) ||
                         (section == SettingsSection.PRIVACY && activePrivacySub != null) ||
-                        (section == SettingsSection.SITE_SETTINGS && (selectedSiteHost != null || activeSiteSub != null))
+                        (section == SettingsSection.SITE_SETTINGS && (selectedSiteHost != null || activeSiteSub != null)) ||
+                        (section == SettingsSection.PASSWORDS && activePasswordSub != null)
                     if (shouldShowBack) {
                         IconButton(onClick = {
                             when {
@@ -1826,6 +2028,9 @@ private fun SettingsSubScreen(
                                 section == SettingsSection.SITE_SETTINGS && activeSiteSub != null -> {
                                     activeSiteSub = null
                                 }
+                                section == SettingsSection.PASSWORDS && activePasswordSub != null -> {
+                                    activePasswordSub = null
+                                }
                                 else -> onBack()
                             }
                         }) {
@@ -1839,7 +2044,7 @@ private fun SettingsSubScreen(
             )
         }
     ) { padding ->
-        val subRouteState = listOf(section, activeCustomSub, activePrivacySub, activeSiteSub, selectedSiteHost)
+        val subRouteState = listOf(section, activeCustomSub, activePrivacySub, activeSiteSub, selectedSiteHost, activePasswordSub)
         AnimatedContent(
             targetState = subRouteState,
             transitionSpec = {
@@ -1877,34 +2082,47 @@ private fun SettingsSubScreen(
             val routePrivacySub = route[2] as PrivacySubSection?
             val routeSiteSub = route[3] as SiteSettingsSubSection?
             val routeSelectedHost = route[4] as String?
-            val routeKey = "${routeSection.name}_${routeCustomSub?.name}_${routePrivacySub?.name}_${routeSiteSub?.name}_${routeSelectedHost}"
+            val routePasswordSub = route[5] as PasswordSubSection?
+            val routeKey = "${routeSection.name}_${routeCustomSub?.name}_${routePrivacySub?.name}_${routeSiteSub?.name}_${routeSelectedHost}_${routePasswordSub?.name}"
             val routeListState = remember(routeKey) {
                 routeScrollStates.getOrPut(routeKey) { LazyListState() }
             }
             val isSideWindowRoute = routeSection == SettingsSection.CUSTOMIZATION &&
                 routeCustomSub == CustomizationSubSection.SIDE_WINDOW
+            val visibleShortcuts = remember(
+                sideWindowCustomization.topShortcuts,
+                sideWindowCustomization.hiddenShortcuts
+            ) {
+                sideWindowCustomization.topShortcuts.filter { it !in sideWindowCustomization.hiddenShortcuts }
+            }
             val shortcutReorderState = rememberReorderableSectionState(
                 sectionKeyPrefix = "sc_drag_",
-                items = sideWindowCustomization.topShortcuts,
+                items = visibleShortcuts,
                 listState = routeListState,
                 keyOf = { it.name },
-                onCommit = { reordered ->
+                onCommit = { reorderedVisible ->
                     onUpdateSideWindowCustomization(
-                        sideWindowCustomization.withTopShortcutsOrder(reordered)
+                        sideWindowCustomization.withVisibleShortcutsOrder(reorderedVisible)
                     )
                 }
             )
             val normalizedWindowOptions = remember(sideWindowCustomization.optionOrder) {
                 SideWindowOption.normalizeOptionOrder(sideWindowCustomization.optionOrder)
             }
+            val visibleWindowOptions = remember(
+                normalizedWindowOptions,
+                sideWindowCustomization.hiddenOptions
+            ) {
+                normalizedWindowOptions.filter { it !in sideWindowCustomization.hiddenOptions }
+            }
             val windowOptionReorderState = rememberReorderableSectionState(
                 sectionKeyPrefix = "wo_drag_",
-                items = normalizedWindowOptions,
+                items = visibleWindowOptions,
                 listState = routeListState,
                 keyOf = { it.name },
-                onCommit = { reordered ->
+                onCommit = { reorderedVisible ->
                     onUpdateSideWindowCustomization(
-                        sideWindowCustomization.withOptionOrder(reordered)
+                        sideWindowCustomization.withVisibleOptionsOrder(reorderedVisible)
                     )
                 }
             )
@@ -3176,15 +3394,25 @@ private fun SettingsSubScreen(
                         // C) Three-dot Window Setting (6 shortcut shapes + colored toggle + drag-and-drop shortcuts & window options)
                         CustomizationSubSection.SIDE_WINDOW -> {
                             val activeShortcuts = shortcutReorderState.workingItems
-                            val visibleShortcutCount = activeShortcuts.count { it !in sideWindowCustomization.hiddenShortcuts }
-                            val orderedAllOptions = windowOptionReorderState.workingItems
-                            val visibleCount = orderedAllOptions.count { it !in sideWindowCustomization.hiddenOptions }
+                            val hiddenOrderedShortcuts = sideWindowCustomization.topShortcuts.filter {
+                                it in sideWindowCustomization.hiddenShortcuts
+                            }
+                            val unaddedShortcuts = SideWindowShortcutId.entries.filter {
+                                it !in sideWindowCustomization.topShortcuts
+                            }
+                            val disabledShortcuts = hiddenOrderedShortcuts + unaddedShortcuts
+                            val canAddMoreShortcuts = activeShortcuts.size < 8
+
+                            val activeOptions = windowOptionReorderState.workingItems
+                            val disabledOptions = normalizedWindowOptions.filter {
+                                it in sideWindowCustomization.hiddenOptions
+                            }
 
                             // --- Shortcuts group header ---
                             item(key = "sc_header") {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        text = "Shortcuts ($visibleShortcutCount/${activeShortcuts.size} visible · max 8)",
+                                        text = "Shortcuts (${activeShortcuts.size}/8 visible)",
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
@@ -3243,14 +3471,14 @@ private fun SettingsSubScreen(
                                                     fontWeight = FontWeight.Medium
                                                 )
                                                 Text(
-                                                    text = "Tap to show/hide · Hold anywhere to drag and reorder",
+                                                    text = "Turn off to move below · Hold anywhere to drag and reorder",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                                 )
                                             }
                                             if (activeShortcuts.isEmpty()) {
                                                 Text(
-                                                    text = "No shortcuts selected. Add any below.",
+                                                    text = "No active shortcuts. Turn any on below.",
                                                     style = MaterialTheme.typography.bodySmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
@@ -3267,7 +3495,6 @@ private fun SettingsSubScreen(
                                 key = { _, shortcut -> shortcutReorderState.fullKey(shortcut) },
                                 contentType = { _, _ -> "side_window_shortcut_row" }
                             ) { idx, shortcut ->
-                                val isShortcutVisible = shortcut !in sideWindowCustomization.hiddenShortcuts
                                 val isDraggedOrSettling = shortcutReorderState.isItemDragged(shortcut) ||
                                     shortcutReorderState.isItemSettling(shortcut)
                                 val animModifier = if (isDraggedOrSettling) {
@@ -3296,20 +3523,17 @@ private fun SettingsSubScreen(
                                         enableRowLongPressDrag = true
                                     ) { isDragged, dragHandle, rowDragModifier ->
                                         val rowBg by animateColorAsState(
-                                            targetValue = when {
-                                                isDragged -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                                isShortcutVisible -> MaterialTheme.colorScheme.surfaceContainerHigh
-                                                else -> MaterialTheme.colorScheme.surfaceContainerLow
+                                            targetValue = if (isDragged) {
+                                                MaterialTheme.colorScheme.surfaceContainerHighest
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
                                             },
                                             animationSpec = tween(durationMillis = 180),
                                             label = "sc_row_bg"
                                         )
-                                        val toggleShortcut = {
+                                        val hideShortcut = {
                                             onUpdateSideWindowCustomization(
-                                                sideWindowCustomization.toggleShortcutVisibility(
-                                                    shortcut,
-                                                    !isShortcutVisible
-                                                )
+                                                sideWindowCustomization.toggleShortcutVisibility(shortcut, visible = false)
                                             )
                                         }
                                         Row(
@@ -3317,77 +3541,167 @@ private fun SettingsSubScreen(
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(rowBg)
-                                                .clickable(onClick = toggleShortcut)
+                                                .clickable(onClick = hideShortcut)
                                                 .then(rowDragModifier)
-                                                .padding(start = 2.dp, end = 2.dp)
+                                                .padding(start = 2.dp, end = 6.dp)
                                                 .testTag("side_window_sc_row_${shortcut.name}"),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             dragHandle(
                                                 "Hold to reorder ${shortcut.label}",
-                                                when {
-                                                    isDragged -> MaterialTheme.colorScheme.primary
-                                                    isShortcutVisible -> MaterialTheme.colorScheme.onSurfaceVariant
-                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
-                                                }
+                                                if (isDragged) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                             Text(
                                                 text = "${idx + 1}.",
                                                 style = MaterialTheme.typography.labelMedium,
-                                                color = if (isShortcutVisible) MaterialTheme.colorScheme.primary
-                                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                color = MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.width(22.dp)
                                             )
-                                            Column(
+                                            Text(
+                                                text = shortcut.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier
                                                     .weight(1f)
-                                                    .padding(vertical = 4.dp)
-                                            ) {
-                                                Text(
-                                                    text = shortcut.label,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = if (isShortcutVisible) MaterialTheme.colorScheme.onSurface
-                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                if (!isShortcutVisible) {
-                                                    Text(
-                                                        text = "Hidden",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
+                                                    .padding(vertical = 10.dp)
+                                            )
                                             MinimalVisibilityToggle(
-                                                checked = isShortcutVisible,
-                                                contentDescription = if (isShortcutVisible) "Hide ${shortcut.label}" else "Show ${shortcut.label}",
-                                                onToggle = toggleShortcut,
+                                                checked = true,
+                                                contentDescription = "Move ${shortcut.label} to Add shortcuts",
+                                                onToggle = hideShortcut,
                                                 modifier = Modifier.testTag("side_window_sc_vis_${shortcut.name}")
                                             )
-                                            IconButton(
-                                                onClick = {
-                                                    val updated = sideWindowCustomization.topShortcuts.filterNot { it == shortcut }
-                                                    onUpdateSideWindowCustomization(
-                                                        sideWindowCustomization.withTopShortcutsOrder(updated)
-                                                    )
-                                                },
-                                                modifier = Modifier.testTag("side_window_sc_remove_${shortcut.name}")
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Close,
-                                                    contentDescription = "Remove ${shortcut.label}",
-                                                    tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
-                                                    modifier = Modifier.size(17.dp)
-                                                )
-                                            }
                                         }
                                     }
                                 }
                             }
 
-                            // --- Shortcuts group footer (Add chips) ---
+                            // --- Add shortcuts header ---
+                            item(key = "sc_add_header") {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                        )
+                                        val slotsLeft = (8 - activeShortcuts.size).coerceAtLeast(0)
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Add shortcuts ($slotsLeft slots left)",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = if (canAddMoreShortcuts) {
+                                                    "Turn on to add back to Shortcuts"
+                                                } else {
+                                                    "Maximum 8 active shortcuts — turn one off above to add another"
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (disabledShortcuts.isEmpty()) {
+                                            Text(
+                                                text = "All shortcuts are enabled.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // --- Disabled shortcuts (same row style) ---
+                            itemsIndexed(
+                                items = disabledShortcuts,
+                                key = { _, shortcut -> "sc_add_${shortcut.name}" },
+                                contentType = { _, _ -> "side_window_shortcut_add_row" }
+                            ) { _, shortcut ->
+                                val enableShortcut = {
+                                    if (canAddMoreShortcuts) {
+                                        onUpdateSideWindowCustomization(
+                                            sideWindowCustomization.addShortcut(shortcut)
+                                        )
+                                    }
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .animateItem(
+                                            fadeInSpec = null,
+                                            placementSpec = spring(
+                                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                                stiffness = Spring.StiffnessMediumLow
+                                            ),
+                                            fadeOutSpec = null
+                                        )
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                            .clickable(
+                                                enabled = canAddMoreShortcuts,
+                                                onClick = enableShortcut
+                                            )
+                                            .padding(start = 12.dp, end = 6.dp)
+                                            .testTag("side_window_sc_add_row_${shortcut.name}"),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = if (canAddMoreShortcuts) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
+                                            },
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = shortcut.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = if (canAddMoreShortcuts) {
+                                                MaterialTheme.colorScheme.onSurfaceVariant
+                                            } else {
+                                                MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                                            },
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(vertical = 10.dp)
+                                        )
+                                        MinimalVisibilityToggle(
+                                            checked = false,
+                                            enabled = canAddMoreShortcuts,
+                                            contentDescription = "Add ${shortcut.label} to Shortcuts",
+                                            onToggle = enableShortcut,
+                                            modifier = Modifier.testTag("side_window_sc_add_vis_${shortcut.name}")
+                                        )
+                                    }
+                                }
+                            }
+
+                            // --- Shortcuts group footer (Reset to Default) ---
                             item(key = "sc_footer") {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Surface(
@@ -3395,91 +3709,47 @@ private fun SettingsSubScreen(
                                         color = MaterialTheme.colorScheme.surfaceContainer,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .padding(horizontal = 16.dp, vertical = 12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Text(
-                                                text = "Add shortcuts (${8 - sideWindowCustomization.topShortcuts.size} slots left)",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                fontWeight = FontWeight.Medium,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            HorizontalDivider(
+                                                thickness = 0.5.dp,
+                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
                                             )
-                                            val availableToAdd = SideWindowShortcutId.entries.filter {
-                                                it !in sideWindowCustomization.topShortcuts
-                                            }
-                                            if (availableToAdd.isEmpty()) {
-                                                Text(
-                                                    text = "All available shortcuts are already added.",
-                                                    style = MaterialTheme.typography.bodySmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            } else {
-                                                FlowRow(
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    availableToAdd.forEach { shortcut ->
-                                                        val canAdd = sideWindowCustomization.topShortcuts.size < 8
-                                                        FilterChip(
-                                                            selected = false,
-                                                            enabled = canAdd,
-                                                            onClick = {
-                                                                if (sideWindowCustomization.topShortcuts.size < 8) {
-                                                                    onUpdateSideWindowCustomization(
-                                                                        sideWindowCustomization.withTopShortcutsOrder(
-                                                                            sideWindowCustomization.topShortcuts + shortcut
-                                                                        )
-                                                                    )
-                                                                }
-                                                            },
-                                                            leadingIcon = { Icon(Icons.Rounded.Add, null, modifier = Modifier.size(16.dp)) },
-                                                            label = { Text(shortcut.label) },
-                                                            shape = CircleShape
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .minimumInteractiveComponentSize()
+                                                    .clickable {
+                                                        onUpdateSideWindowCustomization(
+                                                            sideWindowCustomization.resetShortcutsToDefault()
                                                         )
+                                                        Toast.makeText(
+                                                            context,
+                                                            "Shortcuts reset to default",
+                                                            Toast.LENGTH_SHORT
+                                                        ).show()
                                                     }
-                                                }
+                                                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                                                    .testTag("side_window_sc_reset_button"),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Refresh,
+                                                    contentDescription = null,
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text(
+                                                    text = "Reset to default",
+                                                    style = MaterialTheme.typography.labelLarge.copy(
+                                                        fontWeight = FontWeight.SemiBold
+                                                    ),
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
                                             }
                                         }
-                                    }
-                                    Spacer(modifier = Modifier.height(18.dp))
-                                }
-                            }
-
-                            // --- Size & Position card ---
-                            item(key = "sw_size_position") {
-                                val heightPct = (sideWindowCustomization.windowHeightPercent * 100f).toInt().coerceIn(0, 100)
-                                val bottomOffsetPct = (sideWindowCustomization.bottomOffsetPercent * 100f).toInt().coerceIn(0, 100)
-                                Column(modifier = Modifier.fillMaxWidth()) {
-                                    SettingsGroup("Size & Position") {
-                                        SettingsSliderRow(
-                                            title = "Window Height",
-                                            subtitle = "0% = half screen height · 100% = full height from bottom to top",
-                                            valueLabel = "$heightPct%",
-                                            value = sideWindowCustomization.windowHeightPercent.coerceIn(0f, 1f),
-                                            range = 0f..1f,
-                                            onValueChange = {
-                                                onUpdateSideWindowCustomization(
-                                                    sideWindowCustomization.copy(windowHeightPercent = it.coerceIn(0f, 1f))
-                                                )
-                                            },
-                                            showDivider = true
-                                        )
-                                        SettingsSliderRow(
-                                            title = "Length from Bottom Edge",
-                                            subtitle = "0% = bottom right · 100% = top right",
-                                            valueLabel = "$bottomOffsetPct%",
-                                            value = sideWindowCustomization.bottomOffsetPercent.coerceIn(0f, 1f),
-                                            range = 0f..1f,
-                                            onValueChange = {
-                                                onUpdateSideWindowCustomization(
-                                                    sideWindowCustomization.copy(bottomOffsetPercent = it.coerceIn(0f, 1f))
-                                                )
-                                            },
-                                            showDivider = false
-                                        )
                                     }
                                     Spacer(modifier = Modifier.height(18.dp))
                                 }
@@ -3489,7 +3759,7 @@ private fun SettingsSubScreen(
                             item(key = "wo_header") {
                                 Column(modifier = Modifier.fillMaxWidth()) {
                                     Text(
-                                        text = "Window Options ($visibleCount/${orderedAllOptions.size} visible)",
+                                        text = "Window Options (${activeOptions.size}/${normalizedWindowOptions.size} visible)",
                                         style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                                         color = MaterialTheme.colorScheme.primary,
                                         modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
@@ -3499,23 +3769,32 @@ private fun SettingsSubScreen(
                                         color = MaterialTheme.colorScheme.surfaceContainer,
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
-                                        Text(
-                                            text = "Tap to show/hide · Hold anywhere to drag and reorder. Hidden items keep their saved rank.",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-                                        )
+                                        Column(modifier = Modifier.fillMaxWidth()) {
+                                            Text(
+                                                text = "Turn off to move below · Hold anywhere to drag and reorder",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                                            )
+                                            if (activeOptions.isEmpty()) {
+                                                Text(
+                                                    text = "No active options. Turn any on below.",
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }
 
-                            // --- Reorderable window option rows ---
+                            // --- Reorderable active window option rows ---
                             itemsIndexed(
-                                items = orderedAllOptions,
+                                items = activeOptions,
                                 key = { _, opt -> windowOptionReorderState.fullKey(opt) },
                                 contentType = { _, _ -> "side_window_option_row" }
                             ) { idx, opt ->
-                                val isVisible = opt !in sideWindowCustomization.hiddenOptions
                                 val isDraggedOrSettling = windowOptionReorderState.isItemDragged(opt) ||
                                     windowOptionReorderState.isItemSettling(opt)
                                 val animModifier = if (isDraggedOrSettling) {
@@ -3544,17 +3823,17 @@ private fun SettingsSubScreen(
                                         enableRowLongPressDrag = true
                                     ) { isDragged, dragHandle, rowDragModifier ->
                                         val rowBg by animateColorAsState(
-                                            targetValue = when {
-                                                isDragged -> MaterialTheme.colorScheme.surfaceContainerHighest
-                                                isVisible -> MaterialTheme.colorScheme.surfaceContainerHigh
-                                                else -> MaterialTheme.colorScheme.surfaceContainerLow
+                                            targetValue = if (isDragged) {
+                                                MaterialTheme.colorScheme.surfaceContainerHighest
+                                            } else {
+                                                MaterialTheme.colorScheme.surfaceContainerHigh
                                             },
                                             animationSpec = tween(durationMillis = 180),
                                             label = "wo_row_bg"
                                         )
-                                        val toggleOption = {
+                                        val hideOption = {
                                             onUpdateSideWindowCustomization(
-                                                sideWindowCustomization.toggleOptionVisibility(opt, !isVisible)
+                                                sideWindowCustomization.toggleOptionVisibility(opt, visible = false)
                                             )
                                         }
                                         Row(
@@ -3562,7 +3841,7 @@ private fun SettingsSubScreen(
                                                 .fillMaxWidth()
                                                 .clip(RoundedCornerShape(12.dp))
                                                 .background(rowBg)
-                                                .clickable(onClick = toggleOption)
+                                                .clickable(onClick = hideOption)
                                                 .then(rowDragModifier)
                                                 .padding(start = 2.dp, end = 6.dp)
                                                 .testTag("side_window_opt_row_${opt.name}"),
@@ -3570,45 +3849,29 @@ private fun SettingsSubScreen(
                                         ) {
                                             dragHandle(
                                                 "Hold to reorder ${opt.label}",
-                                                when {
-                                                    isDragged -> MaterialTheme.colorScheme.primary
-                                                    isVisible -> MaterialTheme.colorScheme.onSurfaceVariant
-                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.48f)
-                                                }
+                                                if (isDragged) MaterialTheme.colorScheme.primary
+                                                else MaterialTheme.colorScheme.onSurfaceVariant
                                             )
                                             Text(
                                                 text = "${idx + 1}.",
                                                 style = MaterialTheme.typography.labelMedium,
-                                                color = if (isVisible) MaterialTheme.colorScheme.primary
-                                                else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                                                color = MaterialTheme.colorScheme.primary,
                                                 modifier = Modifier.width(24.dp)
                                             )
-                                            Column(
+                                            Text(
+                                                text = opt.label,
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
                                                 modifier = Modifier
                                                     .weight(1f)
-                                                    .padding(vertical = 4.dp)
-                                            ) {
-                                                Text(
-                                                    text = opt.label,
-                                                    style = MaterialTheme.typography.bodyMedium,
-                                                    color = if (isVisible) MaterialTheme.colorScheme.onSurface
-                                                    else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
-                                                )
-                                                if (!isVisible) {
-                                                    Text(
-                                                        text = "Hidden",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                                        maxLines = 1
-                                                    )
-                                                }
-                                            }
+                                                    .padding(vertical = 10.dp)
+                                            )
                                             MinimalVisibilityToggle(
-                                                checked = isVisible,
-                                                contentDescription = if (isVisible) "Hide ${opt.label}" else "Show ${opt.label}",
-                                                onToggle = toggleOption,
+                                                checked = true,
+                                                contentDescription = "Move ${opt.label} to Add options",
+                                                onToggle = hideOption,
                                                 modifier = Modifier.testTag("side_window_opt_vis_${opt.name}")
                                             )
                                         }
@@ -3616,14 +3879,157 @@ private fun SettingsSubScreen(
                                 }
                             }
 
-                            // --- Window Options group footer ---
+                            // --- Add options header ---
+                            item(key = "wo_add_header") {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                        )
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = "Add options (${disabledOptions.size} hidden)",
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Text(
+                                                text = "Turn on to add back to Window Options",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                        if (disabledOptions.isEmpty()) {
+                                            Text(
+                                                text = "All options are enabled.",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // --- Disabled options (same row style) ---
+                            itemsIndexed(
+                                items = disabledOptions,
+                                key = { _, opt -> "wo_add_${opt.name}" },
+                                contentType = { _, _ -> "side_window_option_add_row" }
+                            ) { _, opt ->
+                                val enableOption = {
+                                    onUpdateSideWindowCustomization(
+                                        sideWindowCustomization.toggleOptionVisibility(opt, visible = true)
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .animateItem(
+                                            fadeInSpec = null,
+                                            placementSpec = spring(
+                                                dampingRatio = Spring.DampingRatioNoBouncy,
+                                                stiffness = Spring.StiffnessMediumLow
+                                            ),
+                                            fadeOutSpec = null
+                                        )
+                                        .fillMaxWidth()
+                                        .background(MaterialTheme.colorScheme.surfaceContainer)
+                                        .padding(horizontal = 10.dp, vertical = 2.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                                            .clickable(onClick = enableOption)
+                                            .padding(start = 12.dp, end = 6.dp)
+                                            .testTag("side_window_opt_add_row_${opt.name}"),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Add,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(12.dp))
+                                        Text(
+                                            text = opt.label,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .padding(vertical = 10.dp)
+                                        )
+                                        MinimalVisibilityToggle(
+                                            checked = false,
+                                            contentDescription = "Add ${opt.label} to Window Options",
+                                            onToggle = enableOption,
+                                            modifier = Modifier.testTag("side_window_opt_add_vis_${opt.name}")
+                                        )
+                                    }
+                                }
+                            }
+
+                            // --- Window Options group footer (Reset to Default) ---
                             item(key = "wo_footer") {
                                 Surface(
                                     shape = RoundedCornerShape(bottomStart = 20.dp, bottomEnd = 20.dp),
                                     color = MaterialTheme.colorScheme.surfaceContainer,
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
-                                    Spacer(modifier = Modifier.height(10.dp))
+                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)
+                                        )
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .minimumInteractiveComponentSize()
+                                                .clickable {
+                                                    onUpdateSideWindowCustomization(
+                                                        sideWindowCustomization.resetOptionsToDefault()
+                                                    )
+                                                    Toast.makeText(
+                                                        context,
+                                                        "Window options reset to default",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                                .padding(horizontal = 16.dp, vertical = 12.dp)
+                                                .testTag("side_window_opt_reset_button"),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Refresh,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(8.dp))
+                                            Text(
+                                                text = "Reset to default",
+                                                style = MaterialTheme.typography.labelLarge.copy(
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -4548,201 +4954,241 @@ private fun SettingsSubScreen(
 
                 SettingsSection.PASSWORDS -> {
                     val reusedMap = PasswordSecurityHelper.findReusedCredentialIds(credentials)
-                    item {
-                        SettingsGroup("Vault Protection") {
-                            SettingsInfoRow(
-                                title = "Encryption",
-                                value = vaultStatus.label,
-                                showDivider = vaultErrorMessage != null || reusedMap.isNotEmpty()
-                            )
-                            if (vaultStatus == VaultStatus.KEY_INVALIDATED || vaultStatus == VaultStatus.MIGRATION_FAILED) {
-                                SettingsActionRow(
-                                    title = vaultErrorMessage ?: "Vault key requires attention",
-                                    subtitle = if (vaultStatus == VaultStatus.KEY_INVALIDATED) {
-                                        "Tap to recreate the vault key without silent wipes"
+                    if (!passwordsUnlocked) {
+                        passwordVaultLockedItems(
+                            unlockMethod = passwordUnlockMethod,
+                            isDeviceSecure = isDeviceSecure,
+                            vaultStatus = vaultStatus,
+                            vaultErrorMessage = vaultErrorMessage,
+                            reuseCount = reusedMap.size,
+                            unlockError = passwordUnlockError,
+                            onUnlockClick = {
+                                passwordUnlockError = null
+                                verifyActivePasswordAuth(
+                                    title = "Unlock Passwords",
+                                    subtitle = if (passwordUnlockMethod == PasswordUnlockMethod.CUSTOM_PIN) {
+                                        "Enter your browser PIN to access saved logins"
                                     } else {
-                                        "Original entries kept safe; tap to retry or inspect"
+                                        "Verify your identity to access saved logins"
                                     },
-                                    showDivider = reusedMap.isNotEmpty(),
-                                    onClick = {
+                                    onLaunchLegacyIntent = { intent -> legacyCredAuth.launch(intent) },
+                                    onSuccess = {
+                                        passwordsUnlocked = true
+                                        passwordUnlockError = null
+                                    },
+                                    onError = { msg -> passwordUnlockError = msg }
+                                )
+                            },
+                            onChooseCustomPin = {
+                                passwordUnlockError = null
+                                pinSetupIsChange = false
+                                pinSetupUnlockAfterSave = true
+                                showPinSetupDialog = true
+                            },
+                            onChooseDeviceAuth = {
+                                passwordUnlockError = null
+                                val secureNow = ProfileAuthHelper.isDeviceSecure(context)
+                                isDeviceSecure = secureNow
+                                if (!secureNow) {
+                                    passwordUnlockError = "No phone PIN, pattern, or fingerprint is set up on this device. Set one up in security settings or create a browser PIN above."
+                                } else {
+                                    ProfileAuthHelper.authenticate(
+                                        context = context,
+                                        title = "Enable Phone Authentication",
+                                        subtitle = "Verify your device lock to protect saved passwords",
+                                        onLaunchLegacyIntent = { intent -> legacyCredAuth.launch(intent) },
+                                        onSuccess = {
+                                            onSelectDeviceAuthMethod()
+                                            passwordsUnlocked = true
+                                            passwordUnlockError = null
+                                            Toast.makeText(context, "Phone authentication enabled", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onError = { msg -> passwordUnlockError = msg }
+                                    )
+                                }
+                            },
+                            onOpenSecuritySettings = {
+                                val opened = openSystemScreenLockSettings(context)
+                                if (!opened) {
+                                    Toast.makeText(context, "Could not open phone security settings", Toast.LENGTH_SHORT).show()
+                                }
+                            },
+                            onSwitchUnlockMethodClick = {
+                                passwordUnlockError = null
+                                if (passwordUnlockMethod == PasswordUnlockMethod.CUSTOM_PIN) {
+                                    val secureNow = ProfileAuthHelper.isDeviceSecure(context)
+                                    isDeviceSecure = secureNow
+                                    if (!secureNow) {
+                                        passwordUnlockError = "No phone lock is set up yet. Turn on a phone screen lock in settings to switch."
+                                    } else {
+                                        requestPinVerification(
+                                            title = "Verify Current PIN",
+                                            subtitle = "Enter your browser PIN before switching to phone authentication"
+                                        ) {
+                                            onSelectDeviceAuthMethod()
+                                            Toast.makeText(context, "Switched to phone authentication", Toast.LENGTH_SHORT).show()
+                                        }
+                                    }
+                                } else {
+                                    val secureNow = ProfileAuthHelper.isDeviceSecure(context)
+                                    isDeviceSecure = secureNow
+                                    if (secureNow) {
+                                        ProfileAuthHelper.authenticate(
+                                            context = context,
+                                            title = "Switch to Browser PIN",
+                                            subtitle = "Verify your phone lock to create a custom browser PIN",
+                                            onLaunchLegacyIntent = { intent -> legacySwitchPinAuth.launch(intent) },
+                                            onSuccess = {
+                                                pinSetupIsChange = false
+                                                pinSetupUnlockAfterSave = true
+                                                showPinSetupDialog = true
+                                            },
+                                            onError = { msg -> passwordUnlockError = msg }
+                                        )
+                                    } else {
+                                        pinSetupIsChange = false
+                                        pinSetupUnlockAfterSave = true
+                                        showPinSetupDialog = true
+                                    }
+                                }
+                            },
+                            onResetInvalidatedVault = {
+                                if (vaultStatus == VaultStatus.KEY_INVALIDATED) {
+                                    showResetVaultKeyConfirm = true
+                                }
+                            }
+                        )
+                    } else {
+                        when (routePasswordSub) {
+                            PasswordSubSection.ALL_PASSWORDS -> {
+                                allPasswordsSubItems(
+                                    credentials = credentials,
+                                    reusedMap = reusedMap,
+                                    searchQuery = passwordSearchQuery,
+                                    filterMode = passwordFilterMode,
+                                    revealedCredIds = revealedCredIds,
+                                    onSearchQueryChange = { passwordSearchQuery = it },
+                                    onFilterModeChange = { passwordFilterMode = it },
+                                    onToggleReveal = { id ->
+                                        revealedCredIds = if (id in revealedCredIds) {
+                                            revealedCredIds - id
+                                        } else {
+                                            revealedCredIds + id
+                                        }
+                                    },
+                                    onAddClick = { showAddCredDialog = true },
+                                    onEditClick = { editingCred = it },
+                                    onDeleteClick = { cred -> onDeleteCredential(cred.id) }
+                                )
+                            }
+
+                            PasswordSubSection.PASSWORD_SETTINGS -> {
+                                passwordSettingsSubItems(
+                                    extraSettings = extraSettings,
+                                    credentialsCount = credentials.size,
+                                    unlockMethod = passwordUnlockMethod,
+                                    isDeviceSecure = isDeviceSecure,
+                                    isAutofillServiceActive = isAutofillServiceActive,
+                                    onSelectCustomPinMethod = {
+                                        if (passwordUnlockMethod == PasswordUnlockMethod.CUSTOM_PIN) {
+                                            Toast.makeText(context, "Custom browser PIN is already active", Toast.LENGTH_SHORT).show()
+                                        } else {
+                                            val secureNow = ProfileAuthHelper.isDeviceSecure(context)
+                                            isDeviceSecure = secureNow
+                                            if (passwordUnlockMethod == PasswordUnlockMethod.DEVICE_AUTH && secureNow) {
+                                                ProfileAuthHelper.authenticate(
+                                                    context = context,
+                                                    title = "Switch to Browser PIN",
+                                                    subtitle = "Verify your phone lock to create a custom browser PIN",
+                                                    onLaunchLegacyIntent = { intent -> legacySwitchPinAuth.launch(intent) },
+                                                    onSuccess = {
+                                                        pinSetupIsChange = false
+                                                        pinSetupUnlockAfterSave = true
+                                                        showPinSetupDialog = true
+                                                    },
+                                                    onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                                                )
+                                            } else {
+                                                pinSetupIsChange = false
+                                                pinSetupUnlockAfterSave = true
+                                                showPinSetupDialog = true
+                                            }
+                                        }
+                                    },
+                                    onSelectDeviceAuthMethod = {
+                                        val secureNow = ProfileAuthHelper.isDeviceSecure(context)
+                                        isDeviceSecure = secureNow
+                                        if (!secureNow) {
+                                            Toast.makeText(context, "Set up a phone lock in Android Settings first", Toast.LENGTH_SHORT).show()
+                                            openSystemScreenLockSettings(context)
+                                        } else if (passwordUnlockMethod == PasswordUnlockMethod.DEVICE_AUTH) {
+                                            Toast.makeText(context, "Phone authentication is already active", Toast.LENGTH_SHORT).show()
+                                        } else if (passwordUnlockMethod == PasswordUnlockMethod.CUSTOM_PIN) {
+                                            requestPinVerification(
+                                                title = "Verify Current PIN",
+                                                subtitle = "Enter your browser PIN to switch to phone authentication"
+                                            ) {
+                                                onSelectDeviceAuthMethod()
+                                                Toast.makeText(context, "Switched to phone authentication", Toast.LENGTH_SHORT).show()
+                                            }
+                                        } else {
+                                            onSelectDeviceAuthMethod()
+                                            Toast.makeText(context, "Phone authentication enabled", Toast.LENGTH_SHORT).show()
+                                        }
+                                    },
+                                    onChangeCustomPinClick = {
+                                        requestPinVerification(
+                                            title = "Verify Current PIN",
+                                            subtitle = "Enter your current browser PIN to choose a new one"
+                                        ) {
+                                            pinSetupIsChange = true
+                                            pinSetupUnlockAfterSave = true
+                                            showPinSetupDialog = true
+                                        }
+                                    },
+                                    onUpdateExtraSettings = onUpdateExtraSettings,
+                                    onConfigureAndroidAutofill = {
+                                        val opened = BreezeAutofillService.openSystemAutofillSettings(context)
+                                        if (!opened) {
+                                            Toast.makeText(
+                                                context,
+                                                "Could not open Android Autofill settings",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        }
+                                    },
+                                    onImportCsvClick = {
+                                        importPasswordsCsvLauncher.launch(
+                                            arrayOf(
+                                                "text/csv",
+                                                "text/comma-separated-values",
+                                                "text/plain",
+                                                "*/*"
+                                            )
+                                        )
+                                    },
+                                    onExportCsvClick = { showExportPasswordsConfirm = true },
+                                    onDeleteAllClick = { showWipePasswordsConfirm = true }
+                                )
+                            }
+
+                            null -> {
+                                passwordVaultHubItems(
+                                    credentials = credentials,
+                                    vaultStatus = vaultStatus,
+                                    vaultErrorMessage = vaultErrorMessage,
+                                    reusedMap = reusedMap,
+                                    extraSettings = extraSettings,
+                                    isAutofillServiceActive = isAutofillServiceActive,
+                                    onOpenAllPasswords = { activePasswordSub = PasswordSubSection.ALL_PASSWORDS },
+                                    onOpenPasswordSettings = { activePasswordSub = PasswordSubSection.PASSWORD_SETTINGS },
+                                    onAddPasswordClick = { showAddCredDialog = true },
+                                    onResetInvalidatedVault = {
                                         if (vaultStatus == VaultStatus.KEY_INVALIDATED) {
                                             showResetVaultKeyConfirm = true
                                         }
                                     }
                                 )
-                            }
-                            if (reusedMap.isNotEmpty()) {
-                                SettingsInfoRow(
-                                    title = "Password reuse warning",
-                                    value = "${reusedMap.size} saved logins share passwords across sites",
-                                    showDivider = false
-                                )
-                            }
-                        }
-                    }
-
-                    item {
-                        SettingsGroup("Auto Fill Passwords") {
-                            SettingsSwitchRow(
-                                title = "Offer to save & autofill passwords",
-                                subtitle = "Strict HTTPS origin check + PIN or biometric verify before filling",
-                                checked = extraSettings.autofillEnabled,
-                                onCheckedChange = { onUpdateExtraSettings(extraSettings.copy(autofillEnabled = it)) },
-                                showDivider = false
-                            )
-                        }
-                    }
-
-                    if (!passwordsUnlocked) {
-                        item {
-                            SettingsGroup("Password Vault Locked") {
-                                Column(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(20.dp),
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Lock,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(36.dp)
-                                    )
-                                    Text(
-                                        text = "Unlock saved passwords",
-                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold)
-                                    )
-                                    Text(
-                                        text = "Use your phone PIN, pattern, or fingerprint to view, add, edit, export, or remove saved site passwords.",
-                                        style = MaterialTheme.typography.bodySmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    passwordUnlockError?.let { err ->
-                                        Text(
-                                            text = err,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.error
-                                        )
-                                    }
-                                    Button(
-                                        shape = CircleShape,
-                                        onClick = {
-                                            passwordUnlockError = null
-                                            ProfileAuthHelper.authenticate(
-                                                context = context,
-                                                title = "Unlock Passwords",
-                                                subtitle = "Verify your identity to access saved logins",
-                                                onLaunchLegacyIntent = { intent -> legacyCredAuth.launch(intent) },
-                                                onSuccess = {
-                                                    passwordsUnlocked = true
-                                                    passwordUnlockError = null
-                                                },
-                                                onError = { msg -> passwordUnlockError = msg }
-                                            )
-                                        }
-                                    ) {
-                                        Text("Unlock with PIN / Fingerprint")
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-                        item {
-                            SettingsGroup("Saved Logins (${credentials.size})") {
-                                SettingsActionRow(
-                                    title = "Add password by site",
-                                    subtitle = "Encrypt and store credentials in this profile vault",
-                                    showDivider = credentials.isNotEmpty(),
-                                    onClick = { showAddCredDialog = true }
-                                )
-                                credentials.forEachIndexed { idx, c ->
-                                    val isRevealed = c.id in revealedCredIds
-                                    val reuseCount = reusedMap[c.id] ?: 0
-                                    val strength = PasswordSecurityHelper.assessPasswordStrength(c.password)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column(
-                                            modifier = Modifier
-                                                .weight(1f)
-                                                .clickable {
-                                                    revealedCredIds = if (isRevealed) revealedCredIds - c.id else revealedCredIds + c.id
-                                                }
-                                        ) {
-                                            Text(
-                                                text = c.host,
-                                                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                            Text(
-                                                text = "${c.username} · ${if (isRevealed) c.password else "••••••••"} · ${strength.label}" +
-                                                    if (reuseCount > 1) " · Reused ($reuseCount)" else "",
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = if (reuseCount > 1) Color(0xFFFBBF24) else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = 2,
-                                                overflow = TextOverflow.Ellipsis
-                                            )
-                                        }
-                                        IconButton(onClick = { editingCred = c }) {
-                                            Icon(Icons.Rounded.Edit, "Edit password", modifier = Modifier.size(18.dp))
-                                        }
-                                        IconButton(onClick = {
-                                            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                            val clip = ClipData.newPlainText("Password", c.password)
-                                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                clip.description.extras = PersistableBundle().apply {
-                                                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-                                                }
-                                            }
-                                            cm?.setPrimaryClip(clip)
-                                            if (cm != null) Toast.makeText(
-                                                context,
-                                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                                                    "Password copied (marked sensitive)"
-                                                } else {
-                                                    "Password copied"
-                                                },
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }) {
-                                            Icon(painterResource(R.drawable.ic_copy), "Copy password", modifier = Modifier.size(18.dp))
-                                        }
-                                        IconButton(onClick = { onDeleteCredential(c.id) }) {
-                                            Icon(Icons.Rounded.Delete, "Delete login", modifier = Modifier.size(18.dp))
-                                        }
-                                    }
-                                    if (idx < credentials.lastIndex) {
-                                        HorizontalDivider(
-                                            thickness = 0.5.dp,
-                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f),
-                                            modifier = Modifier.padding(horizontal = 16.dp)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        if (credentials.isNotEmpty()) {
-                            item {
-                                SettingsGroup("Vault Actions") {
-                                    SettingsActionRow(
-                                        title = "Export saved passwords",
-                                        subtitle = "Requires verification · writes unencrypted JSON after confirmation",
-                                        showDivider = true,
-                                        onClick = { showExportPasswordsConfirm = true }
-                                    )
-                                    SettingsActionRow(
-                                        title = "Delete all saved passwords",
-                                        subtitle = "Permanently wipe ${credentials.size} saved logins in this profile",
-                                        showDivider = false,
-                                        onClick = { showWipePasswordsConfirm = true }
-                                    )
-                                }
                             }
                         }
                     }
@@ -4954,6 +5400,9 @@ private fun SettingsSubScreen(
                         privacyStats = privacyStats,
                         httpsOnlyMode = httpsOnlyMode,
                         globalJsEnabled = globalJsEnabled,
+                        adBlockEnabled = adBlockEnabled,
+                        sitePolicy = sitePolicy,
+                        onUpdateSitePolicy = onUpdateSitePolicy,
                         incognitoTabCount = incognitoTabCount,
                         vaultStatus = vaultStatus,
                         lastCleanupAtMs = lastCleanupAtMs,
@@ -5800,10 +6249,10 @@ private fun SettingsSubScreen(
             onDismissRequest = { showExportPasswordsConfirm = false },
             shape = RoundedCornerShape(24.dp),
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
-            title = { Text("Export saved passwords?") },
+            title = { Text("Export passwords as CSV?") },
             text = {
                 Text(
-                    "The exported JSON file will contain your saved usernames and passwords in readable form. Only save it to a trusted location and delete it when finished.",
+                    "The exported .csv file will contain your saved websites, usernames, and passwords in readable form. Only save it to a trusted location and delete it when finished.",
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -5812,22 +6261,23 @@ private fun SettingsSubScreen(
                     shape = CircleShape,
                     onClick = {
                         showExportPasswordsConfirm = false
-                        ProfileAuthHelper.authenticate(
-                            context = context,
+                        verifyActivePasswordAuth(
                             title = "Confirm Export",
-                            subtitle = "Verify your identity before exporting saved passwords",
+                            subtitle = if (passwordUnlockMethod == PasswordUnlockMethod.CUSTOM_PIN) {
+                                "Enter your browser PIN before exporting saved passwords"
+                            } else {
+                                "Verify your identity before exporting saved passwords"
+                            },
                             onLaunchLegacyIntent = { intent -> legacyExportAuth.launch(intent) },
                             onSuccess = {
-                                pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportJson(
-                                    credentials = credentials,
-                                    exportedAtMs = System.currentTimeMillis()
-                                )
-                                exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.json")
+                                pendingPasswordExportJson = PasswordSecurityHelper.buildCredentialExportCsv(credentials)
+                                isAwaitingPasswordExportPicker = true
+                                exportPasswordsLauncher.launch("breeze_passwords_${System.currentTimeMillis()}.csv")
                             },
                             onError = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
                         )
                     }
-                ) { Text("Verify & Export") }
+                ) { Text("Verify & Export CSV") }
             },
             dismissButton = {
                 TextButton(onClick = { showExportPasswordsConfirm = false }) { Text("Cancel") }
@@ -5885,6 +6335,51 @@ private fun SettingsSubScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showResetVaultKeyConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showPinUnlockDialog) {
+        PasswordPinUnlockDialog(
+            title = pinUnlockTitle,
+            subtitle = pinUnlockSubtitle,
+            expectedLength = customPasswordPinLength,
+            initialLockoutMs = onGetPasswordPinLockoutMs(),
+            onVerifyPin = onVerifyCustomPasswordPin,
+            onSuccess = {
+                val action = pendingAfterPinVerify
+                showPinUnlockDialog = false
+                pendingAfterPinVerify = null
+                action?.invoke()
+            },
+            onDismiss = {
+                showPinUnlockDialog = false
+                pendingAfterPinVerify = null
+            }
+        )
+    }
+
+    if (showPinSetupDialog) {
+        PasswordPinSetupDialog(
+            isChangeFlow = pinSetupIsChange,
+            onPinConfirmed = { newPin ->
+                val saved = onSetCustomPasswordPin(newPin)
+                if (saved) {
+                    showPinSetupDialog = false
+                    passwordUnlockError = null
+                    if (pinSetupUnlockAfterSave) {
+                        passwordsUnlocked = true
+                    }
+                    Toast.makeText(
+                        context,
+                        if (pinSetupIsChange) "Browser PIN updated" else "Browser PIN created",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                saved
+            },
+            onDismiss = {
+                showPinSetupDialog = false
             }
         )
     }
@@ -7107,21 +7602,34 @@ private fun MinimalVisibilityToggle(
     checked: Boolean,
     contentDescription: String,
     onToggle: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
     val colors = MaterialTheme.colorScheme
     val trackColor by animateColorAsState(
-        targetValue = if (checked) colors.primary else colors.surfaceContainerHighest,
+        targetValue = when {
+            !enabled -> colors.surfaceContainerHighest.copy(alpha = 0.55f)
+            checked -> colors.primary
+            else -> colors.surfaceContainerHighest
+        },
         animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
         label = "min_toggle_track"
     )
     val trackBorder by animateColorAsState(
-        targetValue = if (checked) colors.primary else colors.outline.copy(alpha = 0.72f),
+        targetValue = when {
+            !enabled -> colors.outline.copy(alpha = 0.3f)
+            checked -> colors.primary
+            else -> colors.outline.copy(alpha = 0.72f)
+        },
         animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
         label = "min_toggle_border"
     )
     val thumbColor by animateColorAsState(
-        targetValue = if (checked) colors.onPrimary else colors.onSurfaceVariant.copy(alpha = 0.78f),
+        targetValue = when {
+            !enabled -> colors.onSurfaceVariant.copy(alpha = 0.38f)
+            checked -> colors.onPrimary
+            else -> colors.onSurfaceVariant.copy(alpha = 0.78f)
+        },
         animationSpec = tween(durationMillis = 190, easing = FastOutSlowInEasing),
         label = "min_toggle_thumb_color"
     )
@@ -7147,6 +7655,7 @@ private fun MinimalVisibilityToggle(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .clickable(
+                enabled = enabled,
                 onClickLabel = contentDescription,
                 role = Role.Switch,
                 onClick = onToggle

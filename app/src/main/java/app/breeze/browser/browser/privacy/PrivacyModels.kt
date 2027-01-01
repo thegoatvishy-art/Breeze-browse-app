@@ -47,10 +47,46 @@ enum class ReferrerPolicyMode(val label: String, val metaValue: String) {
 }
 
 enum class PrivacySubSection(val title: String, val subtitle: String) {
-    PRIVACY_LEVEL("Privacy Level", "Balanced, Strict & Maximum presets with site overrides"),
+    PRIVACY_DASHBOARD("Privacy Dashboard", "Blocking stats, status & top domains"),
+    PRIVACY_LEVEL("Privacy Level", "Balanced, Strict & Maximum presets"),
     TRACKING_PROTECTION("Tracking Protection", "URL cleaner, DNT/GPC signals & tracker status"),
-    FINGERPRINTING_NETWORK("Fingerprinting & Network", "HTTPS, mixed content, referrer, SSL & capability matrix"),
-    CONNECTIONS_DATA("Connections, Cookies & Passwords", "Cookies, site permissions, app lock & vault links")
+    FINGERPRINTING_NETWORK("Fingerprinting & Network", "Protection, input, referrer & app lock"),
+    CONNECTIONS_DATA("Connections, Cookies & Passwords", "Cookies, site permissions, app lock & vault links"),
+    WEBVIEW_COMPATIBILITY("WebView Compatibility", "Supported controls & engine limits")
+}
+
+enum class BlockedRequestCategory(val label: String) {
+    POPUP_REDIRECT("Popup/Redirect"),
+    TRACKER("Tracker"),
+    THREAT("Threat"),
+    AD("Ad")
+}
+
+data class BlockedRequestEntry(
+    val domain: String,
+    val category: BlockedRequestCategory,
+    val timestampMs: Long,
+    val detail: String = ""
+)
+
+data class BlockedDomainSummary(
+    val domain: String,
+    val count: Long,
+    val primaryCategory: BlockedRequestCategory
+)
+
+data class PrivacyDashboardMetrics(
+    val popupsRedirectsBlocked: Long = 0L,
+    val trackersBlocked: Long = 0L,
+    val threatsBlocked: Long = 0L,
+    val adsBlocked: Long = 0L,
+    val recentBlockedRequests: List<BlockedRequestEntry> = emptyList(),
+    val topBlockedDomains: List<BlockedDomainSummary> = emptyList(),
+    val protectionScore: Float = 0f,
+    val protectionStatusLabel: String = "Balanced"
+) {
+    val totalBlocked: Long
+        get() = popupsRedirectsBlocked + trackersBlocked + threatsBlocked + adsBlocked
 }
 
 data class PrivacyCapabilityItem(
@@ -174,7 +210,10 @@ data class PrivacyStatsSnapshot(
     val paramsRemoved: Long = 0L,
     val signalsSent: Long = 0L,
     val httpsUpgrades: Long = 0L,
-    val sslErrorsBlocked: Long = 0L
+    val sslErrorsBlocked: Long = 0L,
+    val popupsRedirectsBlocked: Long = 0L,
+    val threatsBlocked: Long = 0L,
+    val adsBlockedRef: Long = 0L
 )
 
 /**

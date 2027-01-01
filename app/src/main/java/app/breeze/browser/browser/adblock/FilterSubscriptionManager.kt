@@ -163,14 +163,50 @@ object FilterSubscriptionManager {
 
     fun isValidSubscriptionUrl(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
-        if (trimmed.isEmpty()) return false
+        if (trimmed.isEmpty() || trimmed.any { it == '\r' || it == '\n' || it == '\u0000' }) return false
         return try {
-            val u = URL(trimmed)
-            val scheme = u.protocol.lowercase(Locale.ROOT)
-            (scheme == "https" || scheme == "http") && !u.host.isNullOrBlank()
+            val uri = java.net.URI(trimmed)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.trim().orEmpty()
+            scheme == "https" && host.isNotEmpty() && uri.userInfo == null
         } catch (_: Exception) {
             false
         }
+    }
+
+    internal fun isAllowedSubscriptionUrl(rawUrl: String, allowLocalHttpForTests: Boolean): Boolean {
+        if (isValidSubscriptionUrl(rawUrl)) return true
+        if (!allowLocalHttpForTests) return false
+        return try {
+            val uri = java.net.URI(rawUrl.trim())
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            scheme == "http" && (host == "127.0.0.1" || host == "localhost")
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    internal fun resolveAndValidateRedirect(
+        currentUrl: String,
+        locationHeader: String?,
+        allowLocalHttpForTests: Boolean = false
+    ): String {
+        val loc = locationHeader?.trim().orEmpty()
+        if (loc.isEmpty() || loc.any { it == '\r' || it == '\n' || it == '\u0000' }) {
+            throw IllegalStateException("Redirect missing or malformed Location header")
+        }
+        val base = java.net.URI(currentUrl)
+        val resolved = base.resolve(loc).toString()
+        val fromScheme = base.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val toScheme = java.net.URI(resolved).scheme?.lowercase(Locale.ROOT).orEmpty()
+        if (fromScheme == "https" && toScheme != "https") {
+            throw SecurityException("Rejected HTTPS-to-$toScheme redirect downgrade")
+        }
+        if (!isAllowedSubscriptionUrl(resolved, allowLocalHttpForTests)) {
+            throw SecurityException("Rejected non-HTTPS or invalid filter redirect URL")
+        }
+        return resolved
     }
 
     /**
@@ -180,6 +216,12 @@ object FilterSubscriptionManager {
     fun validateAndNormalizeFilterText(rawText: String): ValidationResult {
         if (rawText.isBlank()) {
             return ValidationResult.Invalid("Filter list is empty.")
+        }
+        if (rawText.length > MAX_SUBSCRIPTION_BYTES) {
+            return ValidationResult.Invalid("Filter list exceeds 12 MB limit.")
+        }
+        if (rawText.indexOf('\u0000') >= 0) {
+            return ValidationResult.Invalid("Filter list contains unexpected binary data.")
         }
         val sample = rawText.trimStart().take(512).lowercase(Locale.ROOT)
         if (sample.startsWith("<!doctype html") ||
@@ -197,6 +239,10 @@ object FilterSubscriptionManager {
 
         rawText.lineSequence().forEach { rawLine ->
             if (deduped.size >= MAX_RULES_PER_SUBSCRIPTION) return@forEach
+            if (rawLine.length > 4096) {
+                unsupportedCount++
+                return@forEach
+            }
             val line = rawLine.trim()
             if (line.isEmpty()) return@forEach
             if (line.startsWith("!") || line.startsWith("[Adblock", ignoreCase = true) ||
@@ -330,13 +376,21 @@ object FilterSubscriptionManager {
         total: Int = 1,
         onProgress: (UpdateProgress) -> Unit = {},
         fetcher: ((String, (Long, Long) -> Unit) -> String)? = null,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        allowLocalHttpForTests: Boolean = false
     ): SubscriptionUpdateOutcome {
         val cleanUrl = subscription.url.trim()
-        if (!isValidSubscriptionUrl(cleanUrl)) {
-            val err = "Invalid subscription URL"
+        if (!isAllowedSubscriptionUrl(cleanUrl, allowLocalHttpForTests)) {
+            val err = if (cleanUrl.startsWith("http://", ignoreCase = true)) {
+                "HTTPS is required for remote filter subscriptions"
+            } else {
+                "Invalid subscription URL (HTTPS required)"
+            }
             return SubscriptionUpdateOutcome(
-                subscription = subscription.copy(lastError = err),
+                subscription = subscription.copy(
+                    lastError = err,
+                    hasRollbackSnapshot = cache.hasRollback(subscription.id)
+                ),
                 updated = false,
                 cachedRules = cache.loadCachedRules(subscription.id).takeIf { it.isNotEmpty() },
                 error = err
@@ -349,7 +403,10 @@ object FilterSubscriptionManager {
                     onProgress(UpdateProgress(subscription.id, subscription.name, index, total, read, totalBytes))
                 }
             } else {
-                downloadFilterText(cleanUrl) { read, totalBytes ->
+                downloadFilterText(
+                    urlStr = cleanUrl,
+                    allowLocalHttpForTests = allowLocalHttpForTests
+                ) { read, totalBytes ->
                     onProgress(UpdateProgress(subscription.id, subscription.name, index, total, read, totalBytes))
                 }
             }
@@ -410,8 +467,9 @@ object FilterSubscriptionManager {
         }
     }
 
-    private fun downloadFilterText(
+    internal fun downloadFilterText(
         urlStr: String,
+        allowLocalHttpForTests: Boolean = false,
         onBytes: (read: Long, total: Long) -> Unit
     ): String {
         var currentUrl = urlStr
@@ -419,6 +477,9 @@ object FilterSubscriptionManager {
         var conn: HttpURLConnection? = null
         try {
             while (redirects < 5) {
+                if (!isAllowedSubscriptionUrl(currentUrl, allowLocalHttpForTests)) {
+                    throw SecurityException("Filter subscription URL must use HTTPS")
+                }
                 val url = URL(currentUrl)
                 val opened = (url.openConnection() as HttpURLConnection).apply {
                     instanceFollowRedirects = false
@@ -430,10 +491,9 @@ object FilterSubscriptionManager {
                 }
                 val code = opened.responseCode
                 if (code in 300..399) {
-                    val loc = opened.getHeaderField("Location").orEmpty().trim()
+                    val loc = opened.getHeaderField("Location")
                     opened.disconnect()
-                    if (loc.isEmpty()) throw IllegalStateException("Redirect missing Location header")
-                    currentUrl = URL(url, loc).toString()
+                    currentUrl = resolveAndValidateRedirect(currentUrl, loc, allowLocalHttpForTests)
                     redirects++
                     continue
                 }
@@ -444,6 +504,16 @@ object FilterSubscriptionManager {
             val status = active.responseCode
             if (status !in 200..299) {
                 throw IllegalStateException("HTTP $status")
+            }
+            val contentType = active.contentType?.lowercase(Locale.ROOT).orEmpty()
+            if (contentType.startsWith("text/html") ||
+                contentType.startsWith("application/json") ||
+                contentType.startsWith("image/") ||
+                contentType.startsWith("video/") ||
+                contentType.startsWith("audio/") ||
+                contentType.startsWith("application/octet-stream")
+            ) {
+                throw IllegalStateException("Unexpected content type: ${contentType.substringBefore(';')}")
             }
             val contentLength = active.contentLengthLong
             if (contentLength > MAX_SUBSCRIPTION_BYTES) {

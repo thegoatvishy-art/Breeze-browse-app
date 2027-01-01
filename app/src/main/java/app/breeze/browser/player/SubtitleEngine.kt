@@ -367,16 +367,27 @@ object SubtitleEngine {
                 if (code in 300..399 && redirectsLeft > 0) {
                     val loc = conn.getHeaderField("Location").orEmpty().trim()
                     if (loc.isBlank()) throw IllegalStateException("Redirect missing Location header (HTTP $code)")
-                    val nextUri = URI(currentUrl).resolve(loc)
+                    val prevUri = URI(currentUrl)
+                    val prevScheme = prevUri.scheme?.lowercase(Locale.ROOT).orEmpty()
+                    val nextUri = prevUri.resolve(loc)
                     val nextScheme = nextUri.scheme?.lowercase(Locale.ROOT).orEmpty()
                     if (nextScheme != "http" && nextScheme != "https") {
                         throw IllegalStateException("Unsupported subtitle redirect scheme: $nextScheme")
                     }
-                    // Strip cookies when crossing to an unrelated host; preserve User-Agent & Referer
-                    val prevHost = URI(currentUrl).host.orEmpty().lowercase(Locale.ROOT)
-                    val nextHost = nextUri.host.orEmpty().lowercase(Locale.ROOT)
-                    if (prevHost != nextHost) {
-                        forwarded.entries.removeAll { it.key.equals("Cookie", ignoreCase = true) }
+                    if (prevScheme == "https" && nextScheme != "https") {
+                        throw SecurityException("Rejected HTTPS-to-$nextScheme subtitle redirect downgrade")
+                    }
+                    val prevPort = if (prevUri.port > 0) prevUri.port else if (prevScheme == "https") 443 else 80
+                    val nextPort = if (nextUri.port > 0) nextUri.port else if (nextScheme == "https") 443 else 80
+                    val sameOrigin = prevScheme == nextScheme &&
+                        prevUri.host.orEmpty().equals(nextUri.host.orEmpty(), ignoreCase = true) &&
+                        prevPort == nextPort
+                    if (!sameOrigin) {
+                        forwarded.entries.removeAll {
+                            it.key.equals("Cookie", ignoreCase = true) ||
+                                it.key.equals("Authorization", ignoreCase = true) ||
+                                it.key.equals("Proxy-Authorization", ignoreCase = true)
+                        }
                     }
                     currentUrl = nextUri.toString()
                     redirectsLeft--

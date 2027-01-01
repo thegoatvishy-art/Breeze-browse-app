@@ -485,7 +485,7 @@ data class DownloadSettingsState(
     val speedLimitKBps: Int = 0, // 0 = infinite
     val wifiOnly: Boolean = false,
     val autoResumeOnReconnect: Boolean = true,
-    val downloadPath: String = "/storage/emulated/0/Download/Breeze",
+    val downloadPath: String = "/storage/emulated/0/Download",
     val downloadTreeUri: String = "",
     val showProgressNotification: Boolean = true,
     val showLiveSpeedAndEta: Boolean = true,
@@ -527,7 +527,12 @@ data class ExtraSettingsState(
     val systemFontScale: Int = 100,
     val dnsProvider: String = "System default",
     val appLockEnabled: Boolean = false,
+    val incognitoKeyboardPrivacy: Boolean = true,
+    val searchSuggestionsEnabled: Boolean = true,
+    val recentHistorySuggestionsEnabled: Boolean = true,
     val autofillEnabled: Boolean = true,
+    val autofillRequireBiometric: Boolean = true,
+    val autofillSuggestionsEnabled: Boolean = true,
     val dataSaverEnabled: Boolean = false,
     val reduceMedia: Boolean = false,
     val blockVideo: Boolean = false,
@@ -728,7 +733,7 @@ data class DownloadItem(
     val downloadedBytes: Long = 0L,
     val totalBytes: Long = 0L,
     val speedBytesPerSec: Long = 0L,
-    val filePath: String = "/storage/emulated/0/Download/Breeze",
+    val filePath: String = "/storage/emulated/0/Download",
     val scheduledAtMs: Long = 0L,
     val scheduleTime: String = "",
     val partsProgress: List<Float> = emptyList(),
@@ -794,7 +799,9 @@ data class NewDownloadDraft(
     val mimeType: String = "",
     val referer: String = "",
     val userAgent: String = "",
-    val cookies: String = ""
+    val cookies: String = "",
+    val profileId: String = "personal",
+    val isIncognito: Boolean = false
 )
 
 @Immutable
@@ -965,6 +972,11 @@ enum class CustomizationSubSection(val title: String, val subtitle: String) {
     SOUND("Sound", "Swipe, refresh, tab, download & tap sound effects")
 }
 
+enum class PasswordSubSection(val title: String, val subtitle: String) {
+    ALL_PASSWORDS("All Passwords", "View, search, edit and manage saved logins"),
+    PASSWORD_SETTINGS("Password Settings", "Autofill behavior, Android service & CSV backup")
+}
+
 enum class TileLayoutStyle(val label: String) {
     PILL("Pill Shape"),
     ROUND("Round Shape"),
@@ -1044,8 +1056,10 @@ enum class SideWindowOption(val label: String, val isToggleOption: Boolean) {
     BLOCK_SITE_OPENING("Block this site from opening", isToggleOption = true),
     DISABLE_DATA_SAVER_SITE("Disable data saver for this site", isToggleOption = true),
     TRANSLATE_PAGE("Translate page", isToggleOption = true),
+    SPLIT_SCREEN("Split screen", isToggleOption = true),
 
     // Standard action options (grouped cleanly below toggles)
+    LONG_SCREENSHOT("Long screenshot", isToggleOption = false),
     FIND_IN_PAGE("Find in page", isToggleOption = false),
     BOOKMARKS("Bookmarks", isToggleOption = false),
     CREATE_FAVORITE("Create favorite", isToggleOption = false),
@@ -1092,7 +1106,9 @@ enum class SideWindowShortcutId(val label: String) {
     SAVED_PAGES("Saved"),
     FIND("Find"),
     SHARE("Share"),
-    READER("Reader")
+    READER("Reader"),
+    SPLIT_SCREEN("Split"),
+    LONG_SCREENSHOT("Screenshot")
 }
 
 enum class SideWindowShortcutLayout(val label: String, val shortLabel: String) {
@@ -1156,6 +1172,76 @@ data class SideWindowCustomizationState(
         return copy(
             topShortcuts = normalized,
             hiddenShortcuts = hiddenShortcuts.intersect(normalized.toSet())
+        )
+    }
+
+    fun withVisibleShortcutsOrder(reorderedVisible: List<SideWindowShortcutId>): SideWindowCustomizationState {
+        val visibleItems = topShortcuts.filter { it !in hiddenShortcuts }
+        if (reorderedVisible.size != visibleItems.size || reorderedVisible.toSet() != visibleItems.toSet()) {
+            return this
+        }
+        val iter = reorderedVisible.iterator()
+        val merged = topShortcuts.map { item ->
+            if (item !in hiddenShortcuts && iter.hasNext()) iter.next() else item
+        }
+        return withTopShortcutsOrder(merged)
+    }
+
+    fun addShortcut(shortcut: SideWindowShortcutId): SideWindowCustomizationState {
+        if (shortcut in topShortcuts) {
+            return if (shortcut in hiddenShortcuts) {
+                toggleShortcutVisibility(shortcut, visible = true)
+            } else {
+                this
+            }
+        }
+        val visibleCount = topShortcuts.count { it !in hiddenShortcuts }
+        if (visibleCount >= 8) return this
+        val updated = topShortcuts.toMutableList()
+        while (updated.size >= 8) {
+            val hiddenIdx = updated.indexOfLast { it in hiddenShortcuts }
+            if (hiddenIdx >= 0) {
+                updated.removeAt(hiddenIdx)
+            } else {
+                return this
+            }
+        }
+        updated.add(shortcut)
+        val remainingSet = updated.toSet()
+        return copy(
+            topShortcuts = updated,
+            hiddenShortcuts = hiddenShortcuts.intersect(remainingSet) - shortcut
+        )
+    }
+
+    fun withVisibleOptionsOrder(reorderedVisible: List<SideWindowOption>): SideWindowCustomizationState {
+        val normalized = SideWindowOption.normalizeOptionOrder(optionOrder)
+        val visibleItems = normalized.filter { it !in hiddenOptions }
+        if (reorderedVisible.size != visibleItems.size || reorderedVisible.toSet() != visibleItems.toSet()) {
+            return this
+        }
+        val iter = reorderedVisible.iterator()
+        val merged = normalized.map { item ->
+            if (item !in hiddenOptions && iter.hasNext()) iter.next() else item
+        }
+        return copy(optionOrder = merged)
+    }
+
+    fun resetShortcutsToDefault(): SideWindowCustomizationState {
+        val defaults = SideWindowCustomizationState()
+        return copy(
+            topShortcuts = defaults.topShortcuts,
+            hiddenShortcuts = emptySet(),
+            shortcutLayout = defaults.shortcutLayout,
+            shortcutsColored = defaults.shortcutsColored
+        )
+    }
+
+    fun resetOptionsToDefault(): SideWindowCustomizationState {
+        val defaults = SideWindowCustomizationState()
+        return copy(
+            optionOrder = defaults.optionOrder,
+            hiddenOptions = emptySet()
         )
     }
 

@@ -322,4 +322,85 @@ class ThreeDotWindowAndFavoritesTest {
         assertEquals(TileLayoutStyle.HIDDEN, loadedHidden.favoritesLayout)
         assertTrue(loadedHidden.hideFavorites)
     }
+
+    @Test
+    fun visibleReorderingAddShortcutAndPerSectionResetsPreserveInvariants() {
+        val initial = SideWindowCustomizationState()
+
+        // Hide BACK (index 0) and RELOAD (index 2) from shortcuts
+        val withHiddenShortcuts = initial
+            .toggleShortcutVisibility(SideWindowShortcutId.BACK, visible = false)
+            .toggleShortcutVisibility(SideWindowShortcutId.RELOAD, visible = false)
+        val visibleShortcuts = withHiddenShortcuts.topShortcuts.filter { it !in withHiddenShortcuts.hiddenShortcuts }
+        val movedShortcuts = app.breeze.browser.ui.components.moveListItem(visibleShortcuts, 0, visibleShortcuts.lastIndex)
+        val afterShortcutReorder = withHiddenShortcuts.withVisibleShortcutsOrder(movedShortcuts)
+
+        // Hidden shortcuts keep their original slots
+        assertEquals(SideWindowShortcutId.BACK, afterShortcutReorder.topShortcuts[0])
+        assertEquals(SideWindowShortcutId.RELOAD, afterShortcutReorder.topShortcuts[2])
+        assertEquals(setOf(SideWindowShortcutId.BACK, SideWindowShortcutId.RELOAD), afterShortcutReorder.hiddenShortcuts)
+
+        // Adding a hidden shortcut restores it at its saved slot
+        val restoredBack = afterShortcutReorder.addShortcut(SideWindowShortcutId.BACK)
+        assertEquals(SideWindowShortcutId.BACK, restoredBack.topShortcuts[0])
+        assertFalse(SideWindowShortcutId.BACK in restoredBack.hiddenShortcuts)
+
+        // Adding an unadded shortcut while one slot is hidden keeps max 8 and drops the hidden slot
+        val addedHistory = restoredBack.addShortcut(SideWindowShortcutId.HISTORY)
+        assertEquals(8, addedHistory.topShortcuts.size)
+        assertEquals(8, addedHistory.orderedVisibleShortcuts().size)
+        assertTrue(SideWindowShortcutId.HISTORY in addedHistory.orderedVisibleShortcuts())
+        assertFalse(SideWindowShortcutId.RELOAD in addedHistory.topShortcuts)
+
+        // Adding beyond 8 visible is ignored
+        assertEquals(addedHistory, addedHistory.addShortcut(SideWindowShortcutId.READER))
+
+        // Reordering visible options keeps hidden options at their saved rank
+        val withHiddenOpt = addedHistory
+            .toggleOptionVisibility(SideWindowOption.DARK_LIGHT_MODE, visible = false)
+        val hiddenOptIdx = withHiddenOpt.optionOrder.indexOf(SideWindowOption.DARK_LIGHT_MODE)
+        val visibleOpts = withHiddenOpt.optionOrder.filter { it !in withHiddenOpt.hiddenOptions }
+        val movedOpts = app.breeze.browser.ui.components.moveListItem(visibleOpts, 0, 3)
+        val afterOptReorder = withHiddenOpt.withVisibleOptionsOrder(movedOpts)
+        assertEquals(hiddenOptIdx, afterOptReorder.optionOrder.indexOf(SideWindowOption.DARK_LIGHT_MODE))
+        assertEquals(setOf(SideWindowOption.DARK_LIGHT_MODE), afterOptReorder.hiddenOptions)
+
+        // Reset shortcuts only touches shortcuts section
+        val changedAll = afterOptReorder
+            .withShortcutShape(SideWindowShortcutLayout.ROUND)
+            .withShortcutsColored(false)
+        val shortcutsReset = changedAll.resetShortcutsToDefault()
+        assertEquals(initial.topShortcuts, shortcutsReset.topShortcuts)
+        assertTrue(shortcutsReset.hiddenShortcuts.isEmpty())
+        assertEquals(initial.shortcutLayout, shortcutsReset.shortcutLayout)
+        assertEquals(initial.shortcutsColored, shortcutsReset.shortcutsColored)
+        assertEquals(afterOptReorder.optionOrder, shortcutsReset.optionOrder)
+        assertEquals(afterOptReorder.hiddenOptions, shortcutsReset.hiddenOptions)
+
+        // Reset options only touches options section
+        val optionsReset = changedAll.resetOptionsToDefault()
+        assertEquals(initial.optionOrder, optionsReset.optionOrder)
+        assertTrue(optionsReset.hiddenOptions.isEmpty())
+        assertEquals(changedAll.topShortcuts, optionsReset.topShortcuts)
+        assertEquals(changedAll.shortcutLayout, optionsReset.shortcutLayout)
+        assertEquals(changedAll.shortcutsColored, optionsReset.shortcutsColored)
+    }
+
+    @Test
+    fun sideWindowSizeDefaultsV4MigrationResetsHeightAndBottomOffsetOnce() {
+        val prefs = context.getSharedPreferences("breeze_browser_prefs", Context.MODE_PRIVATE)
+        prefs.edit()
+            .putBoolean("side_window_defaults_v2", true)
+            .putBoolean("side_window_back_shortcut_v3", true)
+            .remove("side_window_size_defaults_v4")
+            .putString(
+                "side_window_customization",
+                """{"windowHeightPercent":0.42,"bottomOffsetPercent":0.33}"""
+            )
+            .commit()
+
+        val migrated = store.loadSideWindowCustomization()
+        assertEquals(1.0f, migrated.windowHeightPercent, 0.0001f)
+        assertEquals(0.0f, migrated.bottomOffsetPercent, 0.0001f)
+    }
 }

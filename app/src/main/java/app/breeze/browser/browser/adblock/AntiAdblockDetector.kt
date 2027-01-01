@@ -64,7 +64,8 @@ object AntiAdblockDetector {
     const val ANTI_ADBLOCK_DETECTOR_JS: String = """
         (function() {
           try {
-            if (!window.BreezeAdBlockBridge || !window.BreezeAdBlockBridge.onAntiAdblockDetected) return;
+            var bridge = window.BreezeAdBlockBridge;
+            if (!bridge || (!bridge.postMessage && !bridge.onAntiAdblockDetected)) return;
             if (window.__breezeAntiAdblockChecked === location.href) return;
             window.__breezeAntiAdblockChecked = location.href;
             setTimeout(function() {
@@ -104,7 +105,11 @@ object AntiAdblockDetector {
                   var lower = txt.toLowerCase();
                   for (var p = 0; p < phrases.length; p++) {
                     if (lower.indexOf(phrases[p]) >= 0) {
-                      window.BreezeAdBlockBridge.onAntiAdblockDetected(location.hostname || '', phrases[p]);
+                      if (bridge.postMessage) {
+                        bridge.postMessage(JSON.stringify({ phrase: phrases[p] }));
+                      } else if (bridge.onAntiAdblockDetected) {
+                        bridge.onAntiAdblockDetected('', phrases[p]);
+                      }
                       return;
                     }
                   }

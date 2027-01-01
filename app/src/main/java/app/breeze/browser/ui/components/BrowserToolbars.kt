@@ -1825,81 +1825,83 @@ private fun AddressSearchPill(
                     )
                 } else {
                     // Single persistent BasicTextField prevents losing focus on tap.
-                    BasicTextField(
-                        value = if (isFocused) fieldValue else TextFieldValue(""),
-                        onValueChange = {
-                            if (isFocused) {
-                                fieldValue = it
-                                onQueryChanged(it.text)
-                            }
-                        },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontSize = 14.sp
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Go
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onGo = {
-                                val query = fieldValue.text.trim()
-                                keyboardController?.hide()
-                                focusManager.clearFocus()
-                                if (query.isNotEmpty()) {
-                                    onSubmitQuery(query)
+                    IncognitoKeyboardPrivacyScope(enabled = isIncognito && LocalIncognitoKeyboardPrivacy.current) {
+                        BasicTextField(
+                            value = if (isFocused) fieldValue else TextFieldValue(""),
+                            onValueChange = {
+                                if (isFocused) {
+                                    fieldValue = it
+                                    onQueryChanged(it.text)
                                 }
-                            }
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester)
-                            .onFocusChanged { state ->
-                                val nowFocused = state.isFocused
-                                if (nowFocused && !isFocused) {
-                                    val full = if (isHome) "" else currentUrl
-                                    fieldValue = TextFieldValue(
-                                        text = full,
-                                        selection = TextRange(0, full.length)
-                                    )
-                                    onQueryChanged(full)
-                                } else if (!nowFocused && isFocused) {
-                                    onQueryChanged("")
-                                }
-                                isFocused = nowFocused
-                                onFocusChanged(nowFocused)
                             },
-                        decorationBox = { inner ->
-                            if (!isFocused) {
-                                Text(
-                                    text = displayText,
-                                    color = if (isHome) {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurface
-                                    },
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontSize = if (embeddedInPill) 13.5.sp else 14.sp
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            } else if (fieldValue.text.isEmpty()) {
-                                Text(
-                                    text = if (isIncognito) "Search privately" else "Search or type URL",
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodyMedium.copy(
-                                        fontSize = if (embeddedInPill) 13.5.sp else 14.sp
-                                    ),
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 14.sp
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Go
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    val query = fieldValue.text.trim()
+                                    keyboardController?.hide()
+                                    focusManager.clearFocus()
+                                    if (query.isNotEmpty()) {
+                                        onSubmitQuery(query)
+                                    }
+                                }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { state ->
+                                    val nowFocused = state.isFocused
+                                    if (nowFocused && !isFocused) {
+                                        val full = if (isHome) "" else currentUrl
+                                        fieldValue = TextFieldValue(
+                                            text = full,
+                                            selection = TextRange(0, full.length)
+                                        )
+                                        onQueryChanged(full)
+                                    } else if (!nowFocused && isFocused) {
+                                        onQueryChanged("")
+                                    }
+                                    isFocused = nowFocused
+                                    onFocusChanged(nowFocused)
+                                },
+                            decorationBox = { inner ->
+                                if (!isFocused) {
+                                    Text(
+                                        text = displayText,
+                                        color = if (isHome) {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontSize = if (embeddedInPill) 13.5.sp else 14.sp
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                } else if (fieldValue.text.isEmpty()) {
+                                    Text(
+                                        text = if (isIncognito) "Search privately" else "Search or type URL",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodyMedium.copy(
+                                            fontSize = if (embeddedInPill) 13.5.sp else 14.sp
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (isFocused) inner()
                             }
-                            if (isFocused) inner()
-                        }
-                    )
+                        )
+                    }
                 }
             }
 

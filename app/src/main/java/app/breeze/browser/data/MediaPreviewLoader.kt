@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.util.Base64
 import android.util.LruCache
+import app.breeze.browser.browser.ProfileWebViewManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -44,9 +45,25 @@ object MediaPreviewLoader {
 
     fun cachedSizeBytes(): Int = memoryCache.size()
 
-    fun getCached(url: String): Bitmap? {
-        if (url.isBlank()) return null
-        return memoryCache.get(url)
+    internal fun cacheKeyFor(
+        url: String,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
+    ): String {
+        val cleanProfile = profileId.trim().ifBlank { "personal" }
+        return if (isIncognito) "incognito:$cleanProfile|$url" else "profile:$cleanProfile|$url"
+    }
+
+    internal fun shouldCacheInMemory(profileId: String, isIncognito: Boolean): Boolean =
+        !ProfileWebViewManager.isEphemeralProfile(profileId, isIncognito)
+
+    fun getCached(
+        url: String,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
+    ): Bitmap? {
+        if (url.isBlank() || !shouldCacheInMemory(profileId, isIncognito)) return null
+        return memoryCache.get(cacheKeyFor(url, profileId, isIncognito))
     }
 
     fun isRasterImageMedia(item: MediaItem): Boolean {
@@ -58,22 +75,37 @@ object MediaPreviewLoader {
 
     suspend fun loadPreview(
         url: String,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): Bitmap? {
         val trimmed = url.trim()
         if (trimmed.isBlank()) return null
-        memoryCache.get(trimmed)?.let { return it }
+        val canCache = shouldCacheInMemory(profileId, isIncognito)
+        val cacheKey = cacheKeyFor(trimmed, profileId, isIncognito)
+        if (canCache) {
+            memoryCache.get(cacheKey)?.let { return it }
+        }
 
         return withContext(Dispatchers.IO) {
             val bytes = when {
                 trimmed.startsWith("data:image/", ignoreCase = true) -> decodeDataImageBytes(trimmed)
                 trimmed.startsWith("http://", ignoreCase = true) ||
-                    trimmed.startsWith("https://", ignoreCase = true) -> downloadBoundedImage(trimmed, headers)
+                    trimmed.startsWith("https://", ignoreCase = true) -> {
+                    downloadBoundedImage(
+                        urlString = trimmed,
+                        headers = headers,
+                        profileId = profileId,
+                        isIncognito = isIncognito
+                    )
+                }
                 else -> null
             } ?: return@withContext null
 
             val bmp = decodeBoundedBitmap(bytes) ?: return@withContext null
-            memoryCache.put(trimmed, bmp)
+            if (canCache) {
+                memoryCache.put(cacheKey, bmp)
+            }
             bmp
         }
     }
@@ -95,7 +127,9 @@ object MediaPreviewLoader {
         urlString: String,
         headers: Map<String, String>,
         redirectsLeft: Int = 4,
-        omitRefererOnRetry: Boolean = false
+        omitRefererOnRetry: Boolean = false,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): ByteArray? {
         var conn: HttpURLConnection? = null
         return try {
@@ -119,7 +153,9 @@ object MediaPreviewLoader {
                 val explicitCookie = headers.entries.firstOrNull { it.key.equals("Cookie", true) }?.value
                     ?.takeIf { it.isNotBlank() }
                 val perHostCookie = runCatching {
-                    android.webkit.CookieManager.getInstance().getCookie(urlString)?.takeIf { it.isNotBlank() }
+                    ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito)
+                        ?.getCookie(urlString)
+                        ?.takeIf { it.isNotBlank() }
                 }.getOrNull()
                 val cookieHeader = perHostCookie ?: explicitCookie
                 if (!cookieHeader.isNullOrBlank()) {
@@ -131,23 +167,28 @@ object MediaPreviewLoader {
                 val loc = conn.getHeaderField("Location")?.trim()
                 if (!loc.isNullOrBlank()) {
                     val resolved = URL(URL(urlString), loc).toString()
-                    val isWebScheme = resolved.startsWith("http://", ignoreCase = true) ||
-                        resolved.startsWith("https://", ignoreCase = true)
+                    val isHttpsSource = urlString.startsWith("https://", ignoreCase = true)
+                    val isHttpsTarget = resolved.startsWith("https://", ignoreCase = true)
+                    val isWebScheme = isHttpsTarget || resolved.startsWith("http://", ignoreCase = true)
                     conn.disconnect()
                     conn = null
-                    if (!isWebScheme) return null
+                    if (!isWebScheme || (isHttpsSource && !isHttpsTarget)) return null
                     val nextHeaders = if (isSameOrigin(urlString, resolved)) {
                         headers
                     } else {
-                        headers.filterKeys { !it.equals("Authorization", true) && !it.equals("Cookie", true) }
+                        headers.filterKeys {
+                            !it.equals("Authorization", true) &&
+                                !it.equals("Proxy-Authorization", true) &&
+                                !it.equals("Cookie", true)
+                        }
                     }
-                    return downloadBoundedImage(resolved, nextHeaders, redirectsLeft - 1, omitRefererOnRetry)
+                    return downloadBoundedImage(resolved, nextHeaders, redirectsLeft - 1, omitRefererOnRetry, profileId, isIncognito)
                 }
             }
             if (code == 403 && !omitRefererOnRetry && headers.keys.any { it.equals("Referer", true) }) {
                 conn.disconnect()
                 conn = null
-                return downloadBoundedImage(urlString, headers, redirectsLeft, omitRefererOnRetry = true)
+                return downloadBoundedImage(urlString, headers, redirectsLeft, omitRefererOnRetry = true, profileId = profileId, isIncognito = isIncognito)
             }
             if (code !in 200..299) return null
             val contentType = conn.contentType?.lowercase(Locale.ROOT).orEmpty()

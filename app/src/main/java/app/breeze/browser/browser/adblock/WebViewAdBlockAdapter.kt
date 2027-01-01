@@ -150,7 +150,10 @@ class WebViewAdBlockAdapter(
         val refererHost = request.requestHeaders?.getIgnoreCase("Referer")?.let { ref ->
             DomainMatcher.extractHostFromUrl(ref)
         }.orEmpty()
-        val effectiveDocHost = refererHost.ifBlank { fallbackDocumentHost }
+        val originHost = request.requestHeaders?.getIgnoreCase("Origin")?.let { orig ->
+            DomainMatcher.extractHostFromUrl(orig)
+        }.orEmpty()
+        val effectiveDocHost = refererHost.ifBlank { originHost }.ifBlank { fallbackDocumentHost }
 
         val filterRequest = toFilterRequest(
             uri = uri,

@@ -45,8 +45,8 @@ object SiteSettingsManager {
         history: List<HistoryItem>,
         onReady: (List<SiteEntrySummary>) -> Unit
     ) {
-        val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = false)
-        val cm = ProfileWebViewManager.cookieManagerFor(profileId, isIncognito = false)
+        val storage = ProfileWebViewManager.isolatedWebStorageOrNull(profileId, isIncognito = false)
+        val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito = false)
 
         val storageByHost = HashMap<String, Pair<Long, Long>>()
         val permsByHost = permissionRecords.groupBy { SiteSecurityValidator.normalizeAndValidateHost(it.host) }
@@ -76,7 +76,7 @@ object SiteSettingsManager {
                 val cfg = siteConfigs[host]
                 val perms = permsByHost[host].orEmpty()
                 val ov = privacyOverrides[host]
-                val hasCookies = try {
+                val hasCookies = if (cm == null) false else try {
                     !cm.getCookie("https://$host").isNullOrBlank() ||
                         !cm.getCookie("http://$host").isNullOrBlank()
                 } catch (_: Throwable) {
@@ -118,6 +118,10 @@ object SiteSettingsManager {
             mainHandler.post { onReady(entries) }
         }
 
+        if (storage == null) {
+            deliver()
+            return
+        }
         try {
             storage.getOrigins { origins ->
                 origins?.values?.forEach { raw ->
@@ -149,7 +153,11 @@ object SiteSettingsManager {
             return
         }
         try {
-            val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = isIncognito)
+            val storage = ProfileWebViewManager.isolatedWebStorageOrNull(profileId, isIncognito = isIncognito)
+                ?: run {
+                    mainHandler.post { onReady(false, 0L) }
+                    return
+                }
             storage.getOrigins { origins ->
                 var hasOrigin = false
                 var totalBytes = 0L
@@ -184,11 +192,11 @@ object SiteSettingsManager {
             return
         }
         try {
-            val storage = ProfileWebViewManager.webStorageFor(profileId, isIncognito = isIncognito)
-            storage.deleteOrigin("https://$norm")
-            storage.deleteOrigin("http://$norm")
-            storage.deleteOrigin("https://www.$norm")
-            storage.deleteOrigin("http://www.$norm")
+            val storage = ProfileWebViewManager.isolatedWebStorageOrNull(profileId, isIncognito = isIncognito)
+            storage?.deleteOrigin("https://$norm")
+            storage?.deleteOrigin("http://$norm")
+            storage?.deleteOrigin("https://www.$norm")
+            storage?.deleteOrigin("http://www.$norm")
         } catch (_: Throwable) {
             // Best-effort OEM WebView fallback
         }
@@ -226,7 +234,8 @@ object SiteSettingsManager {
         profileId: String,
         isIncognito: Boolean = false
     ): Int {
-        val cm = ProfileWebViewManager.cookieManagerFor(profileId, isIncognito = isIncognito)
+        val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito = isIncognito)
+            ?: return 0
         val targets = listOf("https://$normHost", "http://$normHost", "https://www.$normHost", "http://www.$normHost")
         var expired = 0
         val seenNames = HashSet<String>()
@@ -258,7 +267,9 @@ object SiteSettingsManager {
         selection: ClearDataSelection,
         onClearHistory: () -> Unit,
         onClearPermissions: () -> Unit,
-        onComplete: (ClearDataResult) -> Unit
+        onComplete: (ClearDataResult) -> Unit,
+        isIncognito: Boolean = false,
+        onClearOpenTabs: () -> Unit = {}
     ) {
         if (!selection.anySelected) {
             mainHandler.post { onComplete(ClearDataResult(message = "Nothing selected")) }
@@ -270,10 +281,11 @@ object SiteSettingsManager {
             if (pendingAsync.decrementAndGet() == 0) {
                 val clearedParts = buildList {
                     if (selection.history) add("history")
+                    if (selection.openTabs) add("open tabs")
                     if (selection.cache) add("cache")
                     if (selection.cookies && cookiesDone) add("cookies")
                     if (selection.storage) add("site storage")
-                    if (selection.permissions) add("site permissions")
+                    if (selection.permissions && !isIncognito) add("site permissions")
                 }
                 val msg = if (clearedParts.isEmpty()) {
                     "Selected data cleared"
@@ -287,7 +299,8 @@ object SiteSettingsManager {
                             cacheCleared = selection.cache,
                             cookiesCleared = selection.cookies && cookiesDone,
                             storageCleared = selection.storage,
-                            permissionsCleared = selection.permissions,
+                            permissionsCleared = selection.permissions && !isIncognito,
+                            openTabsCleared = selection.openTabs,
                             message = msg
                         )
                     )
@@ -297,34 +310,44 @@ object SiteSettingsManager {
 
         if (selection.history) {
             try { activeWebView?.clearHistory() } catch (_: Throwable) {}
-            onClearHistory()
+            if (!isIncognito) {
+                onClearHistory()
+            }
+        }
+        if (selection.openTabs) {
+            onClearOpenTabs()
         }
         if (selection.cache) {
             try {
                 activeWebView?.clearCache(true)
-                context.cacheDir.deleteRecursively()
+                // Never wipe the entire cacheDir (updates, sound effects, subtitles, other profiles).
+                if (!isIncognito && ProfileWebViewManager.isDefaultProfile(profileId, isIncognito)) {
+                    java.io.File(context.cacheDir, "favicons").deleteRecursively()
+                }
             } catch (_: Throwable) {}
         }
         if (selection.storage) {
             try {
                 activeWebView?.clearFormData()
-                ProfileWebViewManager.webStorageFor(profileId, isIncognito = false).deleteAllData()
+                ProfileWebViewManager.isolatedWebStorageOrNull(profileId, isIncognito = isIncognito)?.deleteAllData()
             } catch (_: Throwable) {}
         }
-        if (selection.permissions) {
+        if (selection.permissions && !isIncognito) {
             onClearPermissions()
         }
         if (selection.cookies) {
-            pendingAsync.incrementAndGet()
-            try {
-                val cm = ProfileWebViewManager.cookieManagerFor(profileId, isIncognito = false)
-                cm.removeAllCookies {
-                    try { cm.flush() } catch (_: Throwable) {}
-                    cookiesDone = true
+            val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito = isIncognito)
+            if (cm != null) {
+                pendingAsync.incrementAndGet()
+                try {
+                    cm.removeAllCookies {
+                        try { cm.flush() } catch (_: Throwable) {}
+                        cookiesDone = true
+                        finishOne()
+                    }
+                } catch (_: Throwable) {
                     finishOne()
                 }
-            } catch (_: Throwable) {
-                finishOne()
             }
         }
         finishOne()

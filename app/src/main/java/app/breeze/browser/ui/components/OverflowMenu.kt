@@ -124,6 +124,7 @@ fun ChromeStyleOverflowMenu(
     isBookmarked: Boolean,
     desktopMode: Boolean,
     isFullScreen: Boolean,
+    isSplitScreenActive: Boolean = false,
     isReaderModeActive: Boolean = false,
     builtInVideoPlayerEnabled: Boolean = true,
     dataSaverEnabled: Boolean,
@@ -336,6 +337,8 @@ fun ChromeStyleOverflowMenu(
                                                             SideWindowShortcutId.FIND -> onOptionClick(SideWindowOption.FIND_IN_PAGE)
                                                             SideWindowShortcutId.SHARE -> onOptionClick(SideWindowOption.SHARE)
                                                             SideWindowShortcutId.READER -> onOptionClick(SideWindowOption.READER_MODE)
+                                                            SideWindowShortcutId.SPLIT_SCREEN -> onOptionClick(SideWindowOption.SPLIT_SCREEN)
+                                                            SideWindowShortcutId.LONG_SCREENSHOT -> onOptionClick(SideWindowOption.LONG_SCREENSHOT)
                                                         }
                                                     },
                                                     modifier = Modifier.weight(1f)
@@ -378,11 +381,13 @@ fun ChromeStyleOverflowMenu(
                                     SideWindowOption.OPEN_IN_APP,
                                     SideWindowOption.BLOCK_SITE_OPENING,
                                     SideWindowOption.DISABLE_DATA_SAVER_SITE,
+                                    SideWindowOption.LONG_SCREENSHOT,
                                     SideWindowOption.SHARE -> !isHome
                                     else -> true
                                 }
                                 val isChecked = when (option) {
                                     SideWindowOption.FULL_SCREEN -> isFullScreen
+                                    SideWindowOption.SPLIT_SCREEN -> isSplitScreenActive
                                     SideWindowOption.READER_MODE -> isReaderModeActive
                                     SideWindowOption.BUILT_IN_VIDEO_PLAYER -> builtInVideoPlayerEnabled
                                     SideWindowOption.DATA_SAVER -> dataSaverEnabled
@@ -861,6 +866,8 @@ private fun sideShortcutColor(id: SideWindowShortcutId): Color = when (id) {
     SideWindowShortcutId.FIND -> Color(0xFFEC407A)
     SideWindowShortcutId.SHARE -> Color(0xFF66BB6A)
     SideWindowShortcutId.READER -> Color(0xFF8D6E63)
+    SideWindowShortcutId.SPLIT_SCREEN -> Color(0xFF7E57C2)
+    SideWindowShortcutId.LONG_SCREENSHOT -> Color(0xFF26C6DA)
 }
 
 @Composable
@@ -883,6 +890,7 @@ private fun SideWindowShortcutTile(
         SideWindowShortcutId.BOOKMARK,
         SideWindowShortcutId.FIND,
         SideWindowShortcutId.SHARE,
+        SideWindowShortcutId.LONG_SCREENSHOT,
         SideWindowShortcutId.READER -> !isHome
         else -> true
     }
@@ -1004,6 +1012,18 @@ private fun SideWindowShortcutTile(
                 )
                 SideWindowShortcutId.READER -> Icon(
                     imageVector = BreezeIcons.ReaderMode,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.SPLIT_SCREEN -> Icon(
+                    imageVector = BreezeIcons.SplitScreen,
+                    contentDescription = shortcut.label,
+                    tint = tint,
+                    modifier = Modifier.size(19.dp)
+                )
+                SideWindowShortcutId.LONG_SCREENSHOT -> Icon(
+                    imageVector = BreezeIcons.LongScreenshot,
                     contentDescription = shortcut.label,
                     tint = tint,
                     modifier = Modifier.size(19.dp)
@@ -1144,6 +1164,8 @@ private fun SideWindowOptionIcon(
         SideWindowOption.BOOKMARKS -> Icon(painterResource(R.drawable.ic_bookmark_border), null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.TEXT_SIZE -> Icon(BreezeIcons.TextSize, null, tint = tint, modifier = Modifier.size(20.dp))
         SideWindowOption.ORIENTATION -> Icon(BreezeIcons.Rotate, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.SPLIT_SCREEN -> Icon(BreezeIcons.SplitScreen, null, tint = tint, modifier = Modifier.size(20.dp))
+        SideWindowOption.LONG_SCREENSHOT -> Icon(BreezeIcons.LongScreenshot, null, tint = tint, modifier = Modifier.size(20.dp))
     }
 }
 

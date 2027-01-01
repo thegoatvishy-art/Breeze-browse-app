@@ -217,8 +217,12 @@ object WebAppAndroidManager {
     ) {
         val localFilesBytes = WebAppStore.dirSizeBytes(WebAppStore.appDir(context, app.id))
         val actuallyIsolated = app.isolatedData && isIsolatedStorageSupported()
-        val storage = ProfileWebViewManager.webStorageFor(app.effectiveProfileId, isIncognito = false)
+        val storage = ProfileWebViewManager.isolatedWebStorageOrNull(app.effectiveProfileId, isIncognito = false)
         val targetHost = InstalledWebApp.normalizeHost(app.originHost)
+        if (storage == null) {
+            mainHandler.post { onReady(localFilesBytes, actuallyIsolated) }
+            return
+        }
         try {
             storage.getOrigins { origins ->
                 var webBytes = 0L
@@ -288,26 +292,28 @@ object WebAppAndroidManager {
             }
         } else {
             val host = InstalledWebApp.normalizeHost(app.originHost)
-            val storage = ProfileWebViewManager.webStorageFor(app.effectiveProfileId, isIncognito = false)
+            val storage = ProfileWebViewManager.isolatedWebStorageOrNull(app.effectiveProfileId, isIncognito = false)
             runCatching {
-                storage.deleteOrigin("https://$host")
-                storage.deleteOrigin("http://$host")
-                storage.deleteOrigin("https://www.$host")
-                storage.deleteOrigin("http://www.$host")
+                storage?.deleteOrigin("https://$host")
+                storage?.deleteOrigin("http://$host")
+                storage?.deleteOrigin("https://www.$host")
+                storage?.deleteOrigin("http://www.$host")
             }
-            val cm = ProfileWebViewManager.cookieManagerFor(app.effectiveProfileId, isIncognito = false)
-            runCatching {
-                for (u in listOf("https://$host", "http://$host", "https://www.$host", "http://www.$host")) {
-                    val raw = cm.getCookie(u) ?: continue
-                    raw.split(';').forEach { part ->
-                        val name = part.substringBefore('=').trim()
-                        if (name.isNotEmpty()) {
-                            cm.setCookie(u, "$name=; Max-Age=0; Path=/")
-                            cm.setCookie(u, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+            val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(app.effectiveProfileId, isIncognito = false)
+            if (cm != null) {
+                runCatching {
+                    for (u in listOf("https://$host", "http://$host", "https://www.$host", "http://www.$host")) {
+                        val raw = cm.getCookie(u) ?: continue
+                        raw.split(';').forEach { part ->
+                            val name = part.substringBefore('=').trim()
+                            if (name.isNotEmpty()) {
+                                cm.setCookie(u, "$name=; Max-Age=0; Path=/")
+                                cm.setCookie(u, "$name=; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/")
+                            }
                         }
                     }
+                    cm.flush()
                 }
-                cm.flush()
             }
             mainHandler.post {
                 onComplete(

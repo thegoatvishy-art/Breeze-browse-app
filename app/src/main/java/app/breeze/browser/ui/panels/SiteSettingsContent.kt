@@ -232,7 +232,7 @@ internal fun LazyListScope.siteSettingsItems(
                     )
                     SiteNavRow(
                         title = SiteSettingsSubSection.BEHAVIOR_CLEANUP.title,
-                        subtitle = if (sitePolicy.clearOnExit.anySelected) "Clear on Exit active" else "Desktop site & auto-cleanup",
+                        subtitle = if (sitePolicy.clearOnExitEnabled && sitePolicy.clearOnExit.anySelected) "Clear on Exit active" else "Desktop site & auto-cleanup",
                         showDivider = true,
                         onClick = { onSelectSub(SiteSettingsSubSection.BEHAVIOR_CLEANUP) }
                     )
@@ -451,11 +451,25 @@ internal fun LazyListScope.siteSettingsItems(
                 val coe = sitePolicy.clearOnExit
                 SiteGroupCard(title = "Clear on Exit (best-effort)") {
                     SiteSwitchRow(
+                        title = "Enable Clear on Exit",
+                        subtitle = if (sitePolicy.clearOnExitEnabled) "Clears selected data when closing Breeze" else "Disabled",
+                        checked = sitePolicy.clearOnExitEnabled,
+                        showDivider = true,
+                        onCheckedChange = { onUpdatePolicy(sitePolicy.copy(clearOnExitEnabled = it)) }
+                    )
+                    SiteSwitchRow(
                         title = "History",
                         subtitle = "Clear history when closing Breeze",
                         checked = coe.history,
                         showDivider = true,
                         onCheckedChange = { onUpdatePolicy(sitePolicy.copy(clearOnExit = coe.copy(history = it))) }
+                    )
+                    SiteSwitchRow(
+                        title = "Open tabs",
+                        subtitle = "Close open tabs when exiting Breeze",
+                        checked = coe.openTabs,
+                        showDivider = true,
+                        onCheckedChange = { onUpdatePolicy(sitePolicy.copy(clearOnExit = coe.copy(openTabs = it))) }
                     )
                     SiteSwitchRow(
                         title = "Cache",

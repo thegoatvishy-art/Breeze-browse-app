@@ -442,12 +442,16 @@ object WebAppManifestInspector {
                     val resolved = URI(urlString).resolve(loc).toString()
                     conn.disconnect()
                     conn = null
-                    return if (FaviconLoader.isAllowedFaviconUrl(resolved)) {
+                    return if (FaviconLoader.isSafeRedirect(urlString, resolved)) {
                         downloadText(resolved, maxBytes, redirectsLeft - 1)
                     } else null
                 }
             }
             if (code !in 200..299) return null
+            val contentType = conn.contentType?.lowercase(Locale.ROOT).orEmpty()
+            if (contentType.startsWith("image/") || contentType.startsWith("video/") || contentType.startsWith("audio/")) {
+                return null
+            }
             conn.inputStream.use { input ->
                 val bytes = BoundedStreamReader.readBytesOrNull(input, maxBytes) ?: return null
                 bytes.toString(Charsets.UTF_8)
@@ -477,7 +481,7 @@ object WebAppManifestInspector {
                     val resolved = URI(urlString).resolve(loc).toString()
                     conn.disconnect()
                     conn = null
-                    return if (FaviconLoader.isAllowedFaviconUrl(resolved)) {
+                    return if (FaviconLoader.isSafeRedirect(urlString, resolved)) {
                         downloadBitmap(resolved, redirectsLeft - 1)
                     } else null
                 }

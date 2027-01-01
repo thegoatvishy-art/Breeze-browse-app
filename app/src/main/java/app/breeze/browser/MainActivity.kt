@@ -150,8 +150,8 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return null
         val isWebAppAction = intent.action == WebAppAndroidManager.ACTION_LAUNCH_WEBAPP
         val extraId = intent.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_ID)?.trim()
-        if (isWebAppAction && !extraId.isNullOrEmpty()) return extraId
-        return WebAppRules.extractAppIdFromDataUri(intent.dataString)
+        if (isWebAppAction && WebAppRules.isValidAppId(extraId)) return extraId
+        return WebAppRules.extractAppIdFromDataUri(intent.dataString)?.takeIf(WebAppRules::isValidAppId)
     }
 
     private fun extractUrl(intent: Intent?): String? {

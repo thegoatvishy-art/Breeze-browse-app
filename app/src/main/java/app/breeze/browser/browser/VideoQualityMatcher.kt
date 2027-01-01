@@ -143,10 +143,47 @@ object VideoQualityMatcher {
     ): List<VerifiedVideoQuality> {
         var conn: HttpURLConnection? = null
         return try {
-            conn = (URL(playlistUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 5_000
-                readTimeout = 5_000
-                headers.forEach { (k, v) -> if (v.isNotBlank()) setRequestProperty(k, v) }
+            var currentUrl = playlistUrl
+            val activeHeaders = LinkedHashMap<String, String>()
+            headers.forEach { (k, v) -> if (k.isNotBlank() && v.isNotBlank()) activeHeaders[k] = v }
+            var hops = 0
+            while (true) {
+                val parsed = java.net.URI(currentUrl)
+                val scheme = parsed.scheme?.lowercase(java.util.Locale.ROOT).orEmpty()
+                if (scheme != "http" && scheme != "https") return emptyList()
+                val opened = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                    instanceFollowRedirects = false
+                    connectTimeout = 5_000
+                    readTimeout = 5_000
+                    activeHeaders.forEach { (k, v) -> setRequestProperty(k, v) }
+                }
+                val code = opened.responseCode
+                if (code in 300..399 && hops < 4) {
+                    val loc = opened.getHeaderField("Location").orEmpty().trim()
+                    opened.disconnect()
+                    if (loc.isBlank()) return emptyList()
+                    val nextUri = parsed.resolve(loc)
+                    val nextScheme = nextUri.scheme?.lowercase(java.util.Locale.ROOT).orEmpty()
+                    if (nextScheme != "http" && nextScheme != "https") return emptyList()
+                    if (scheme == "https" && nextScheme != "https") return emptyList()
+                    val prevPort = if (parsed.port > 0) parsed.port else if (scheme == "https") 443 else 80
+                    val nextPort = if (nextUri.port > 0) nextUri.port else if (nextScheme == "https") 443 else 80
+                    val sameOrigin = scheme == nextScheme &&
+                        parsed.host.orEmpty().equals(nextUri.host.orEmpty(), ignoreCase = true) &&
+                        prevPort == nextPort
+                    if (!sameOrigin) {
+                        activeHeaders.entries.removeAll {
+                            it.key.equals("Cookie", ignoreCase = true) ||
+                                it.key.equals("Authorization", ignoreCase = true) ||
+                                it.key.equals("Proxy-Authorization", ignoreCase = true)
+                        }
+                    }
+                    currentUrl = nextUri.toString()
+                    hops++
+                    continue
+                }
+                conn = opened
+                break
             }
             if (conn.responseCode !in 200..299) return emptyList()
             val text = conn.inputStream.bufferedReader().use {
@@ -154,7 +191,7 @@ object VideoQualityMatcher {
             } ?: return emptyList()
             if (!text.contains("#EXT-X-STREAM-INF")) return emptyList()
             val lines = text.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
-            val baseUri = URL(playlistUrl)
+            val baseUri = URL(currentUrl)
             buildList {
                 var i = 0
                 while (i < lines.size) {

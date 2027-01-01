@@ -67,7 +67,7 @@ class AndroidKeystoreVaultCrypto(
         if (existing != null) return existing
 
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, ANDROID_KEYSTORE)
-        val spec = KeyGenParameterSpec.Builder(
+        val builder = KeyGenParameterSpec.Builder(
             keyAlias,
             KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
         )
@@ -75,8 +75,10 @@ class AndroidKeystoreVaultCrypto(
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
             .setRandomizedEncryptionRequired(true)
-            .build()
-        generator.init(spec)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.P) {
+            builder.setUnlockedDeviceRequired(true)
+        }
+        generator.init(builder.build())
         return generator.generateKey()
     }
 
@@ -523,15 +525,29 @@ object PasswordSecurityHelper {
             return false
         }
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
+
+        val savedTrimmed = savedHostOrUrl.trim()
+        if (savedTrimmed.isEmpty()) return false
+        val savedScheme = extractExplicitScheme(savedTrimmed)
+        if (savedScheme != null && !savedScheme.equals("https", ignoreCase = true)) {
+            return false
+        }
+
         val activeHost = SiteSecurityValidator.normalizeAndValidateHost(uri.host.orEmpty())
-        val savedHost = SiteSecurityValidator.normalizeAndValidateHost(savedHostOrUrl)
+        val savedHost = SiteSecurityValidator.normalizeAndValidateHost(savedTrimmed)
         if (activeHost.isEmpty() || savedHost.isEmpty()) return false
 
-        val savedPort = extractExplicitPort(savedHostOrUrl)
+        val savedPort = extractExplicitPort(savedTrimmed) ?: 443
         val activePort = if (uri.port > 0) uri.port else 443
-        if (savedPort != null && savedPort != activePort) return false
+        if (savedPort != activePort) return false
 
         return savedHost == activeHost
+    }
+
+    private fun extractExplicitScheme(raw: String): String? {
+        val idx = raw.indexOf("://")
+        if (idx <= 0) return null
+        return raw.substring(0, idx).trim().lowercase(Locale.ROOT).takeIf { it.isNotEmpty() }
     }
 
     private fun extractExplicitPort(raw: String): Int? {
@@ -638,8 +654,152 @@ object PasswordSecurityHelper {
         return sb.toString()
     }
 
-    fun normalizeCredentialHost(rawHostOrUrl: String): String =
-        SiteSecurityValidator.normalizeAndValidateHost(rawHostOrUrl)
+    /**
+     * Exports saved credentials using standard browser-compatible RFC-4180 CSV columns
+     * (name,url,username,password,note) so round-trip imports preserve exact passwords.
+     */
+    fun buildCredentialExportCsv(credentials: List<SavedCredential>): String {
+        val sb = StringBuilder()
+        sb.append("name,url,username,password,note\n")
+        for (c in credentials) {
+            val cleanHost = normalizeCredentialHost(c.host).ifBlank { c.host.trim() }
+            val urlValue = if (cleanHost.contains("://")) cleanHost else "https://$cleanHost"
+            sb.append(escapeCsvField(cleanHost)).append(',')
+            sb.append(escapeCsvField(urlValue)).append(',')
+            sb.append(escapeCsvField(c.username)).append(',')
+            sb.append(escapeCsvField(c.password)).append(',')
+            sb.append(escapeCsvField("")).append('\n')
+        }
+        return sb.toString()
+    }
+
+    /**
+     * Parses browser-exported password CSV files (Chrome, Firefox, Edge, Breeze).
+     * Handles UTF-8 BOM, quoted commas/newlines, escaped quotes, and caps imports at 2000 rows.
+     */
+    fun parseCredentialImportCsv(
+        rawCsv: String,
+        idGenerator: () -> String,
+        nowMs: Long = System.currentTimeMillis(),
+        maxEntries: Int = 2000
+    ): PasswordCsvParseResult {
+        val cleaned = rawCsv.removePrefix("\uFEFF")
+        if (cleaned.isBlank()) return PasswordCsvParseResult(emptyList(), skippedRows = 0, errorMessage = "CSV file is empty")
+        val rows = parseRfc4180Rows(cleaned, maxRows = maxEntries + 1)
+        if (rows.isEmpty()) return PasswordCsvParseResult(emptyList(), skippedRows = 0, errorMessage = "No rows found in CSV file")
+
+        val header = rows.first().map { it.trim().lowercase(Locale.ROOT) }
+        val urlIdx = header.indexOfFirst { it == "url" || it == "origin" || it == "site" || it == "host" || it == "hostname" }
+        val nameIdx = header.indexOfFirst { it == "name" || it == "title" }
+        val userIdx = header.indexOfFirst { it == "username" || it == "user" || it == "login" || it == "email" }
+        val passIdx = header.indexOfFirst { it == "password" || it == "pass" }
+
+        val hasHeader = urlIdx >= 0 || userIdx >= 0 || passIdx >= 0
+        if (!hasHeader || passIdx < 0 || (urlIdx < 0 && nameIdx < 0)) {
+            return PasswordCsvParseResult(
+                credentials = emptyList(),
+                skippedRows = 0,
+                errorMessage = "Missing required CSV columns (url, username, password)"
+            )
+        }
+
+        val effectiveUrlIdx = if (urlIdx >= 0) urlIdx else nameIdx
+        val parsed = mutableListOf<SavedCredential>()
+        var skipped = 0
+
+        for (i in 1 until rows.size) {
+            if (parsed.size >= maxEntries) break
+            val row = rows[i]
+            if (row.all { it.isBlank() }) continue
+            val rawUrl = row.getOrNull(effectiveUrlIdx).orEmpty().trim()
+            val rawUser = if (userIdx >= 0) row.getOrNull(userIdx).orEmpty().trim() else ""
+            val rawPass = row.getOrNull(passIdx).orEmpty()
+            val host = normalizeCredentialHost(rawUrl)
+            if (host.isEmpty() || rawPass.isEmpty()) {
+                skipped++
+                continue
+            }
+            parsed.add(
+                SavedCredential(
+                    id = idGenerator(),
+                    host = host,
+                    username = rawUser,
+                    password = rawPass,
+                    updatedAtMs = nowMs
+                )
+            )
+        }
+
+        return PasswordCsvParseResult(
+            credentials = parsed,
+            skippedRows = skipped,
+            errorMessage = if (parsed.isEmpty()) "No valid logins found in CSV file" else null
+        )
+    }
+
+    private fun escapeCsvField(raw: String): String {
+        val needsQuotes = raw.any { it == ',' || it == '"' || it == '\n' || it == '\r' }
+        return if (!needsQuotes) raw else "\"" + raw.replace("\"", "\"\"") + "\""
+    }
+
+    private fun parseRfc4180Rows(input: String, maxRows: Int): List<List<String>> {
+        val rows = ArrayList<List<String>>()
+        val currentRow = ArrayList<String>()
+        val field = StringBuilder()
+        var inQuotes = false
+        var i = 0
+        while (i < input.length && rows.size < maxRows) {
+            val ch = input[i]
+            if (inQuotes) {
+                if (ch == '"') {
+                    if (i + 1 < input.length && input[i + 1] == '"') {
+                        field.append('"')
+                        i += 2
+                        continue
+                    } else {
+                        inQuotes = false
+                    }
+                } else {
+                    field.append(ch)
+                }
+            } else {
+                when (ch) {
+                    '"' -> inQuotes = true
+                    ',' -> {
+                        currentRow.add(field.toString())
+                        field.setLength(0)
+                    }
+                    '\r' -> {
+                        if (i + 1 < input.length && input[i + 1] == '\n') i++
+                        currentRow.add(field.toString())
+                        field.setLength(0)
+                        if (currentRow.any { it.isNotBlank() }) rows.add(currentRow.toList())
+                        currentRow.clear()
+                    }
+                    '\n' -> {
+                        currentRow.add(field.toString())
+                        field.setLength(0)
+                        if (currentRow.any { it.isNotBlank() }) rows.add(currentRow.toList())
+                        currentRow.clear()
+                    }
+                    else -> field.append(ch)
+                }
+            }
+            i++
+        }
+        if ((field.isNotEmpty() || currentRow.isNotEmpty()) && rows.size < maxRows) {
+            currentRow.add(field.toString())
+            if (currentRow.any { it.isNotBlank() }) rows.add(currentRow.toList())
+        }
+        return rows
+    }
+
+    fun normalizeCredentialHost(rawHostOrUrl: String): String {
+        val baseHost = SiteSecurityValidator.normalizeAndValidateHost(rawHostOrUrl)
+        if (baseHost.isEmpty()) return ""
+        val port = extractExplicitPort(rawHostOrUrl)
+        return if (port != null && port != 443) "$baseHost:$port" else baseHost
+    }
 
     fun findMatchingCredentials(
         credentials: List<SavedCredential>,
@@ -810,4 +970,10 @@ data class AutofillPlacement(
     val xPx: Int,
     val yPx: Int,
     val placedAboveField: Boolean
+)
+
+data class PasswordCsvParseResult(
+    val credentials: List<SavedCredential>,
+    val skippedRows: Int,
+    val errorMessage: String? = null
 )

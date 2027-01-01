@@ -79,6 +79,7 @@ import app.breeze.browser.browser.UrlUtils
 import app.breeze.browser.browser.WebViewCallbacks
 import app.breeze.browser.browser.privacy.PermissionDecision
 import app.breeze.browser.browser.privacy.SitePermissionType
+import app.breeze.browser.browser.privacy.WebViewPrivacyManager
 import app.breeze.browser.data.BrowserStore
 import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.ui.theme.BreezeTheme
@@ -105,15 +106,18 @@ class WebAppActivity : ComponentActivity() {
             enableEdgeToEdge()
         } catch (_: Throwable) {}
 
-        val restoredId = savedInstanceState?.getString(STATE_APP_ID)
+        val restoredId = savedInstanceState?.getString(STATE_APP_ID)?.takeIf(WebAppRules::isValidAppId)
         activeAppId = resolveAppId(intent) ?: restoredId
-        launchedUrlOverride = intent?.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_URL)
 
         val app = activeAppId?.let { WebAppStore.getById(this, it) }
         if (app == null) {
             finish()
             return
         }
+        launchedUrlOverride = WebAppRules.resolveSafeLaunchUrl(
+            app,
+            intent?.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_URL)
+        )
 
         WebAppStore.touchLaunched(this, app.id)
         WebAppAndroidManager.applyTaskDescription(this, app)
@@ -148,8 +152,7 @@ class WebAppActivity : ComponentActivity() {
                     }
                     WebAppHostScreen(
                         app = liveApp,
-                        initialUrl = launchedUrlOverride?.takeIf { it.startsWith("http", true) }
-                            ?: liveApp.startUrl.ifBlank { liveApp.url },
+                        initialUrl = WebAppRules.resolveSafeLaunchUrl(liveApp, launchedUrlOverride),
                         onAppUpdated = { updated ->
                             currentApp = updated
                         },
@@ -168,7 +171,10 @@ class WebAppActivity : ComponentActivity() {
             val found = WebAppStore.getById(this, id)
             if (found != null) {
                 activeAppId = id
-                launchedUrlOverride = intent.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_URL)
+                launchedUrlOverride = WebAppRules.resolveSafeLaunchUrl(
+                    found,
+                    intent.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_URL)
+                )
                 WebAppStore.touchLaunched(this, id)
                 WebAppAndroidManager.applyTaskDescription(this, found)
             }
@@ -182,9 +188,13 @@ class WebAppActivity : ComponentActivity() {
 
     private fun resolveAppId(intent: Intent?): String? {
         if (intent == null) return null
-        val fromExtra = intent.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_ID)?.trim()
-        if (!fromExtra.isNullOrEmpty()) return fromExtra
-        return WebAppRules.extractAppIdFromDataUri(intent.dataString)
+        val fromData = WebAppRules.extractAppIdFromDataUri(intent.dataString)
+        val isTrustedAction = intent.action == WebAppAndroidManager.ACTION_LAUNCH_WEBAPP
+        if (isTrustedAction) {
+            val fromExtra = intent.getStringExtra(WebAppAndroidManager.EXTRA_WEBAPP_ID)?.trim()
+            if (WebAppRules.isValidAppId(fromExtra)) return fromExtra
+        }
+        return fromData?.takeIf(WebAppRules::isValidAppId)
     }
 
     private companion object {
@@ -214,7 +224,10 @@ fun WebAppHostScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var currentUrl by remember(app.id) { mutableStateOf(initialUrl) }
+    val safeInitialUrl = remember(app.id, initialUrl) {
+        WebAppRules.resolveSafeLaunchUrl(app, initialUrl)
+    }
+    var currentUrl by remember(app.id) { mutableStateOf(safeInitialUrl) }
     var currentTitle by remember(app.id) { mutableStateOf(app.effectiveName) }
     var loadProgress by remember(app.id) { mutableFloatStateOf(0f) }
     var canGoBack by remember(app.id) { mutableStateOf(false) }
@@ -595,7 +608,17 @@ fun WebAppHostScreen(
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
                         primaryWebViewHolder[0] = wv
-                        wv.loadUrl(initialUrl)
+                        val navHeaders = WebViewPrivacyManager.engine
+                            .buildNavigationHeadersForUrl(safeInitialUrl, isIncognito = false)
+                        WebViewPrivacyManager.applyWebViewSettings(
+                            wv, app.effectiveProfileId, isIncognito = false, host = UrlUtils.canonicalHost(safeInitialUrl)
+                        )
+                        if (navHeaders.isNotEmpty()) {
+                            WebViewPrivacyManager.engine.recordSignalsSent(navHeaders.size)
+                            wv.loadUrl(safeInitialUrl, navHeaders)
+                        } else {
+                            wv.loadUrl(safeInitialUrl)
+                        }
                     }
                 }
             )

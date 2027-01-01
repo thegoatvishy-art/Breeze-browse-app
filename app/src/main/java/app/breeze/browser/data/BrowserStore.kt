@@ -20,6 +20,9 @@ import app.breeze.browser.browser.privacy.SiteSecurityValidator
 import app.breeze.browser.browser.privacy.SiteSettingsPolicyConfig
 import app.breeze.browser.browser.security.AndroidKeystoreVaultCrypto
 import app.breeze.browser.browser.security.CredentialVaultCodec
+import app.breeze.browser.browser.security.PasswordPinManager
+import app.breeze.browser.browser.security.PasswordUnlockMethod
+import app.breeze.browser.browser.security.PinVerificationResult
 import app.breeze.browser.browser.security.VaultLoadResult
 import app.breeze.browser.browser.security.VaultStatus
 import org.json.JSONArray
@@ -201,20 +204,21 @@ class BrowserStore(private val context: Context) {
                 popupCreatedAtMs = o.optLong("popupCreatedAtMs", 0L),
                 returnToOpenerOnClose = o.optBoolean("returnToOpenerOnClose", false)
             )
-        }
+        }.filterNot { it.isIncognito }
     }
 
     fun loadActiveTabId(): Long = prefs.getLong(KEY_ACTIVE_TAB_ID, -1L)
 
     fun saveOpenTabs(tabs: List<BrowserTab>, activeTabId: Long) {
+        val persistedTabs = tabs.filterNot { it.isIncognito }.take(MAX_OPEN_TABS)
         val arr = JSONArray()
-        tabs.take(MAX_OPEN_TABS).forEach { t ->
+        persistedTabs.forEach { t ->
             arr.put(
                 JSONObject()
                     .put("id", t.id)
                     .put("title", t.title)
                     .put("url", t.url)
-                    .put("isIncognito", t.isIncognito)
+                    .put("isIncognito", false)
                     .put("desktopMode", t.desktopMode)
                     .put("pinned", t.pinned)
                     .put("isLocked", t.isLocked)
@@ -228,13 +232,19 @@ class BrowserStore(private val context: Context) {
                     .put("returnToOpenerOnClose", t.returnToOpenerOnClose)
             )
         }
+        val persistedActiveId = when {
+            persistedTabs.any { it.id == activeTabId } -> activeTabId
+            persistedTabs.isNotEmpty() -> persistedTabs.first().id
+            else -> -1L
+        }
         prefs.edit()
             .putString(KEY_OPEN_TABS, arr.toString())
-            .putLong(KEY_ACTIVE_TAB_ID, activeTabId)
+            .putLong(KEY_ACTIVE_TAB_ID, persistedActiveId)
             .apply()
     }
 
     fun appendTabToProfile(targetProfileId: String, tab: BrowserTab): Boolean {
+        if (tab.isIncognito) return false
         return try {
             val targetPrefs = context.getSharedPreferences(prefsNameFor(targetProfileId), Context.MODE_PRIVATE)
             val raw = targetPrefs.getString(KEY_OPEN_TABS, null)
@@ -245,7 +255,7 @@ class BrowserStore(private val context: Context) {
                     .put("id", newId)
                     .put("title", tab.title.ifBlank { "New tab" })
                     .put("url", tab.url)
-                    .put("isIncognito", tab.isIncognito)
+                    .put("isIncognito", false)
                     .put("desktopMode", tab.desktopMode)
                     .put("pinned", false)
                     .put("groupId", JSONObject.NULL)
@@ -355,7 +365,8 @@ class BrowserStore(private val context: Context) {
                     cache = coe.optBoolean("cache", false),
                     cookies = coe.optBoolean("cookies", false),
                     storage = coe.optBoolean("storage", false),
-                    permissions = coe.optBoolean("permissions", false)
+                    permissions = coe.optBoolean("permissions", false),
+                    openTabs = coe.optBoolean("openTabs", false)
                 )
             } else ClearDataSelection()
             SiteSettingsPolicyConfig(
@@ -364,6 +375,7 @@ class BrowserStore(private val context: Context) {
                 permissionDefaults = permDefaults,
                 autoRemoveUnusedPermissions = o.optBoolean("autoRemoveUnusedPermissions", true),
                 unusedPermissionDays = o.optInt("unusedPermissionDays", 60).coerceIn(7, 365),
+                clearOnExitEnabled = o.optBoolean("clearOnExitEnabled", false),
                 clearOnExit = clearOnExit,
                 warnSuspiciousDownloads = o.optBoolean("warnSuspiciousDownloads", true)
             )
@@ -383,12 +395,14 @@ class BrowserStore(private val context: Context) {
             .put("cookies", policy.clearOnExit.cookies)
             .put("storage", policy.clearOnExit.storage)
             .put("permissions", policy.clearOnExit.permissions)
+            .put("openTabs", policy.clearOnExit.openTabs)
         val o = JSONObject()
             .put("popupsAllowedDefault", policy.popupsAllowedDefault)
             .put("soundAllowedDefault", policy.soundAllowedDefault)
             .put("permissionDefaults", defaultsObj)
             .put("autoRemoveUnusedPermissions", policy.autoRemoveUnusedPermissions)
             .put("unusedPermissionDays", policy.unusedPermissionDays.coerceIn(7, 365))
+            .put("clearOnExitEnabled", policy.clearOnExitEnabled)
             .put("clearOnExit", coeObj)
             .put("warnSuspiciousDownloads", policy.warnSuspiciousDownloads)
         prefs.edit().putString(KEY_SITE_SETTINGS_POLICY, o.toString()).apply()
@@ -797,7 +811,7 @@ class BrowserStore(private val context: Context) {
                 speedLimitKBps = o.optInt("speedLimitKBps", 0).coerceAtLeast(0),
                 wifiOnly = o.optBoolean("wifiOnly", false),
                 autoResumeOnReconnect = o.optBoolean("autoResumeOnReconnect", true),
-                downloadPath = o.optString("downloadPath", "/storage/emulated/0/Download/Breeze"),
+                downloadPath = o.optString("downloadPath", "/storage/emulated/0/Download"),
                 downloadTreeUri = o.optString("downloadTreeUri", ""),
                 showProgressNotification = o.optBoolean("showProgressNotification", true),
                 showLiveSpeedAndEta = o.optBoolean("showLiveSpeedAndEta", true),
@@ -888,7 +902,12 @@ class BrowserStore(private val context: Context) {
                 systemFontScale = o.optInt("systemFontScale", 100).coerceIn(80, 140),
                 dnsProvider = o.optString("dnsProvider", "System default"),
                 appLockEnabled = o.optBoolean("appLockEnabled", false),
+                incognitoKeyboardPrivacy = o.optBoolean("incognitoKeyboardPrivacy", true),
+                searchSuggestionsEnabled = o.optBoolean("searchSuggestionsEnabled", true),
+                recentHistorySuggestionsEnabled = o.optBoolean("recentHistorySuggestionsEnabled", true),
                 autofillEnabled = o.optBoolean("autofillEnabled", true),
+                autofillRequireBiometric = o.optBoolean("autofillRequireBiometric", true),
+                autofillSuggestionsEnabled = o.optBoolean("autofillSuggestionsEnabled", true),
                 dataSaverEnabled = o.optBoolean("dataSaverEnabled", false),
                 reduceMedia = o.optBoolean("reduceMedia", false),
                 blockVideo = o.optBoolean("blockVideo", false),
@@ -985,7 +1004,12 @@ class BrowserStore(private val context: Context) {
             .put("systemFontScale", s.systemFontScale)
             .put("dnsProvider", s.dnsProvider)
             .put("appLockEnabled", s.appLockEnabled)
+            .put("incognitoKeyboardPrivacy", s.incognitoKeyboardPrivacy)
+            .put("searchSuggestionsEnabled", s.searchSuggestionsEnabled)
+            .put("recentHistorySuggestionsEnabled", s.recentHistorySuggestionsEnabled)
             .put("autofillEnabled", s.autofillEnabled)
+            .put("autofillRequireBiometric", s.autofillRequireBiometric)
+            .put("autofillSuggestionsEnabled", s.autofillSuggestionsEnabled)
             .put("dataSaverEnabled", s.dataSaverEnabled)
             .put("reduceMedia", s.reduceMedia)
             .put("blockVideo", s.blockVideo)
@@ -1103,6 +1127,118 @@ class BrowserStore(private val context: Context) {
         return true
     }
 
+    fun loadPasswordUnlockMethod(): PasswordUnlockMethod {
+        val raw = prefs.getString(KEY_PW_UNLOCK_METHOD, null)
+        val parsed = PasswordUnlockMethod.entries.firstOrNull { it.name == raw } ?: PasswordUnlockMethod.NONE
+        return if (parsed == PasswordUnlockMethod.CUSTOM_PIN && !hasCustomPasswordPin()) {
+            PasswordUnlockMethod.NONE
+        } else {
+            parsed
+        }
+    }
+
+    fun savePasswordUnlockMethod(method: PasswordUnlockMethod) {
+        if (method == PasswordUnlockMethod.CUSTOM_PIN && !hasCustomPasswordPin()) return
+        prefs.edit().putString(KEY_PW_UNLOCK_METHOD, method.name).commit()
+    }
+
+    fun hasCustomPasswordPin(): Boolean =
+        !prefs.getString(KEY_PW_PIN_HASH, null).isNullOrBlank()
+
+    fun loadCustomPasswordPinLength(): Int =
+        prefs.getInt(KEY_PW_PIN_LENGTH, PasswordPinManager.MIN_PIN_LENGTH)
+            .coerceIn(PasswordPinManager.MIN_PIN_LENGTH, PasswordPinManager.MAX_PIN_LENGTH)
+
+    fun setCustomPasswordPin(
+        pin: String,
+        iterations: Int = PasswordPinManager.DEFAULT_ITERATIONS
+    ): Boolean {
+        if (!PasswordPinManager.isValidPinFormat(pin)) return false
+        val encodedHash = try {
+            PasswordPinManager.hashPin(pin, iterations = iterations)
+        } catch (_: Exception) {
+            return false
+        }
+        return prefs.edit()
+            .putString(KEY_PW_PIN_HASH, encodedHash)
+            .putInt(KEY_PW_PIN_LENGTH, pin.length)
+            .putString(KEY_PW_UNLOCK_METHOD, PasswordUnlockMethod.CUSTOM_PIN.name)
+            .putInt(KEY_PW_PIN_FAILED_ATTEMPTS, 0)
+            .putLong(KEY_PW_PIN_LOCKOUT_UNTIL, 0L)
+            .commit()
+    }
+
+    fun clearCustomPasswordPin() {
+        prefs.edit()
+            .remove(KEY_PW_PIN_HASH)
+            .remove(KEY_PW_PIN_LENGTH)
+            .putInt(KEY_PW_PIN_FAILED_ATTEMPTS, 0)
+            .putLong(KEY_PW_PIN_LOCKOUT_UNTIL, 0L)
+            .commit()
+    }
+
+    fun getPasswordPinLockoutRemainingMs(nowMs: Long = System.currentTimeMillis()): Long {
+        val untilMs = prefs.getLong(KEY_PW_PIN_LOCKOUT_UNTIL, 0L)
+        return (untilMs - nowMs).coerceAtLeast(0L)
+    }
+
+    fun verifyCustomPasswordPin(
+        pin: String,
+        nowMs: Long = System.currentTimeMillis()
+    ): PinVerificationResult {
+        val activeLockout = getPasswordPinLockoutRemainingMs(nowMs)
+        val currentAttempts = prefs.getInt(KEY_PW_PIN_FAILED_ATTEMPTS, 0)
+        if (activeLockout > 0L) {
+            return PinVerificationResult(
+                success = false,
+                failedAttempts = currentAttempts,
+                remainingAttemptsBeforeLockout = 0,
+                lockoutRemainingMs = activeLockout,
+                errorMessage = "Too many attempts. Try again in ${PasswordPinManager.formatLockoutCountdown(activeLockout)}."
+            )
+        }
+        val storedHash = prefs.getString(KEY_PW_PIN_HASH, null).orEmpty()
+        if (storedHash.isBlank()) {
+            return PinVerificationResult(
+                success = false,
+                failedAttempts = 0,
+                remainingAttemptsBeforeLockout = PasswordPinManager.FIRST_LOCKOUT_ATTEMPTS,
+                lockoutRemainingMs = 0L,
+                errorMessage = "No browser PIN is set up yet."
+            )
+        }
+        val matched = PasswordPinManager.verifyPinHash(pin, storedHash)
+        if (matched) {
+            prefs.edit()
+                .putInt(KEY_PW_PIN_FAILED_ATTEMPTS, 0)
+                .putLong(KEY_PW_PIN_LOCKOUT_UNTIL, 0L)
+                .commit()
+            return PinVerificationResult(success = true)
+        }
+
+        val nextAttempts = currentAttempts + 1
+        val lockoutMs = PasswordPinManager.computeLockoutDurationMs(nextAttempts)
+        val nextLockoutUntil = if (lockoutMs > 0L) nowMs + lockoutMs else 0L
+        prefs.edit()
+            .putInt(KEY_PW_PIN_FAILED_ATTEMPTS, nextAttempts)
+            .putLong(KEY_PW_PIN_LOCKOUT_UNTIL, nextLockoutUntil)
+            .commit()
+
+        val remaining = PasswordPinManager.remainingAttemptsBeforeLockout(nextAttempts)
+        val message = if (lockoutMs > 0L) {
+            "Incorrect PIN. Locked for ${PasswordPinManager.formatLockoutCountdown(lockoutMs)}."
+        } else {
+            "Incorrect PIN. $remaining ${if (remaining == 1) "try" else "tries"} left before cooldown."
+        }
+        return PinVerificationResult(
+            success = false,
+            failedAttempts = nextAttempts,
+            remainingAttemptsBeforeLockout = remaining,
+            lockoutRemainingMs = lockoutMs,
+            errorMessage = message
+        )
+    }
+
     fun loadLastCleanupMs(): Long = prefs.getLong(KEY_LAST_CLEANUP_MS, 0L)
 
     fun saveLastCleanupMs(timestampMs: Long) {
@@ -1188,13 +1324,13 @@ class BrowserStore(private val context: Context) {
 
         if (BackupCategory.TABS in selectedCategories) {
             val arr = JSONArray()
-            tabs.forEach { t ->
+            tabs.filterNot { it.isIncognito }.forEach { t ->
                 arr.put(
                     JSONObject()
                         .put("id", t.id)
                         .put("title", t.title)
                         .put("url", t.url)
-                        .put("isIncognito", t.isIncognito)
+                        .put("isIncognito", false)
                         .put("desktopMode", t.desktopMode)
                         .put("pinned", t.pinned)
                         .put("isLocked", t.isLocked)
@@ -1206,13 +1342,13 @@ class BrowserStore(private val context: Context) {
 
         if (BackupCategory.TAB_GROUPS in selectedCategories) {
             val arr = JSONArray()
-            tabGroups.forEach { g ->
+            tabGroups.filterNot { it.incognito }.forEach { g ->
                 arr.put(
                     JSONObject()
                         .put("id", g.id)
                         .put("name", g.name)
                         .put("colorHex", g.colorHex)
-                        .put("incognito", g.incognito)
+                        .put("incognito", false)
                         .put("collapsed", g.collapsed)
                 )
             }
@@ -1221,21 +1357,23 @@ class BrowserStore(private val context: Context) {
 
         if (BackupCategory.ARCHIVED_TABS in selectedCategories) {
             val tArr = JSONArray()
-            archivedTabs.forEach { tArr.put(encodeArchivedTab(it)) }
+            archivedTabs.filterNot { it.isIncognito }.forEach { tArr.put(encodeArchivedTab(it)) }
             root.put("archivedTabs", tArr)
             val gArr = JSONArray()
-            archivedGroups.forEach { g ->
+            archivedGroups.filterNot { it.incognito }.forEach { g ->
                 val inner = JSONArray()
-                g.tabs.forEach { inner.put(encodeArchivedTab(it)) }
-                gArr.put(
-                    JSONObject()
-                        .put("id", g.id)
-                        .put("name", g.name)
-                        .put("colorHex", g.colorHex)
-                        .put("incognito", g.incognito)
-                        .put("archivedAtMs", g.archivedAtMs)
-                        .put("tabs", inner)
-                )
+                g.tabs.filterNot { it.isIncognito }.forEach { inner.put(encodeArchivedTab(it)) }
+                if (inner.length() > 0) {
+                    gArr.put(
+                        JSONObject()
+                            .put("id", g.id)
+                            .put("name", g.name)
+                            .put("colorHex", g.colorHex)
+                            .put("incognito", false)
+                            .put("archivedAtMs", g.archivedAtMs)
+                            .put("tabs", inner)
+                    )
+                }
             }
             root.put("archivedGroups", gArr)
         }
@@ -1367,13 +1505,14 @@ class BrowserStore(private val context: Context) {
                 buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
+                        if (o.optBoolean("isIncognito", false)) continue
                         val gid = if (o.isNull("groupId")) null else o.optString("groupId").takeIf { it.isNotBlank() }
                         add(
                             BrowserTab(
                                 id = nextId(),
                                 title = o.optString("title", "New tab"),
                                 url = o.optString("url", ""),
-                                isIncognito = o.optBoolean("isIncognito", false),
+                                isIncognito = false,
                                 desktopMode = o.optBoolean("desktopMode", false),
                                 pinned = o.optBoolean("pinned", false),
                                 isLocked = o.optBoolean("isLocked", false),
@@ -1386,60 +1525,83 @@ class BrowserStore(private val context: Context) {
 
             val parsedTabGroups: List<TabGroup>? = if (BackupCategory.TAB_GROUPS in selectedCategories && root.has("tabGroups")) {
                 val arr = root.optJSONArray("tabGroups") ?: JSONArray()
+                val sanitizedArr = JSONArray()
                 val list = buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
+                        if (o.optBoolean("incognito", false)) continue
+                        sanitizedArr.put(o)
                         add(
                             TabGroup(
                                 id = o.optString("id").ifBlank { "grp_${nextId()}" },
                                 name = o.optString("name", "Group"),
                                 colorHex = o.optLong("colorHex", 0xFF60A5FA),
-                                incognito = o.optBoolean("incognito", false),
+                                incognito = false,
                                 collapsed = o.optBoolean("collapsed", false)
                             )
                         )
                     }
                 }
-                editor.putString(KEY_TAB_GROUPS, arr.toString())
+                editor.putString(KEY_TAB_GROUPS, sanitizedArr.toString())
                 list
             } else null
 
             val parsedArchivedTabs: List<ArchivedTabEntry>? = if (BackupCategory.ARCHIVED_TABS in selectedCategories && root.has("archivedTabs")) {
                 val arr = root.optJSONArray("archivedTabs") ?: JSONArray()
-                editor.putString(KEY_ARCHIVED_TABS, arr.toString())
-                buildList(arr.length()) {
+                val sanitizedArr = JSONArray()
+                val list = buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
+                        if (o.optBoolean("isIncognito", false)) continue
+                        sanitizedArr.put(o)
                         add(parseArchivedTab(o))
                     }
                 }
+                editor.putString(KEY_ARCHIVED_TABS, sanitizedArr.toString())
+                list
             } else null
 
             val parsedArchivedGroups: List<ArchivedTabGroup>? = if (BackupCategory.ARCHIVED_TABS in selectedCategories && root.has("archivedGroups")) {
                 val arr = root.optJSONArray("archivedGroups") ?: JSONArray()
-                editor.putString(KEY_ARCHIVED_GROUPS, arr.toString())
-                buildList(arr.length()) {
+                val sanitizedArr = JSONArray()
+                val list = buildList(arr.length()) {
                     for (i in 0 until arr.length()) {
                         val o = arr.optJSONObject(i) ?: continue
+                        if (o.optBoolean("incognito", false)) continue
                         val tArr = o.optJSONArray("tabs") ?: JSONArray()
+                        val sanitizedTabs = JSONArray()
                         val inner = buildList<ArchivedTabEntry>(tArr.length()) {
                             for (j in 0 until tArr.length()) {
                                 val tObj = tArr.optJSONObject(j) ?: continue
+                                if (tObj.optBoolean("isIncognito", false)) continue
+                                sanitizedTabs.put(tObj)
                                 add(parseArchivedTab(tObj))
                             }
                         }
+                        if (inner.isEmpty()) continue
+                        sanitizedArr.put(
+                            JSONObject()
+                                .put("id", o.optString("id").ifBlank { "agrp_${nextId()}" })
+                                .put("name", o.optString("name", "Group"))
+                                .put("colorHex", o.optLong("colorHex", 0xFF60A5FA))
+                                .put("incognito", false)
+                                .put("archivedAtMs", o.optLong("archivedAtMs", 0L))
+                                .put("tabs", sanitizedTabs)
+                        )
                         add(
                             ArchivedTabGroup(
                                 id = o.optString("id").ifBlank { "agrp_${nextId()}" },
                                 name = o.optString("name", "Group"),
                                 colorHex = o.optLong("colorHex", 0xFF60A5FA),
-                                incognito = o.optBoolean("incognito", false),
+                                incognito = false,
                                 tabs = inner,
                                 archivedAtMs = o.optLong("archivedAtMs", 0L)
                             )
                         )
                     }
                 }
+                editor.putString(KEY_ARCHIVED_GROUPS, sanitizedArr.toString())
+                list
             } else null
 
             val cookiesObj = if (BackupCategory.COOKIES in selectedCategories) root.optJSONObject("cookies") else null
@@ -1621,18 +1783,18 @@ class BrowserStore(private val context: Context) {
                 incognito = obj.optBoolean("incognito", false),
                 collapsed = obj.optBoolean("collapsed", false)
             )
-        }
+        }.filterNot { it.incognito }
     }
 
     fun saveTabGroups(items: List<TabGroup>) {
         val array = JSONArray()
-        items.forEach { group ->
+        items.filterNot { it.incognito }.forEach { group ->
             array.put(
                 JSONObject()
                     .put("id", group.id)
                     .put("name", group.name)
                     .put("colorHex", group.colorHex)
-                    .put("incognito", group.incognito)
+                    .put("incognito", false)
                     .put("collapsed", group.collapsed)
             )
         }
@@ -1641,12 +1803,12 @@ class BrowserStore(private val context: Context) {
 
     fun loadArchivedTabs(): List<ArchivedTabEntry> {
         val raw = prefs.getString(KEY_ARCHIVED_TABS, null) ?: return emptyList()
-        return parseJsonList(raw) { obj -> parseArchivedTab(obj) }
+        return parseJsonList(raw) { obj -> parseArchivedTab(obj) }.filterNot { it.isIncognito }
     }
 
     fun saveArchivedTabs(items: List<ArchivedTabEntry>) {
         val array = JSONArray()
-        items.take(MAX_ARCHIVED_ITEMS).forEach { array.put(encodeArchivedTab(it)) }
+        items.filterNot { it.isIncognito }.take(MAX_ARCHIVED_ITEMS).forEach { array.put(encodeArchivedTab(it)) }
         prefs.edit().putString(KEY_ARCHIVED_TABS, array.toString()).apply()
     }
 
@@ -1658,7 +1820,7 @@ class BrowserStore(private val context: Context) {
                 for (i in 0 until tabsArray.length()) {
                     add(parseArchivedTab(tabsArray.getJSONObject(i)))
                 }
-            }
+            }.filterNot { it.isIncognito }
             ArchivedTabGroup(
                 id = obj.getString("id"),
                 name = obj.getString("name"),
@@ -1667,20 +1829,22 @@ class BrowserStore(private val context: Context) {
                 tabs = tabs,
                 archivedAtMs = obj.optLong("archivedAtMs", 0L)
             )
-        }
+        }.filterNot { it.incognito || it.tabs.isEmpty() }
     }
 
     fun saveArchivedGroups(items: List<ArchivedTabGroup>) {
         val array = JSONArray()
-        items.take(MAX_ARCHIVED_GROUPS).forEach { group ->
+        items.filterNot { it.incognito }.take(MAX_ARCHIVED_GROUPS).forEach { group ->
+            val nonPrivateTabs = group.tabs.filterNot { it.isIncognito }
+            if (nonPrivateTabs.isEmpty()) return@forEach
             val tabsArray = JSONArray()
-            group.tabs.forEach { tabsArray.put(encodeArchivedTab(it)) }
+            nonPrivateTabs.forEach { tabsArray.put(encodeArchivedTab(it)) }
             array.put(
                 JSONObject()
                     .put("id", group.id)
                     .put("name", group.name)
                     .put("colorHex", group.colorHex)
-                    .put("incognito", group.incognito)
+                    .put("incognito", false)
                     .put("tabs", tabsArray)
                     .put("archivedAtMs", group.archivedAtMs)
             )
@@ -1794,7 +1958,7 @@ class BrowserStore(private val context: Context) {
                 downloadedBytes = obj.optLong("downloadedBytes", 0L),
                 totalBytes = obj.optLong("totalBytes", 0L),
                 speedBytesPerSec = 0L,
-                filePath = obj.optString("filePath", "/storage/emulated/0/Download/Breeze"),
+                filePath = obj.optString("filePath", "/storage/emulated/0/Download"),
                 scheduledAtMs = obj.optLong("scheduledAtMs", 0L),
                 scheduleTime = obj.optString("scheduleTime", ""),
                 partsProgress = parts,
@@ -1930,9 +2094,10 @@ class BrowserStore(private val context: Context) {
 
     fun loadSideWindowCustomization(): SideWindowCustomizationState {
         val raw = prefs.getString(KEY_SIDE_WINDOW_CUSTOM, null) ?: run {
-            if (!prefs.getBoolean("side_window_defaults_v2", false)) {
-                prefs.edit().putBoolean("side_window_defaults_v2", true).apply()
-            }
+            prefs.edit()
+                .putBoolean("side_window_defaults_v2", true)
+                .putBoolean("side_window_size_defaults_v4", true)
+                .apply()
             return SideWindowCustomizationState()
         }
         return try {
@@ -1974,7 +2139,7 @@ class BrowserStore(private val context: Context) {
             var layout = SideWindowShortcutLayout.entries.firstOrNull { it.name == o.optString("shortcutLayout") }
                 ?: SideWindowShortcutLayout.COLORED
             var heightPct = o.optDouble("windowHeightPercent", 1.0).toFloat().coerceIn(0f, 1f)
-            val bottomOffsetPct = o.optDouble("bottomOffsetPercent", 0.0).toFloat().coerceIn(0f, 1f)
+            var bottomOffsetPct = o.optDouble("bottomOffsetPercent", 0.0).toFloat().coerceIn(0f, 1f)
             var migrated = false
             if (!prefs.getBoolean("side_window_defaults_v2", false)) {
                 if (layout == SideWindowShortcutLayout.MATERIAL) {
@@ -2005,6 +2170,14 @@ class BrowserStore(private val context: Context) {
                     migrated = true
                 }
                 prefs.edit().putBoolean("side_window_back_shortcut_v3", true).apply()
+            }
+            if (!prefs.getBoolean("side_window_size_defaults_v4", false)) {
+                if (kotlin.math.abs(heightPct - 1.0f) > 0.001f || kotlin.math.abs(bottomOffsetPct - 0.0f) > 0.001f) {
+                    heightPct = 1.0f
+                    bottomOffsetPct = 0.0f
+                    migrated = true
+                }
+                prefs.edit().putBoolean("side_window_size_defaults_v4", true).apply()
             }
             val loaded = SideWindowCustomizationState(
                 hiddenOptions = hidden,
@@ -2040,6 +2213,7 @@ class BrowserStore(private val context: Context) {
         prefs.edit()
             .putBoolean("side_window_defaults_v2", true)
             .putBoolean("side_window_back_shortcut_v3", true)
+            .putBoolean("side_window_size_defaults_v4", true)
             .putString(KEY_SIDE_WINDOW_CUSTOM, o.toString())
             .apply()
     }
@@ -2179,6 +2353,11 @@ class BrowserStore(private val context: Context) {
         const val KEY_DATASAVER_DISABLED_SITES = "datasaver_disabled_sites"
         const val KEY_CREDENTIALS = "saved_credentials"
         const val KEY_CREDENTIALS_ENC = "saved_credentials_v2_enc"
+        const val KEY_PW_UNLOCK_METHOD = "password_vault_unlock_method_v1"
+        const val KEY_PW_PIN_HASH = "password_vault_pin_hash_v1"
+        const val KEY_PW_PIN_LENGTH = "password_vault_pin_length_v1"
+        const val KEY_PW_PIN_FAILED_ATTEMPTS = "password_vault_pin_failed_attempts_v1"
+        const val KEY_PW_PIN_LOCKOUT_UNTIL = "password_vault_pin_lockout_until_v1"
         const val KEY_LAST_CLEANUP_MS = "last_privacy_cleanup_ms"
         const val KEY_USER_SCRIPTS = "user_scripts"
         const val KEY_CUSTOM_FILTERS = "custom_filter_domains"

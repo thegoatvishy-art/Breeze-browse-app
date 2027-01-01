@@ -894,45 +894,49 @@ private fun HomeSearchBar(
                         overflow = TextOverflow.Ellipsis
                     )
                 } else {
-                    BasicTextField(
-                        value = query,
-                        onValueChange = { query = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = MaterialTheme.colorScheme.onSurface,
-                            fontSize = 16.sp
-                        ),
-                        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Go
-                        ),
-                        keyboardActions = KeyboardActions(
-                            onGo = {
-                                if (query.isNotBlank()) {
-                                    onSubmitSearch(query.trim())
-                                    query = ""
+                    app.breeze.browser.ui.components.IncognitoKeyboardPrivacyScope(
+                        enabled = isIncognito && app.breeze.browser.ui.components.LocalIncognitoKeyboardPrivacy.current
+                    ) {
+                        BasicTextField(
+                            value = query,
+                            onValueChange = { query = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = MaterialTheme.colorScheme.onSurface,
+                                fontSize = 16.sp
+                            ),
+                            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Go
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    if (query.isNotBlank()) {
+                                        onSubmitSearch(query.trim())
+                                        query = ""
+                                    }
                                 }
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(focusRequester),
+                            decorationBox = { inner ->
+                                if (query.isEmpty()) {
+                                    Text(
+                                        text = if (isIncognito) {
+                                            "Search privately with ${selectedEngine.label}"
+                                        } else {
+                                            "Search or type URL"
+                                        },
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        style = MaterialTheme.typography.bodyLarge
+                                    )
+                                }
+                                inner()
                             }
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .focusRequester(focusRequester),
-                        decorationBox = { inner ->
-                            if (query.isEmpty()) {
-                                Text(
-                                    text = if (isIncognito) {
-                                        "Search privately with ${selectedEngine.label}"
-                                    } else {
-                                        "Search or type URL"
-                                    },
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    style = MaterialTheme.typography.bodyLarge
-                                )
-                            }
-                            inner()
-                        }
-                    )
+                        )
+                    }
                 }
             }
             if (showMicIcon) {

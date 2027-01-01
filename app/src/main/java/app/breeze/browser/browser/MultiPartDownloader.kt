@@ -7,7 +7,6 @@ import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Environment
-import android.webkit.CookieManager
 import app.breeze.browser.data.CrashDiagnosticsLogger
 import app.breeze.browser.data.DownloadSettingsState
 import app.breeze.browser.data.GrabberCategory
@@ -263,26 +262,57 @@ object MultiPartDownloader {
         return if (merged.isEmpty()) null else merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
-    private fun safeGetCookie(url: String, extraCookies: String? = null, referer: String? = null): String? {
-        val urlCookie = try {
-            CookieManager.getInstance().getCookie(url)?.takeIf { it.isNotBlank() }
+    internal fun originKey(url: String): String {
+        return try {
+            val uri = URI(url)
+            val scheme = uri.scheme?.lowercase(Locale.ROOT).orEmpty()
+            val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+            if (scheme.isEmpty() || host.isEmpty()) return ""
+            val port = if (uri.port > 0) uri.port else defaultPortForScheme(scheme)
+            if (port <= 0) "" else "$scheme://$host:$port"
         } catch (_: Exception) {
-            null
+            ""
         }
-        val refCookie = if (!referer.isNullOrBlank() && sameRegistrableHost(url, referer)) {
+    }
+
+    internal fun shouldAttachCookieForReferer(targetUrl: String, referer: String?): Boolean =
+        !referer.isNullOrBlank() && isSameOrigin(targetUrl, referer)
+
+    private fun safeGetCookie(
+        url: String,
+        extraCookies: String? = null,
+        referer: String? = null,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
+    ): String? {
+        val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito)
+        val urlCookie = if (cm != null) {
             try {
-                CookieManager.getInstance().getCookie(referer)?.takeIf { it.isNotBlank() }
+                cm.getCookie(url)?.takeIf { it.isNotBlank() }
             } catch (_: Exception) {
                 null
             }
         } else null
-        // Never leak another domain's WebView cookies cross-origin; explicit caller cookies apply only on target.
+        val refCookie = if (cm != null && shouldAttachCookieForReferer(url, referer)) {
+            try {
+                cm.getCookie(referer!!)?.takeIf { it.isNotBlank() }
+            } catch (_: Exception) {
+                null
+            }
+        } else null
+        // Never leak cookies across origins or profiles; explicit caller cookies apply only on target origin.
         return mergeCookieStrings(urlCookie, extraCookies, refCookie)
     }
 
-    private fun safeSaveCookies(url: String, conn: HttpURLConnection) {
+    private fun safeSaveCookies(
+        url: String,
+        conn: HttpURLConnection,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
+    ) {
+        if (ProfileWebViewManager.isEphemeralProfile(profileId, isIncognito)) return
         try {
-            val cm = CookieManager.getInstance()
+            val cm = ProfileWebViewManager.isolatedCookieManagerOrNull(profileId, isIncognito) ?: return
             val headers = conn.headerFields ?: return
             for ((key, values) in headers) {
                 if (key != null && key.equals("Set-Cookie", ignoreCase = true)) {
@@ -423,7 +453,9 @@ object MultiPartDownloader {
         rangeHeader: String? = null,
         ifRangeHeader: String? = null,
         timeoutMs: Int = READ_TIMEOUT_MS,
-        profile: HeaderProfile = if (!referer.isNullOrBlank()) HeaderProfile.BROWSER_WITH_REFERER else HeaderProfile.BROWSER_NO_REFERER
+        profile: HeaderProfile = if (!referer.isNullOrBlank()) HeaderProfile.BROWSER_WITH_REFERER else HeaderProfile.BROWSER_NO_REFERER,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): OpenConnectionResult {
         var currentUrl = initialUrl
         val effectiveReferer = referer?.takeIf { it.isNotBlank() }
@@ -435,16 +467,16 @@ object MultiPartDownloader {
         val includeReferer = profile == HeaderProfile.BROWSER_WITH_REFERER && effectiveReferer != null
         val includeSecFetch = profile == HeaderProfile.BROWSER_WITH_REFERER || profile == HeaderProfile.BROWSER_NO_REFERER
 
-        // Scope redirect cookies per registrable domain so A -> B -> A never leaks domain B's cookies to A or vice versa.
-        val cookiesByHost = LinkedHashMap<String, String>()
+        // Scope redirect cookies strictly per exact origin (scheme, host, port) so cookies never cross subdomains, ports, or schemes.
+        val cookiesByOrigin = LinkedHashMap<String, String>()
         if (!cookies.isNullOrBlank()) {
-            val initDom = registrableDomain(hostOf(initialUrl))
-            if (initDom.isNotEmpty()) cookiesByHost[initDom] = cookies
+            val initOrigin = originKey(initialUrl)
+            if (initOrigin.isNotEmpty()) cookiesByOrigin[initOrigin] = cookies
         }
 
         for (hop in 0..MAX_REDIRECTS) {
-            val curDom = registrableDomain(hostOf(currentUrl))
-            val isSameSiteAsInitial = hop == 0 || sameRegistrableHost(initialUrl, currentUrl)
+            val curOrigin = originKey(currentUrl)
+            val isSameOriginAsInitial = hop == 0 || isSameOrigin(initialUrl, currentUrl)
             val conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = false
                 requestMethod = method
@@ -465,15 +497,20 @@ object MultiPartDownloader {
                     setRequestProperty("Referer", effectiveReferer)
                 }
                 // Preserve Authorization strictly on exact same-origin redirects (scheme, host, port).
-                if (effectiveAuth != null && (hop == 0 || isSameOrigin(initialUrl, currentUrl))) {
+                if (effectiveAuth != null && isSameOriginAsInitial) {
                     setRequestProperty("Authorization", effectiveAuth)
                 }
-                val scopedCookies = cookiesByHost[curDom]
-                val hopCookies = if (isSameSiteAsInitial) {
-                    safeGetCookie(currentUrl, scopedCookies, if (includeReferer) effectiveReferer else null)
-                } else {
-                    safeGetCookie(currentUrl, scopedCookies, null)
-                }
+                val scopedCookies = cookiesByOrigin[curOrigin]
+                val refererForCookies = if (includeReferer && effectiveReferer != null && isSameOrigin(currentUrl, effectiveReferer)) {
+                    effectiveReferer
+                } else null
+                val hopCookies = safeGetCookie(
+                    url = currentUrl,
+                    extraCookies = scopedCookies,
+                    referer = refererForCookies,
+                    profileId = profileId,
+                    isIncognito = isIncognito
+                )
                 hopCookies?.let { setRequestProperty("Cookie", it) }
                 if (rangeHeader != null) {
                     setRequestProperty("Range", rangeHeader)
@@ -483,14 +520,14 @@ object MultiPartDownloader {
                 }
             }
             val code = conn.responseCode
-            safeSaveCookies(currentUrl, conn)
+            safeSaveCookies(currentUrl, conn, profileId, isIncognito)
             val setCookies = conn.headerFields
                 ?.filterKeys { it != null && it.equals("Set-Cookie", ignoreCase = true) }
                 ?.values?.flatten()
                 ?.mapNotNull { it.substringBefore(';').trim().takeIf { p -> p.contains('=') } }
                 ?.joinToString("; ")
-            if (!setCookies.isNullOrBlank() && curDom.isNotEmpty()) {
-                cookiesByHost[curDom] = mergeCookieStrings(setCookies, cookiesByHost[curDom]).orEmpty()
+            if (!setCookies.isNullOrBlank() && curOrigin.isNotEmpty()) {
+                cookiesByOrigin[curOrigin] = mergeCookieStrings(setCookies, cookiesByOrigin[curOrigin]).orEmpty()
             }
 
             if (code in listOf(301, 302, 303, 307, 308)) {
@@ -504,7 +541,7 @@ object MultiPartDownloader {
                 currentUrl = nextUrl
                 continue
             }
-            return OpenConnectionResult(conn, currentUrl, code, profile, cookiesByHost[curDom])
+            return OpenConnectionResult(conn, currentUrl, code, profile, cookiesByOrigin[curOrigin])
         }
         throw IllegalStateException("Too many redirects")
     }
@@ -572,15 +609,27 @@ object MultiPartDownloader {
         userAgent: String? = null,
         referer: String? = null,
         cookies: String? = null,
-        authorization: String? = null
-    ): LinkProbeResult = probeLinkInternal(rawUrl, userAgent, referer, cookies, authorization).publicResult
+        authorization: String? = null,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
+    ): LinkProbeResult = probeLinkInternal(
+        rawUrl = rawUrl,
+        userAgent = userAgent,
+        referer = referer,
+        cookies = cookies,
+        authorization = authorization,
+        profileId = profileId,
+        isIncognito = isIncognito
+    ).publicResult
 
     private suspend fun probeLinkInternal(
         rawUrl: String,
         userAgent: String? = null,
         referer: String? = null,
         cookies: String? = null,
-        authorization: String? = null
+        authorization: String? = null,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): InternalProbeResult = withContext(Dispatchers.IO) {
         val normalized = rawUrl.trim()
         val profiles = buildHeaderProfiles(referer)
@@ -624,6 +673,8 @@ object MultiPartDownloader {
                 referer = referer,
                 cookies = cookies,
                 authorization = authorization,
+                profileId = profileId,
+                isIncognito = isIncognito,
                 timeoutMs = CONNECT_TIMEOUT_MS,
                 profile = defaultProfile
             )
@@ -678,7 +729,9 @@ object MultiPartDownloader {
                             authorization = authorization,
                             rangeHeader = rangeHdr,
                             timeoutMs = CONNECT_TIMEOUT_MS,
-                            profile = profile
+                            profile = profile,
+                            profileId = profileId,
+                            isIncognito = isIncognito
                         )
                         val code = getOpened.responseCode
                         val getType = getOpened.connection.contentType.orEmpty().substringBefore(';').trim()
@@ -784,7 +837,9 @@ object MultiPartDownloader {
                     authorization = authorization,
                     rangeHeader = "bytes=0-0",
                     timeoutMs = CONNECT_TIMEOUT_MS,
-                    profile = winningProfile
+                    profile = winningProfile,
+                    profileId = profileId,
+                    isIncognito = isIncognito
                 )
                 val vCode = verifyOpened.responseCode
                 val vRange = verifyOpened.connection.getHeaderField("Content-Range")
@@ -843,7 +898,9 @@ object MultiPartDownloader {
                     authorization = authorization,
                     rangeHeader = "bytes=0-255",
                     timeoutMs = CONNECT_TIMEOUT_MS,
-                    profile = winningProfile
+                    profile = winningProfile,
+                    profileId = profileId,
+                    isIncognito = isIncognito
                 )
                 if (sniffOpened.responseCode in 200..299) {
                     val sniffDisp = sniffOpened.connection.getHeaderField("Content-Disposition")
@@ -936,14 +993,18 @@ object MultiPartDownloader {
         userAgent: String? = null,
         referer: String? = null,
         cookies: String? = null,
-        authorization: String? = null
+        authorization: String? = null,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): LinkCompatibilityResult {
         val probe = probeLink(
             rawUrl = newUrl,
             userAgent = userAgent,
             referer = referer,
             cookies = cookies,
-            authorization = authorization
+            authorization = authorization,
+            profileId = profileId,
+            isIncognito = isIncognito
         )
         if (!probe.ok) {
             return LinkCompatibilityResult(
@@ -1017,7 +1078,9 @@ object MultiPartDownloader {
         settings: DownloadSettingsState,
         userAgent: String? = null,
         referer: String? = null,
-        cookies: String? = null
+        cookies: String? = null,
+        profileId: String = "personal",
+        isIncognito: Boolean = false
     ): List<MediaItem> = withContext(Dispatchers.IO) {
         val target = rawUrl.trim()
         if (!target.startsWith("http://", true) && !target.startsWith("https://", true)) {
@@ -1031,7 +1094,9 @@ object MultiPartDownloader {
                 userAgent = userAgent,
                 referer = referer,
                 cookies = cookies,
-                timeoutMs = READ_TIMEOUT_MS
+                timeoutMs = READ_TIMEOUT_MS,
+                profileId = profileId,
+                isIncognito = isIncognito
             )
             val finalUrl = opened.finalUrl
             val ctype = opened.connection.contentType.orEmpty().lowercase(Locale.ROOT)
@@ -1398,6 +1463,8 @@ object MultiPartDownloader {
         savedLastModified: String = "",
         savedTotalBytes: Long = 0L,
         savedPartsCount: Int = 0,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = downloadFileToDir(
         url = url,
@@ -1417,6 +1484,8 @@ object MultiPartDownloader {
         savedLastModified = savedLastModified,
         savedTotalBytes = savedTotalBytes,
         savedPartsCount = savedPartsCount,
+        profileId = profileId,
+        isIncognito = isIncognito,
         onProgress = onProgress
     )
 
@@ -1438,6 +1507,8 @@ object MultiPartDownloader {
         savedLastModified: String = "",
         savedTotalBytes: Long = 0L,
         savedPartsCount: Int = 0,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         if (!outputDir.exists()) outputDir.mkdirs()
@@ -1462,6 +1533,8 @@ object MultiPartDownloader {
                 savedLastModified = savedLastModified,
                 savedTotalBytes = savedTotalBytes,
                 savedPartsCount = savedPartsCount,
+                profileId = profileId,
+                isIncognito = isIncognito,
                 onProgress = onProgress
             )
         }
@@ -1484,6 +1557,8 @@ object MultiPartDownloader {
         savedLastModified: String,
         savedTotalBytes: Long,
         savedPartsCount: Int,
+        profileId: String,
+        isIncognito: Boolean,
         onProgress: (DownloadProgressUpdate) -> Unit
     ): Result<File> {
         val tempSingleFile = singleTempFileFor(destFile)
@@ -1524,12 +1599,14 @@ object MultiPartDownloader {
             userAgent = userAgent,
             referer = referer,
             cookies = cookies,
-            authorization = authorization
+            authorization = authorization,
+            profileId = profileId,
+            isIncognito = isIncognito
         )
         val probe = probed.publicResult
         val winningProfile = probed.headerProfile
         val targetUrl = if (probe.ok && probe.url.isNotBlank()) probe.url else url
-        val effectiveCookies = if (sameRegistrableHost(url, targetUrl)) {
+        val effectiveCookies = if (isSameOrigin(url, targetUrl)) {
             mergeCookieStrings(probed.cookies, cookies)
         } else {
             cookies
@@ -1643,6 +1720,8 @@ object MultiPartDownloader {
                             etag = activeEtag,
                             lastModified = activeLastMod,
                             headerProfile = winningProfile,
+                            profileId = profileId,
+                            isIncognito = isIncognito,
                             onProgress = onProgress
                         )
                     } catch (rnse: RangeNotSupportedException) {
@@ -1668,6 +1747,8 @@ object MultiPartDownloader {
                                 etag = activeEtag,
                                 lastModified = activeLastMod,
                                 headerProfile = winningProfile,
+                                profileId = profileId,
+                                isIncognito = isIncognito,
                                 onProgress = onProgress
                             )
                         } else {
@@ -1689,6 +1770,8 @@ object MultiPartDownloader {
                                 lastModified = activeLastMod,
                                 preferredProfile = winningProfile,
                                 resumeState = rnse.resumeState,
+                                profileId = profileId,
+                                isIncognito = isIncognito,
                                 onProgress = onProgress
                             )
                         }
@@ -1711,6 +1794,8 @@ object MultiPartDownloader {
                             etag = activeEtag,
                             lastModified = activeLastMod,
                             headerProfile = winningProfile,
+                            profileId = profileId,
+                            isIncognito = isIncognito,
                             onProgress = onProgress
                         )
                     } catch (rnse: RangeNotSupportedException) {
@@ -1742,6 +1827,8 @@ object MultiPartDownloader {
                                 etag = activeEtag,
                                 lastModified = activeLastMod,
                                 headerProfile = winningProfile,
+                                profileId = profileId,
+                                isIncognito = isIncognito,
                                 onProgress = onProgress
                             )
                         } else {
@@ -1765,6 +1852,8 @@ object MultiPartDownloader {
                                 lastModified = activeLastMod,
                                 preferredProfile = winningProfile,
                                 resumeState = rnse.resumeState,
+                                profileId = profileId,
+                                isIncognito = isIncognito,
                                 onProgress = onProgress
                             )
                         }
@@ -1785,6 +1874,8 @@ object MultiPartDownloader {
                         lastModified = activeLastMod,
                         preferredProfile = winningProfile,
                         resumeState = activeResumeState,
+                        profileId = profileId,
+                        isIncognito = isIncognito,
                         onProgress = onProgress
                     )
                 }
@@ -1894,6 +1985,8 @@ object MultiPartDownloader {
         etag: String,
         lastModified: String,
         headerProfile: HeaderProfile,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) = coroutineScope {
         require(validateSegmentsIntegrity(initialSegs, totalBytes)) {
@@ -2023,7 +2116,9 @@ object MultiPartDownloader {
                                         rangeHeader = "bytes=$reqStart-$segEnd",
                                         ifRangeHeader = ifRange,
                                         timeoutMs = READ_TIMEOUT_MS,
-                                        profile = headerProfile
+                                        profile = headerProfile,
+                                        profileId = profileId,
+                                        isIncognito = isIncognito
                                     )
                                     val code = opened.responseCode
                                     val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
@@ -2211,6 +2306,8 @@ object MultiPartDownloader {
         etag: String,
         lastModified: String,
         headerProfile: HeaderProfile,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) = coroutineScope {
         val partFiles = Array(parts) { idx -> File(destFile.parentFile, "${destFile.name}.part$idx") }
@@ -2335,7 +2432,9 @@ object MultiPartDownloader {
                                 rangeHeader = "bytes=$reqStart-$segEnd",
                                 ifRangeHeader = ifRange,
                                 timeoutMs = READ_TIMEOUT_MS,
-                                profile = headerProfile
+                                profile = headerProfile,
+                                profileId = profileId,
+                                isIncognito = isIncognito
                             )
                             val code = opened.responseCode
                             val ctype = opened.connection.contentType.orEmpty().substringBefore(';').trim()
@@ -2498,6 +2597,8 @@ object MultiPartDownloader {
         lastModified: String,
         preferredProfile: HeaderProfile,
         resumeState: ResumeSupportState,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) {
         val ordered = buildList {
@@ -2524,6 +2625,8 @@ object MultiPartDownloader {
                     headerProfile = profile,
                     resumeState = resumeState,
                     attemptResume = hasPartialBytes,
+                    profileId = profileId,
+                    isIncognito = isIncognito,
                     onProgress = onProgress
                 )
                 return
@@ -2556,6 +2659,8 @@ object MultiPartDownloader {
         headerProfile: HeaderProfile,
         resumeState: ResumeSupportState,
         attemptResume: Boolean,
+        profileId: String = "personal",
+        isIncognito: Boolean = false,
         onProgress: (DownloadProgressUpdate) -> Unit
     ) = withContext(Dispatchers.IO) {
         val existingBytes = if (attemptResume && partialFile.isFile) partialFile.length() else 0L
@@ -2623,7 +2728,9 @@ object MultiPartDownloader {
                 rangeHeader = if (existingBytes > 0L) "bytes=$existingBytes-" else null,
                 ifRangeHeader = ifRange,
                 timeoutMs = READ_TIMEOUT_MS,
-                profile = headerProfile
+                profile = headerProfile,
+                profileId = profileId,
+                isIncognito = isIncognito
             )
             val code = opened.responseCode
             val contentRange = opened.connection.getHeaderField("Content-Range")

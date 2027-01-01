@@ -1110,6 +1110,96 @@ object BreezeIcons {
         }
     }
 
+    val SplitScreen: ImageVector by lazy {
+        simpleIcon("BreezeSplitScreen") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(5f, 3.5f)
+                horizontalLineTo(19f)
+                curveTo(19.83f, 3.5f, 20.5f, 4.17f, 20.5f, 5f)
+                verticalLineTo(9.2f)
+                curveTo(20.5f, 10.03f, 19.83f, 10.7f, 19f, 10.7f)
+                horizontalLineTo(5f)
+                curveTo(4.17f, 10.7f, 3.5f, 10.03f, 3.5f, 9.2f)
+                verticalLineTo(5f)
+                curveTo(3.5f, 4.17f, 4.17f, 3.5f, 5f, 3.5f)
+                close()
+                moveTo(5f, 13.3f)
+                horizontalLineTo(19f)
+                curveTo(19.83f, 13.3f, 20.5f, 13.97f, 20.5f, 14.8f)
+                verticalLineTo(19f)
+                curveTo(20.5f, 19.83f, 19.83f, 20.5f, 19f, 20.5f)
+                horizontalLineTo(5f)
+                curveTo(4.17f, 20.5f, 3.5f, 19.83f, 3.5f, 19f)
+                verticalLineTo(14.8f)
+                curveTo(3.5f, 13.97f, 4.17f, 13.3f, 5f, 13.3f)
+                close()
+            }
+        }
+    }
+
+    val LongScreenshot: ImageVector by lazy {
+        simpleIcon("BreezeLongScreenshot") {
+            path(
+                fill = null,
+                stroke = SolidColor(Color.Black),
+                strokeLineWidth = 1.9f,
+                strokeLineCap = StrokeCap.Round,
+                strokeLineJoin = StrokeJoin.Round
+            ) {
+                moveTo(6.5f, 2.5f)
+                horizontalLineTo(17.5f)
+                curveTo(18.33f, 2.5f, 19f, 3.17f, 19f, 4f)
+                verticalLineTo(20f)
+                curveTo(19f, 20.83f, 18.33f, 21.5f, 17.5f, 21.5f)
+                horizontalLineTo(6.5f)
+                curveTo(5.67f, 21.5f, 5f, 20.83f, 5f, 20f)
+                verticalLineTo(4f)
+                curveTo(5f, 3.17f, 5.67f, 2.5f, 6.5f, 2.5f)
+                close()
+                moveTo(9f, 7f)
+                horizontalLineTo(15f)
+                moveTo(9f, 10.5f)
+                horizontalLineTo(15f)
+                moveTo(12f, 13.5f)
+                verticalLineTo(18f)
+                moveTo(9.8f, 15.8f)
+                lineTo(12f, 18f)
+                lineTo(14.2f, 15.8f)
+            }
+        }
+    }
+
+    val SwapVert: ImageVector by lazy {
+        simpleIcon("BreezeSwapVert") {
+            path(fill = SolidColor(Color.Black)) {
+                moveTo(16f, 17.01f)
+                verticalLineTo(10f)
+                horizontalLineTo(14f)
+                verticalLineTo(17.01f)
+                horizontalLineTo(11f)
+                lineTo(15f, 21f)
+                lineTo(19f, 17.01f)
+                horizontalLineTo(16f)
+                close()
+                moveTo(9f, 3f)
+                lineTo(5f, 6.99f)
+                horizontalLineTo(8f)
+                verticalLineTo(14f)
+                horizontalLineTo(10f)
+                verticalLineTo(6.99f)
+                horizontalLineTo(13f)
+                lineTo(9f, 3f)
+                close()
+            }
+        }
+    }
+
     private fun simpleIcon(name: String, block: ImageVector.Builder.() -> Unit): ImageVector {
         return ImageVector.Builder(
             name = name,

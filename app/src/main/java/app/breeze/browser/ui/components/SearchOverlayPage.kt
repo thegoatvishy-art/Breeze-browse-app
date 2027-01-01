@@ -95,6 +95,8 @@ fun SearchOverlayPage(
     onFillQuery: (String) -> Unit,
     onSubmitQuery: (String) -> Unit,
     onOpenUrl: (String) -> Unit,
+    searchSuggestionsEnabled: Boolean = true,
+    recentHistorySuggestionsEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     AnimatedVisibility(
@@ -110,8 +112,8 @@ fun SearchOverlayPage(
         val queryText = query.trim()
 
         // Debounced live search suggestions over HTTPS (fails silently offline)
-        LaunchedEffect(queryText, selectedEngine, isIncognito) {
-            if (queryText.length < 2) {
+        LaunchedEffect(queryText, selectedEngine, isIncognito, searchSuggestionsEnabled) {
+            if (!searchSuggestionsEnabled || queryText.length < 2) {
                 liveSuggestions = emptyList()
                 return@LaunchedEffect
             }
@@ -127,7 +129,8 @@ fun SearchOverlayPage(
             }.take(6)
         }
 
-        val filteredHistory = remember(history, queryText) {
+        val filteredHistory = remember(history, queryText, recentHistorySuggestionsEnabled) {
+            if (!recentHistorySuggestionsEnabled) return@remember emptyList()
             val base = if (queryText.isBlank()) history
             else history.filter {
                 it.title.contains(queryText, ignoreCase = true) ||
@@ -193,7 +196,7 @@ fun SearchOverlayPage(
                     }
 
                     // 1. Live Search Suggestions
-                    if (liveSuggestions.isNotEmpty()) {
+                    if (searchSuggestionsEnabled && liveSuggestions.isNotEmpty()) {
                         item(key = "hdr_suggestions") {
                             SearchSectionHeader("Search Suggestions")
                         }
