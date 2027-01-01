@@ -11,6 +11,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.After
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +29,14 @@ class TabPreviewAndMomentumTest {
     fun setUp() {
         context = ApplicationProvider.getApplicationContext()
         TabPreviewCache.clear(context, "personal")
+        TabPreviewCache.awaitIoForTests()
+        File(context.filesDir, "tab_previews").deleteRecursively()
+    }
+
+    @After
+    fun tearDown() {
+        TabPreviewCache.clear(context, "personal")
+        TabPreviewCache.awaitIoForTests()
         File(context.filesDir, "tab_previews").deleteRecursively()
     }
 

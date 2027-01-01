@@ -6,15 +6,19 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.util.LruCache
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
 import app.breeze.browser.data.BrowserTab
+import app.breeze.browser.data.CrashDiagnosticsLogger
 import java.io.File
 import java.io.FileOutputStream
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Bounded in-memory + disk WebView snapshot cache for Recent Style tab previews.
@@ -23,6 +27,7 @@ import java.util.concurrent.Executors
  * - Incognito tabs are strictly RAM-only and are never written to disk (any stray disk file is purged).
  */
 object TabPreviewCache {
+    private const val TAG = "TabPreviewCache"
     private const val DEFAULT_MAX_MEMORY_BYTES = 6 * 1024 * 1024
     private const val LOW_RAM_MAX_MEMORY_BYTES = 3 * 1024 * 1024
     private const val MAX_PORTRAIT_WIDTH_PX = 480
@@ -35,6 +40,10 @@ object TabPreviewCache {
     private val ioExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "breeze-tab-preview-io").apply { isDaemon = true }
     }
+    // Guards disk I/O so direct synchronous calls cannot overlap with async ioExecutor cleanup.
+    // Never acquired on the main thread (capture/preloadProfile/remove/clear stay async).
+    private val diskLock = Any()
+    private val clearGeneration = AtomicLong(0L)
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private val cache = object : LruCache<Long, Bitmap>(DEFAULT_MAX_MEMORY_BYTES) {
@@ -117,7 +126,9 @@ object TabPreviewCache {
                 if (isIncognito) {
                     // Never write Incognito previews to disk; also delete any stale file if present.
                     ioExecutor.execute {
-                        runCatching { previewFile(appContext, profileId, tabId).delete() }
+                        synchronized(diskLock) {
+                            runCatching { previewFile(appContext, profileId, tabId).delete() }
+                        }
                     }
                 } else {
                     persistBitmapAsync(appContext, profileId, tabId, bmp)
@@ -136,44 +147,68 @@ object TabPreviewCache {
         isIncognito: Boolean
     ): Boolean {
         val target = previewFile(context, profileId, tabId)
-        if (isIncognito) {
-            runCatching { target.delete() }
-            return false
-        }
-        return runCatching {
-            val dir = target.parentFile ?: return@runCatching false
-            if (!dir.exists()) dir.mkdirs()
-            val tmp = File(dir, "${target.name}.tmp")
-            var ok = FileOutputStream(tmp).use { out ->
-                val direct = bitmap.compress(Bitmap.CompressFormat.JPEG, DISK_JPEG_QUALITY, out)
-                if (direct) out.flush()
-                direct
+        synchronized(diskLock) {
+            if (isIncognito) {
+                runCatching { target.delete() }
+                return false
             }
-            if (!ok && !bitmap.isRecycled && bitmap.config != Bitmap.Config.ARGB_8888) {
-                val argbCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
-                if (argbCopy != null) {
-                    try {
-                        ok = FileOutputStream(tmp, false).use { out ->
-                            val fallback = argbCopy.compress(Bitmap.CompressFormat.JPEG, DISK_JPEG_QUALITY, out)
-                            if (fallback) out.flush()
-                            fallback
+            var tmp: File? = null
+            return try {
+                val dir = target.parentFile
+                if (dir == null) {
+                    val msg = "Preview target has no parent directory: ${target.path}"
+                    Log.w(TAG, msg)
+                    CrashDiagnosticsLogger.logError(TAG, msg)
+                    return false
+                }
+                if (!dir.exists() && !dir.mkdirs() && !dir.isDirectory) {
+                    val msg = "Failed to create preview directory for profile=$profileId tab=$tabId: ${dir.absolutePath}"
+                    Log.w(TAG, msg)
+                    CrashDiagnosticsLogger.logError(TAG, msg)
+                    return false
+                }
+                val tmpFile = File(dir, "${target.name}.tmp")
+                tmp = tmpFile
+                var ok = FileOutputStream(tmpFile).use { out ->
+                    val direct = bitmap.compress(Bitmap.CompressFormat.JPEG, DISK_JPEG_QUALITY, out)
+                    if (direct) out.flush()
+                    direct
+                }
+                if (!ok && !bitmap.isRecycled && bitmap.config != Bitmap.Config.ARGB_8888) {
+                    val argbCopy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                    if (argbCopy != null) {
+                        try {
+                            ok = FileOutputStream(tmpFile, false).use { out ->
+                                val fallback = argbCopy.compress(Bitmap.CompressFormat.JPEG, DISK_JPEG_QUALITY, out)
+                                if (fallback) out.flush()
+                                fallback
+                            }
+                        } finally {
+                            argbCopy.recycle()
                         }
-                    } finally {
-                        argbCopy.recycle()
                     }
                 }
+                if (!ok) {
+                    runCatching { tmpFile.delete() }
+                    val msg = "Bitmap JPEG compression returned false for profile=$profileId tab=$tabId (recycled=${bitmap.isRecycled}, config=${bitmap.config})"
+                    Log.w(TAG, msg)
+                    CrashDiagnosticsLogger.logError(TAG, msg)
+                    return false
+                }
+                if (target.exists()) target.delete()
+                if (!tmpFile.renameTo(target)) {
+                    tmpFile.copyTo(target, overwrite = true)
+                    tmpFile.delete()
+                }
+                true
+            } catch (err: Exception) {
+                tmp?.let { runCatching { it.delete() } }
+                val msg = "Failed to persist tab preview for profile=$profileId tab=$tabId at ${target.absolutePath}"
+                Log.w(TAG, msg, err)
+                CrashDiagnosticsLogger.logError(TAG, msg, err)
+                false
             }
-            if (!ok) {
-                tmp.delete()
-                return@runCatching false
-            }
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                tmp.copyTo(target, overwrite = true)
-                tmp.delete()
-            }
-            true
-        }.getOrDefault(false)
+        }
     }
 
     private fun persistBitmapAsync(
@@ -205,28 +240,34 @@ object TabPreviewCache {
         profileId: String,
         normalNonHomeTabIds: Set<Long>
     ): Int {
-        val dir = previewDir(context, profileId)
-        if (!dir.isDirectory) return 0
+        val startGeneration = clearGeneration.get()
         var loadedCount = 0
-        val opts = BitmapFactory.Options().apply {
-            inPreferredConfig = Bitmap.Config.RGB_565
-        }
-        dir.listFiles()?.forEach { file ->
-            val name = file.name
-            if (name.endsWith(".tmp")) {
-                runCatching { file.delete() }
-                return@forEach
+        synchronized(diskLock) {
+            val dir = previewDir(context, profileId)
+            if (!dir.isDirectory) return 0
+            val opts = BitmapFactory.Options().apply {
+                inPreferredConfig = Bitmap.Config.RGB_565
             }
-            val parsedId = name.removePrefix("tab_").removeSuffix(".jpg").toLongOrNull()
-            if (parsedId == null || parsedId !in normalNonHomeTabIds) {
-                runCatching { file.delete() }
-                return@forEach
-            }
-            if (cache.get(parsedId) == null) {
-                val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
-                if (decoded != null) {
-                    cache.put(parsedId, decoded)
-                    loadedCount++
+            dir.listFiles()?.forEach { file ->
+                val name = file.name
+                if (name.endsWith(".tmp")) {
+                    runCatching { file.delete() }
+                    return@forEach
+                }
+                val parsedId = name.removePrefix("tab_").removeSuffix(".jpg").toLongOrNull()
+                if (parsedId == null || parsedId !in normalNonHomeTabIds) {
+                    runCatching { file.delete() }
+                    return@forEach
+                }
+                if (clearGeneration.get() != startGeneration) {
+                    return@forEach
+                }
+                if (cache.get(parsedId) == null) {
+                    val decoded = runCatching { BitmapFactory.decodeFile(file.absolutePath, opts) }.getOrNull()
+                    if (decoded != null && clearGeneration.get() == startGeneration) {
+                        cache.put(parsedId, decoded)
+                        loadedCount++
+                    }
                 }
             }
         }
@@ -247,7 +288,9 @@ object TabPreviewCache {
         val appContext = context?.applicationContext
         if (appContext != null && !profileId.isNullOrBlank()) {
             ioExecutor.execute {
-                runCatching { previewFile(appContext, profileId, tabId).delete() }
+                synchronized(diskLock) {
+                    runCatching { previewFile(appContext, profileId, tabId).delete() }
+                }
             }
         }
     }
@@ -256,13 +299,35 @@ object TabPreviewCache {
         context: Context? = null,
         profileId: String? = null
     ) {
+        clearGeneration.incrementAndGet()
         cache.evictAll()
         bumpVersionOnMain()
         val appContext = context?.applicationContext
         if (appContext != null && !profileId.isNullOrBlank()) {
             ioExecutor.execute {
-                runCatching { previewDir(appContext, profileId).deleteRecursively() }
+                synchronized(diskLock) {
+                    val dir = previewDir(appContext, profileId)
+                    try {
+                        if (dir.exists() && !dir.deleteRecursively()) {
+                            val msg = "Failed to delete preview directory for profile=$profileId at ${dir.absolutePath}"
+                            Log.w(TAG, msg)
+                            CrashDiagnosticsLogger.logError(TAG, msg)
+                        }
+                    } catch (err: Exception) {
+                        val msg = "Error deleting preview directory for profile=$profileId at ${dir.absolutePath}"
+                        Log.w(TAG, msg, err)
+                        CrashDiagnosticsLogger.logError(TAG, msg, err)
+                    }
+                }
             }
         }
+    }
+
+    /**
+     * Blocks until all previously queued disk tasks on the single-thread preview executor finish.
+     * Intended strictly for deterministic synchronization in tests; never call from the main thread.
+     */
+    internal fun awaitIoForTests(timeoutMs: Long = 5_000L) {
+        ioExecutor.submit {}.get(timeoutMs, TimeUnit.MILLISECONDS)
     }
 }
