@@ -29,7 +29,8 @@ keystore.properties
 signing.properties
 breeze-signing.env
 
-# Signing keystores & exported key backups (NEVER commit release signing material)
+# Signing keystores & exported key backups (NEVER commit signing material)
+# Keep debug and release keystores ignored; do not add negation exceptions.
 *.jks
 *.keystore
 *.p12
@@ -41,8 +42,6 @@ breeze-signing.env
 .breeze-signing/
 TEMP_SECRETS_EXPORT_DELETE_AFTER_DOWNLOAD/
 Breeze-GitHub-Secrets.txt
-!debug.keystore
-!debug.keystore.base64
 
 # IntelliJ / Android Studio / OS metadata
 *.iml
